@@ -15,9 +15,10 @@ if(MSVC)
         /D_CRT_SECURE_NO_WARNINGS
     )
 else()
-    add_compile_options(-O2 -mavx2 -Wall -Wextra)
+    add_compile_options(-O2 -mavx2 -mfma -mf16c -Wall -Wextra)
 endif()
 
+# Phase 1: GGUF index audit
 add_executable(test_gguf_audit
     src/gguf_index.c
     tests/test_gguf_audit.c
@@ -27,6 +28,7 @@ if(WIN32)
     target_link_libraries(test_gguf_audit PRIVATE kernel32)
 endif()
 
+# Phase 1: GPT-2 BPE tokenizer
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizer.c"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tokenizer.c")
     add_executable(test_tokenizer
@@ -36,5 +38,154 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizer.c"
     target_include_directories(test_tokenizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     if(WIN32)
         target_link_libraries(test_tokenizer PRIVATE kernel32)
+    endif()
+endif()
+
+# Phase 2: CPU quantization kernels
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/quant_cpu.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quant_cpu.c")
+    add_executable(test_quant_cpu
+        src/quant_cpu.c
+        tests/test_quant_cpu.c
+    )
+    target_include_directories(test_quant_cpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(NOT WIN32)
+        target_link_libraries(test_quant_cpu PRIVATE m)
+    endif()
+endif()
+
+# Phase 2: Full qwen4exp CPU reference engine
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cpu_ref.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_ref.c")
+    add_executable(test_cpu_ref
+        src/gguf_index.c
+        src/quant_cpu.c
+        src/cpu_ref.c
+        tests/test_cpu_ref.c
+    )
+    target_include_directories(test_cpu_ref PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_cpu_ref PRIVATE kernel32)
+    else()
+        target_link_libraries(test_cpu_ref PRIVATE m pthread)
+    endif()
+endif()
+
+# Phase 4: Win11 Native IoRing direct I/O benchmark
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/io_win32_ioring.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ioring_bench.c")
+    add_executable(test_ioring_bench
+        src/gguf_index.c
+        src/io_win32_ioring.c
+        tests/test_ioring_bench.c
+    )
+    target_include_directories(test_ioring_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_ioring_bench PRIVATE kernel32 OneCore psapi)
+    endif()
+endif()
+
+# Phase 4: 3-Pool S3-FIFO expert cache tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cache_s3fifo.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cache_s3fifo.c")
+    add_executable(test_cache_s3fifo
+        src/cache_s3fifo.c
+        tests/test_cache_s3fifo.c
+    )
+    target_include_directories(test_cache_s3fifo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_cache_s3fifo PRIVATE kernel32)
+    endif()
+endif()
+
+# Phase 3: Vulkan 1.4 RDNA 2 Core + Compute Shaders
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
+   AND (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_bench.c"
+        OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_kernels.c"))
+    if(DEFINED ENV{VULKAN_SDK} AND EXISTS "$ENV{VULKAN_SDK}/Include/vulkan/vulkan.h")
+        set(SCORIA_VULKAN_SDK "$ENV{VULKAN_SDK}")
+    elseif(EXISTS "C:/VulkanSDK/1.4.363.0/Include/vulkan/vulkan.h")
+        set(SCORIA_VULKAN_SDK "C:/VulkanSDK/1.4.363.0")
+    else()
+        message(FATAL_ERROR "Vulkan SDK not found in ENV{VULKAN_SDK} or C:/VulkanSDK/1.4.363.0")
+    endif()
+    file(TO_CMAKE_PATH "${SCORIA_VULKAN_SDK}" SCORIA_VULKAN_SDK)
+
+    set(SCORIA_VK_INCLUDE "${SCORIA_VULKAN_SDK}/Include")
+    set(SCORIA_VK_LIB     "${SCORIA_VULKAN_SDK}/Lib/vulkan-1.lib")
+    set(SCORIA_GLSLC      "${SCORIA_VULKAN_SDK}/Bin/glslc.exe")
+
+    file(GLOB SCORIA_ALL_GLSL CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl")
+    set(SCORIA_SHADER_HDRS)
+    set(SCORIA_SHADER_SRCS)
+    foreach(_glsl ${SCORIA_ALL_GLSL})
+        get_filename_component(_fname "${_glsl}" NAME)
+        if(_fname MATCHES "^common_")
+            list(APPEND SCORIA_SHADER_HDRS "${_glsl}")
+        else()
+            file(STRINGS "${_glsl}" _has_main REGEX "void[ \t]+main[ \t]*\\(")
+            if(_has_main)
+                list(APPEND SCORIA_SHADER_SRCS "${_glsl}")
+            else()
+                list(APPEND SCORIA_SHADER_HDRS "${_glsl}")
+            endif()
+        endif()
+    endforeach()
+
+    set(SCORIA_SPV_OUTPUTS)
+    if(SCORIA_SHADER_SRCS)
+        set(SCORIA_SPV_DIR "${CMAKE_BINARY_DIR}/spv")
+        file(MAKE_DIRECTORY "${SCORIA_SPV_DIR}")
+        foreach(_src ${SCORIA_SHADER_SRCS})
+            get_filename_component(_stem "${_src}" NAME_WE)
+            set(_spv "${SCORIA_SPV_DIR}/${_stem}.spv")
+            add_custom_command(
+                OUTPUT "${_spv}"
+                COMMAND "${SCORIA_GLSLC}" --target-env=vulkan1.3 -O -fshader-stage=compute
+                        -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+                        "${_src}" -o "${_spv}"
+                DEPENDS "${_src}" ${SCORIA_SHADER_HDRS}
+                COMMENT "Compiling GLSL ${_stem}.glsl -> spv/${_stem}.spv"
+                VERBATIM
+            )
+            list(APPEND SCORIA_SPV_OUTPUTS "${_spv}")
+        endforeach()
+        add_custom_target(scoria_shaders ALL DEPENDS ${SCORIA_SPV_OUTPUTS})
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_bench.c")
+        add_executable(test_vk_bench
+            src/vk_core.c
+            tests/test_vk_bench.c
+        )
+        target_include_directories(test_vk_bench PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${SCORIA_VK_INCLUDE}"
+        )
+        target_link_libraries(test_vk_bench PRIVATE "${SCORIA_VK_LIB}")
+        if(WIN32)
+            target_link_libraries(test_vk_bench PRIVATE kernel32)
+        endif()
+        if(TARGET scoria_shaders)
+            add_dependencies(test_vk_bench scoria_shaders)
+        endif()
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_kernels.c")
+        add_executable(test_vk_kernels
+            src/vk_core.c
+            tests/test_vk_kernels.c
+        )
+        target_include_directories(test_vk_kernels PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${SCORIA_VK_INCLUDE}"
+        )
+        target_link_libraries(test_vk_kernels PRIVATE "${SCORIA_VK_LIB}")
+        if(WIN32)
+            target_link_libraries(test_vk_kernels PRIVATE kernel32)
+        endif()
+        if(TARGET scoria_shaders)
+            add_dependencies(test_vk_kernels scoria_shaders)
+        endif()
     endif()
 endif()
