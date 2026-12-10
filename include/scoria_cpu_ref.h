@@ -126,6 +126,14 @@ void sc_deltanet_step_f32(
     uint32_t     head_dim
 );
 
+/* Direct 4KB-aligned NO_BUFFERING slice read (handles partial EOF sectors safely) */
+const void *sc_cpu_pread_slice_nb(
+    void          *file_handle,
+    sc_slice_loc_t loc,
+    void          *aligned_buf,
+    size_t         buf_cap
+);
+
 /* ---- Context lifecycle & execution ---- */
 
 /*

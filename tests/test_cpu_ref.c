@@ -10,6 +10,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <direct.h>
+#include <malloc.h>
 #include <windows.h>
 #define sc_mkdir(p) _mkdir(p)
 #else
@@ -819,12 +820,64 @@ static void test_qsa_over_2048(void) {
     printf("PASS: QSA sparse top-512 pools + tail at 2061 tokens (515 visible pools, F16 vs Q8 cos=%.6f)\n", cos_sim);
 }
 
+/* ---- Unit Test 6: Win32 FILE_FLAG_NO_BUFFERING partial EOF-sector read (Shard 2 % 4096 == 192) ---- */
+static void test_no_buffering_eof_sector(void) {
+#ifdef _WIN32
+    char tmp_dir[MAX_PATH], tmp_path[MAX_PATH];
+    DWORD dlen = GetTempPathA(MAX_PATH, tmp_dir);
+    CHECK(dlen > 0 && dlen < MAX_PATH, "GetTempPathA failed");
+    UINT uid = GetTempFileNameA(tmp_dir, "sce", 0, tmp_path);
+    CHECK(uid != 0, "GetTempFileNameA failed");
+
+    const size_t file_len = 4096U + 192U; /* Exact Shard 2 tail modulus: % 4096 == 192 */
+    uint8_t *ref = (uint8_t *)malloc(file_len);
+    for (size_t i = 0; i < file_len; ++i) ref[i] = (uint8_t)((i * 131U + 17U) & 0xFFU);
+
+    FILE *fp = fopen(tmp_path, "wb");
+    CHECK(fp != NULL, "fopen temp write failed");
+    if (fp) {
+        CHECK(fwrite(ref, 1U, file_len, fp) == file_len, "fwrite temp failed");
+        fclose(fp);
+    }
+
+    HANDLE h = CreateFileA(tmp_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "CreateFileA(NO_BUFFERING) failed");
+
+    uint8_t *buf = (uint8_t *)_aligned_malloc(8192U, 4096U);
+    CHECK(buf != NULL, "_aligned_malloc failed");
+    if (h != INVALID_HANDLE_VALUE && buf != NULL) {
+        /* Case A: final 80-byte PLE row inside partial EOF sector [4208..4288) */
+        sc_slice_loc_t loc_a = sc_make_slice_loc(4208ULL, 80U, 1U, SC_TYPE_Q4_1);
+        const void *pa = sc_cpu_pread_slice_nb((void *)h, loc_a, buf, 8192U);
+        CHECK(pa != NULL && memcmp(pa, ref + 4208U, 80U) == 0, "EOF partial-sector read mismatch");
+
+        /* Case B: 80-byte row straddling sector boundary into partial EOF sector [4032..4112) */
+        sc_slice_loc_t loc_b = sc_make_slice_loc(4032ULL, 80U, 1U, SC_TYPE_Q4_1);
+        const void *pb = sc_cpu_pread_slice_nb((void *)h, loc_b, buf, 8192U);
+        CHECK(pb != NULL && memcmp(pb, ref + 4032U, 80U) == 0, "EOF straddle-sector read mismatch");
+
+        /* Case C: out-of-bounds read past EOF [4240..4320) must return NULL cleanly */
+        sc_slice_loc_t loc_c = sc_make_slice_loc(4240ULL, 80U, 1U, SC_TYPE_Q4_1);
+        const void *pc = sc_cpu_pread_slice_nb((void *)h, loc_c, buf, 8192U);
+        CHECK(pc == NULL, "past-EOF read should return NULL");
+    }
+
+    if (buf) _aligned_free(buf);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    DeleteFileA(tmp_path);
+    free(ref);
+    printf("PASS: Win32 NO_BUFFERING partial EOF-sector (4288B, %%4096==192) + straddle + OOB guard\n");
+#endif
+}
+
 static int run_self_tests(void) {
     test_ple_hash();
     test_imrope();
     test_exact_block_math();
     test_synthetic_end_to_end();
     test_qsa_over_2048();
+    test_no_buffering_eof_sector();
     if (g_fails != 0) {
         fprintf(stderr, "SELF-TEST FAILED: %d errors\n", g_fails);
         return 1;

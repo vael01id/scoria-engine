@@ -473,15 +473,21 @@ static bool ensure_io_buf(sc_cpu_ctx_t *ctx, int slot, size_t need) {
     return ctx->io_buf[slot] != NULL;
 }
 
-static const void *read_slice_direct(sc_cpu_ctx_t *ctx, int slot, sc_slice_loc_t loc) {
-    if (!ensure_io_buf(ctx, slot, (size_t)loc.aligned_len)) return NULL;
+const void *sc_cpu_pread_slice_nb(
+    void          *file_handle,
+    sc_slice_loc_t loc,
+    void          *aligned_buf,
+    size_t         buf_cap
+) {
+    if (!aligned_buf || buf_cap < (size_t)loc.aligned_len) return NULL;
 #ifdef _WIN32
-    HANDLE h = ctx->h_shard[loc.shard_id];
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    uint8_t *dst = ctx->io_buf[slot];
+    HANDLE h = (HANDLE)file_handle;
+    if (h == INVALID_HANDLE_VALUE || h == NULL) return NULL;
+    uint8_t *dst = (uint8_t *)aligned_buf;
     uint64_t off = loc.aligned_off;
     uint32_t rem = loc.aligned_len;
     uint32_t total_got = 0U;
+    const uint32_t need = (uint32_t)loc.head_pad + loc.logical_len;
     while (rem > 0U) {
         OVERLAPPED ov;
         memset(&ov, 0, sizeof(ov));
@@ -491,19 +497,31 @@ static const void *read_slice_direct(sc_cpu_ctx_t *ctx, int slot, sc_slice_loc_t
         if (!ReadFile(h, dst + total_got, (DWORD)rem, &got, &ov)) {
             return NULL;
         }
-        if (got == 0) break; /* EOF */
         total_got += (uint32_t)got;
-        off       += (uint64_t)got;
-        rem       -= (uint32_t)got;
+        /* Break on EOF or full payload so we never issue an unaligned second NO_BUFFERING ReadFile */
+        if (got == 0 || (uint32_t)got < rem || total_got >= need) {
+            break;
+        }
+        off += (uint64_t)got;
+        rem -= (uint32_t)got;
     }
-    if (total_got < (uint32_t)loc.head_pad + loc.logical_len) return NULL;
+    if (total_got < need) return NULL;
     return dst + loc.head_pad;
 #else
-    FILE *fp = ctx->fp_shard[loc.shard_id];
+    FILE *fp = (FILE *)file_handle;
     if (!fp) return NULL;
     if (fseeko(fp, (off_t)loc.file_off, SEEK_SET) != 0) return NULL;
-    if (fread(ctx->io_buf[slot], 1U, (size_t)loc.logical_len, fp) != (size_t)loc.logical_len) return NULL;
-    return ctx->io_buf[slot];
+    if (fread(aligned_buf, 1U, (size_t)loc.logical_len, fp) != (size_t)loc.logical_len) return NULL;
+    return aligned_buf;
+#endif
+}
+
+static const void *read_slice_direct(sc_cpu_ctx_t *ctx, int slot, sc_slice_loc_t loc) {
+    if (!ensure_io_buf(ctx, slot, (size_t)loc.aligned_len)) return NULL;
+#ifdef _WIN32
+    return sc_cpu_pread_slice_nb((void *)ctx->h_shard[loc.shard_id], loc, ctx->io_buf[slot], ctx->io_cap[slot]);
+#else
+    return sc_cpu_pread_slice_nb((void *)ctx->fp_shard[loc.shard_id], loc, ctx->io_buf[slot], ctx->io_cap[slot]);
 #endif
 }
 
