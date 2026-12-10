@@ -36,7 +36,6 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared float s_sg[8];
-shared int   s_q[128];
 
 void main() {
     F32Buf A   = F32Buf(pc.a_bda);
@@ -73,11 +72,12 @@ void main() {
             return;
         }
 
-        /* mode == 5: emit both F32 xn (out_bda) and BlockQ8_1 xn_q8 (c_bda) */
+        /* mode == 5: emit both F32 xn (out_bda) and BlockQ8_1 xn_q8 (c_bda) — ZERO loop barriers! */
         BlockQ8_1Buf Q8 = BlockQ8_1Buf(pc.c_bda);
         uint sg   = gl_SubgroupID;
         uint lane = gl_SubgroupInvocationID;
         uint nb_d = pc.D >> 5u;
+        uint qi   = (lane & 7u) * 4u;
         for (uint off = 0u; off < pc.D; off += 128u) {
             uint i = off + tid;
             float yv = 0.0;
@@ -90,24 +90,21 @@ void main() {
             float d     = amax / 127.0;
             float id    = (d != 0.0) ? (1.0 / d) : 0.0;
             int   q     = clamp(int(round(yv * id)), -127, 127);
-            s_q[tid]    = q;
             int   sum_q = subgroupAdd(q);
-            barrier();
+            int   q0    = subgroupShuffle(q, qi);
+            int   q1    = subgroupShuffle(q, qi + 1u);
+            int   q2    = subgroupShuffle(q, qi + 2u);
+            int   q3    = subgroupShuffle(q, qi + 3u);
 
             uint blk = (off >> 5u) + sg;
             if (blk < nb_d) {
                 uint out_blk = ms * nb_d + blk;
-                if (lane < 8u) {
-                    uint qb = sg * 32u + lane * 4u;
-                    Q8.b[out_blk].qs[lane] = sc_pack_i8x4(
-                        s_q[qb], s_q[qb + 1u], s_q[qb + 2u], s_q[qb + 3u]);
-                }
+                if (lane < 8u) Q8.b[out_blk].qs[lane] = sc_pack_i8x4(q0, q1, q2, q3);
                 if (lane == 0u) {
                     Q8.b[out_blk].d = sc_to_f16_rte(d);
                     Q8.b[out_blk].s = sc_to_f16_rte(float(sum_q) * d);
                 }
             }
-            barrier();
         }
         return;
     }
@@ -124,26 +121,25 @@ void main() {
         }
         float v = (i < pc.D) ? sc_silu(A.d[m * stride + i]) : 0.0;
         if (pc.c_bda != 0ul) {
+            uint sg   = gl_SubgroupID;
+            uint lane = gl_SubgroupInvocationID;
+            uint qi   = (lane & 7u) * 4u;
             float amax  = subgroupMax(abs(v));
             float d     = amax / 127.0;
             float id    = (d != 0.0) ? (1.0 / d) : 0.0;
             int   q     = clamp(int(round(v * id)), -127, 127);
-            s_q[tid]    = q;
             int   sum_q = subgroupAdd(q);
-            barrier();
+            int   q0    = subgroupShuffle(q, qi);
+            int   q1    = subgroupShuffle(q, qi + 1u);
+            int   q2    = subgroupShuffle(q, qi + 2u);
+            int   q3    = subgroupShuffle(q, qi + 3u);
 
-            uint sg   = gl_SubgroupID;
-            uint lane = gl_SubgroupInvocationID;
             uint nb   = pc.D >> 5u;
             uint blk  = gl_WorkGroupID.x * 4u + sg;
             if (blk < nb) {
                 BlockQ8_1Buf Q8 = BlockQ8_1Buf(pc.c_bda);
                 uint out_blk = m * nb + blk;
-                if (lane < 8u) {
-                    uint qb = sg * 32u + lane * 4u;
-                    Q8.b[out_blk].qs[lane] = sc_pack_i8x4(
-                        s_q[qb], s_q[qb + 1u], s_q[qb + 2u], s_q[qb + 3u]);
-                }
+                if (lane < 8u) Q8.b[out_blk].qs[lane] = sc_pack_i8x4(q0, q1, q2, q3);
                 if (lane == 0u) {
                     Q8.b[out_blk].d = sc_to_f16_rte(d);
                     Q8.b[out_blk].s = sc_to_f16_rte(float(sum_q) * d);
@@ -169,26 +165,25 @@ void main() {
             OUT.d[m * pc.D + i] = out_v;
         }
         if (pc.c_bda != 0ul) {
+            uint sg   = gl_SubgroupID;
+            uint lane = gl_SubgroupInvocationID;
+            uint qi   = (lane & 7u) * 4u;
             float amax  = subgroupMax(abs(out_v));
             float d     = amax / 127.0;
             float id    = (d != 0.0) ? (1.0 / d) : 0.0;
             int   q     = clamp(int(round(out_v * id)), -127, 127);
-            s_q[tid]    = q;
             int   sum_q = subgroupAdd(q);
-            barrier();
+            int   q0    = subgroupShuffle(q, qi);
+            int   q1    = subgroupShuffle(q, qi + 1u);
+            int   q2    = subgroupShuffle(q, qi + 2u);
+            int   q3    = subgroupShuffle(q, qi + 3u);
 
-            uint sg   = gl_SubgroupID;
-            uint lane = gl_SubgroupInvocationID;
             uint nb   = pc.D >> 5u;
             uint blk  = gl_WorkGroupID.x * 4u + sg;
             if (blk < nb) {
                 BlockQ8_1Buf Q8 = BlockQ8_1Buf(pc.c_bda);
                 uint out_blk = m * nb + blk;
-                if (lane < 8u) {
-                    uint qb = sg * 32u + lane * 4u;
-                    Q8.b[out_blk].qs[lane] = sc_pack_i8x4(
-                        s_q[qb], s_q[qb + 1u], s_q[qb + 2u], s_q[qb + 3u]);
-                }
+                if (lane < 8u) Q8.b[out_blk].qs[lane] = sc_pack_i8x4(q0, q1, q2, q3);
                 if (lane == 0u) {
                     Q8.b[out_blk].d = sc_to_f16_rte(d);
                     Q8.b[out_blk].s = sc_to_f16_rte(float(sum_q) * d);

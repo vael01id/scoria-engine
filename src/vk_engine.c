@@ -235,7 +235,21 @@ typedef struct {
     uint32_t pad;
 } pc_rmsnorm_rope_t;
 
-_Static_assert(sizeof(pc_quant_q8_1_t)  == 24, "pc_quant_q8_1_t");
+typedef struct {
+    uint64_t gate_bda;
+    uint64_t up_bda;
+    uint64_t down_bda;
+    uint64_t x_q8_bda;
+    uint64_t inter_bda;
+    uint64_t inter_q8_bda;
+    uint64_t out_bda;
+    uint32_t M;
+    uint32_t pad;
+    float    rw[4];
+} sc_moe_desc_t;
+
+_Static_assert(sizeof(sc_moe_desc_t)     == 80,  "sc_moe_desc_t");
+_Static_assert(sizeof(pc_quant_q8_1_t)   == 24,  "pc_quant_q8_1_t");
 _Static_assert(sizeof(pc_matvec_t)      == 48, "pc_matvec_t");
 _Static_assert(sizeof(pc_moe_swiglu_t)  == 72, "pc_moe_swiglu_t");
 _Static_assert(sizeof(pc_hc_t)          == 56, "pc_hc_t");
@@ -358,7 +372,7 @@ struct sc_engine {
 
     /* Pipelines */
     sc_vk_pipeline_t   p_quant_q8_1;
-    sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_q8_0, p_mv_q4_k, p_mv_q4_k_w64, p_mv_q5_k, p_mv_iq4_xs;
+    sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_q8_0, p_mv_q4_k, p_mv_q5_k, p_mv_iq4_xs;
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
     sc_vk_pipeline_t   p_ple;
@@ -662,6 +676,7 @@ static VkCommandBuffer comp_begin(sc_engine_t *eng) {
 
 static uint64_t comp_submit(sc_engine_t *eng, VkCommandBuffer cmd, VkSemaphore wait_sem, uint64_t wait_val) {
     vkEndCommandBuffer(cmd);
+    _mm_sfence();
     uint64_t sig = ++eng->comp_val;
     uint32_t idx = (eng->comp_cur + SC_COMP_CMDS - 1U) % SC_COMP_CMDS;
     for (uint32_t i = 0; i < SC_COMP_CMDS; ++i) {
@@ -772,9 +787,7 @@ static void cmd_matvec_rows(
     uint32_t            accum,
     float               scale
 ) {
-    const sc_vk_pipeline_t *p = (mat->type == SC_TYPE_Q4_K && mat->ne0 >= 2048U && row_count >= 1024U)
-        ? &eng->p_mv_q4_k_w64
-        : matvec_pipe(eng, mat->type);
+    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type);
     VkDeviceAddress x_use = x_f32;
     if (mat_needs_q8_1(mat->type)) {
         if (x_q8 == 0) {
@@ -1576,7 +1589,6 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_mv_f16,      "matvec_f16.spv",     sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_q8_0,     "matvec_q8_0.spv",    sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_q4_k,     "matvec_q4_k.spv",    sizeof(pc_matvec_t),       32U, NULL);
-    LOAD_PIPE(eng->p_mv_q4_k_w64, "matvec_q4_k.spv",    sizeof(pc_matvec_t),       64U, NULL);
     LOAD_PIPE(eng->p_mv_q5_k,     "matvec_q5_k.spv",    sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_rmsnorm_rope,"rmsnorm_rope.spv",   sizeof(pc_rmsnorm_rope_t), 32U, NULL);
@@ -1592,7 +1604,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     for (uint32_t kv_mode = 0; kv_mode < 2U; ++kv_mode) {
         VkSpecializationMapEntry e = { 0, 0, sizeof(uint32_t) };
         VkSpecializationInfo si = { 1, &e, sizeof(uint32_t), &kv_mode };
-        LOAD_PIPE(eng->p_qsa_attn[kv_mode], "qsa_attn.spv", sizeof(pc_qsa_attn_t), 32U, &si);
+        LOAD_PIPE(eng->p_qsa_attn[kv_mode], "qsa_attn.spv", sizeof(pc_qsa_attn_t), 64U, &si);
     }
 
     for (uint32_t ec = 0; ec < 3U; ++ec) {
@@ -1744,8 +1756,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->scratch_slab, inter_one_sz,                                           64, NULL, &eng->bda_shexp_g, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, inter_one_sz,                                           64, NULL, &eng->bda_shexp_u, NULL);
 
-    /* 5. Allocate Control/Upload BAR slab (heap[2], 8 MiB) & Fast Cached Readback slab (heap[1] HOST_CACHED, 8 MiB) */
-    sc_vk_mem_kind_t bar_kind = (eng->vk.mem_type_idx[SC_VK_MEM_BAR] >= 0) ? SC_VK_MEM_BAR : SC_VK_MEM_HOST_CACHED;
+    /* 5. Allocate Control/Upload slab in coherent HOST_CACHED (heap[1], hardware-snooped, zero WC hazards) */
+    sc_vk_mem_kind_t bar_kind = (eng->vk.mem_type_idx[SC_VK_MEM_HOST_CACHED] >= 0) ? SC_VK_MEM_HOST_CACHED : SC_VK_MEM_BAR;
     if (!sc_vk_slab_alloc(&eng->vk, 8ULL * 1024ULL * 1024ULL, bar_kind, 0, &eng->bar_slab)) {
         set_err(err_buf, err_cap, "bar_slab alloc failed");
         return -5;
@@ -2225,7 +2237,6 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_f16);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k);
-    sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
@@ -2294,27 +2305,51 @@ static void cmd_dispatch_expert_batch(
 
     const sc_vk_pipeline_t *p0 = &eng->p_moe_swiglu[exp_class][0];
     const sc_vk_pipeline_t *p1 = &eng->p_moe_swiglu[exp_class][1];
-    uint32_t rpw0 = 128U / (p0->subgroup_size ? p0->subgroup_size : 32U);
-    uint32_t rpw1 = 128U / (p1->subgroup_size ? p1->subgroup_size : 32U);
+    uint32_t sg0  = p0->subgroup_size ? p0->subgroup_size : 32U;
+    uint32_t sg1  = p1->subgroup_size ? p1->subgroup_size : 32U;
+    uint32_t rpw0 = 128U / sg0;
+    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (256U / sg1) : (128U / sg1);
     uint32_t gx0  = (F + rpw0 - 1U) / rpw0;
     uint32_t gx1  = (H + rpw1 - 1U) / rpw1;
 
-    VkDeviceAddress g_bdas[SC_MAX_ACTIVE_EXPS], u_bdas[SC_MAX_ACTIVE_EXPS], d_bdas[SC_MAX_ACTIVE_EXPS];
+    /* Populate batched ExpDesc table in a rotating 4-slot ring inside bar_ctrl (zero same-offset reuse!) */
+    const uint64_t desc_off = 4608ULL + (uint64_t)(eng->comp_cur & 3U) * 4096ULL;
+    sc_moe_desc_t *descs = (sc_moe_desc_t *)(eng->bar_ctrl_ptr + desc_off);
+    const VkDeviceAddress desc_bda = eng->bar_ctrl_bda + desc_off;
     for (uint32_t i = 0; i < n_list; ++i) {
-        const sc_active_exp_t *a = &act[u_list[i]];
+        uint32_t u = u_list[i];
+        const sc_active_exp_t *a = &act[u];
+        VkDeviceAddress g_b, u_b, d_b;
         if (a->is_hit_gpu) {
-            g_bdas[i] = a->cslot.gpu_bda;
-            u_bdas[i] = g_bdas[i] + a->loc[SC_EXP_GATE].logical_len;
-            d_bdas[i] = u_bdas[i] + a->loc[SC_EXP_UP].logical_len;
+            g_b = a->cslot.gpu_bda;
+            u_b = g_b + a->loc[SC_EXP_GATE].logical_len;
+            d_b = u_b + a->loc[SC_EXP_UP].logical_len;
         } else if (a->is_hit_t2) {
-            g_bdas[i] = staging_slot_bda(eng, a->st_slot);
-            u_bdas[i] = g_bdas[i] + a->loc[SC_EXP_GATE].logical_len;
-            d_bdas[i] = u_bdas[i] + a->loc[SC_EXP_UP].logical_len;
+            g_b = staging_slot_bda(eng, a->st_slot);
+            u_b = g_b + a->loc[SC_EXP_GATE].logical_len;
+            d_b = u_b + a->loc[SC_EXP_UP].logical_len;
         } else {
             VkDeviceAddress sb = staging_slot_bda(eng, a->st_slot);
-            g_bdas[i] = sb + a->data_off[SC_EXP_GATE];
-            u_bdas[i] = sb + a->data_off[SC_EXP_UP];
-            d_bdas[i] = sb + a->data_off[SC_EXP_DOWN];
+            g_b = sb + a->data_off[SC_EXP_GATE];
+            u_b = sb + a->data_off[SC_EXP_UP];
+            d_b = sb + a->data_off[SC_EXP_DOWN];
+        }
+        VkDeviceAddress eb = eng->bda_moe_exp + (uint64_t)u * exp_slot_stride;
+        sc_moe_desc_t *ed = &descs[i];
+        ed->gate_bda     = g_b;
+        ed->up_bda       = u_b;
+        ed->down_bda     = d_b;
+        ed->x_q8_bda     = (a->n_toks == 1U) ? (eng->bda_cur_q8 + (uint64_t)a->only_m * x_q8_tok_stride) : eng->bda_cur_q8;
+        ed->inter_bda    = eng->bda_moe_inter    + (uint64_t)u * inter_slot_stride;
+        ed->inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)u * inter_q8_stride;
+        ed->out_bda      = (a->n_toks == 1U) ? (eb + (uint64_t)a->only_m * out_tok_stride) : eb;
+        ed->M            = (a->n_toks == 1U) ? 1U : M;
+        ed->pad          = 0U;
+        ed->rw[0] = ed->rw[1] = ed->rw[2] = ed->rw[3] = 0.0f;
+        if (a->n_toks == 1U) {
+            ed->rw[0] = a->rw[a->only_m];
+        } else {
+            for (uint32_t m = 0; m < M; ++m) ed->rw[m] = a->rw[m];
         }
     }
 
@@ -2322,7 +2357,7 @@ static void cmd_dispatch_expert_batch(
     const VkDeviceAddress shexp_inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_q8_stride;
     const bool do_shexp = include_shexp && (L->ffn_gate_shexp.bda != 0);
 
-    /* Pass 1: ALL Stage 0 (gate + up -> SiLU*up) in parallel — ZERO barriers between experts! */
+    /* Pass 1: Shared expert + ONE batched Stage 0 dispatch for ALL routed experts! */
     if (do_shexp) {
         if (shexp_is_q8) {
             const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[2][0];
@@ -2339,25 +2374,19 @@ static void cmd_dispatch_expert_batch(
             cmd_matvec(eng, cmd, &L->ffn_up_shexp,   eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_u, M, 0U, 1.0f);
         }
     }
-    for (uint32_t i = 0; i < n_list; ++i) {
-        uint32_t u = u_list[i];
-        const sc_active_exp_t *a = &act[u];
-        VkDeviceAddress ib = eng->bda_moe_inter + (uint64_t)u * inter_slot_stride;
-        pc_moe_swiglu_t pc = {
-            .gate_bda = g_bdas[i], .up_bda = u_bdas[i], .down_bda = d_bdas[i],
-            .x_q8_bda = (a->n_toks == 1U) ? (eng->bda_cur_q8 + (uint64_t)a->only_m * x_q8_tok_stride) : eng->bda_cur_q8,
-            .out_bda  = ib,
-            .hidden   = H, .ff_dim = F,
-            .M        = (a->n_toks == 1U) ? 1U : M,
-            .accum    = 0U,
-            .rw       = { 0.0f, 0.0f, 0.0f, 0.0f }
+    if (n_list > 0U) {
+        pc_moe_swiglu_t pc0 = {
+            .gate_bda = desc_bda, .up_bda = 0ULL, .down_bda = 0ULL,
+            .x_q8_bda = 0ULL, .out_bda = 0ULL,
+            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
         };
-        sc_vk_cmd_dispatch(cmd, p0, &pc, gx0, 1U, 1U);
+        sc_vk_cmd_dispatch(cmd, p0, &pc0, gx0, n_list, 1U);
     }
     if (!do_shexp && n_list == 0U) return;
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* Pass 2: ALL quant_q8_1 (+ fused hybrid-q4 shexp silu*u*gate -> q8_1) in parallel! */
+    /* Pass 2: Shared expert quant + ONE batched quant_q8_1 dispatch (mode 2) for ALL routed experts! */
     if (do_shexp) {
         if (shexp_is_q8) {
             cmd_quant_q8_1(eng, cmd, shexp_inter_bda, shexp_inter_q8_bda, Fsh, M);
@@ -2370,22 +2399,21 @@ static void cmd_dispatch_expert_batch(
             sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm1, ((Fsh >> 5U) + 3U) / 4U, M, 1U);
         }
     }
-    for (uint32_t i = 0; i < n_list; ++i) {
-        uint32_t u = u_list[i];
-        const sc_active_exp_t *a = &act[u];
-        uint32_t em = (a->n_toks == 1U) ? 1U : M;
-        cmd_quant_q8_1(eng, cmd,
-                       eng->bda_moe_inter    + (uint64_t)u * inter_slot_stride,
-                       eng->bda_moe_inter_q8 + (uint64_t)u * inter_q8_stride,
-                       F, em);
+    if (n_list > 0U) {
+        pc_moe_reduce_t pm2 = {
+            .exp_bda = desc_bda, .shexp_bda = 0ULL, .map_bda = 0ULL, .res_hc_bda = 0ULL, .inj_bda = 0ULL,
+            .D = F, .hc = eng->hp.hc_count, .M = M, .top_k = 0U, .mode = 2U
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm2, ((F >> 5U) + 3U) / 4U, M, n_list);
     }
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* Pass 3: ALL Stage 1 (down projection) in parallel — ZERO barriers between experts! */
+    /* Pass 3: Shared expert down + ONE batched Stage 1 dispatch (2 rows/Wave32) for ALL routed experts! */
     if (do_shexp) {
         if (shexp_is_q8) {
             const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[2][1];
-            uint32_t srpw1 = 128U / (ps1->subgroup_size ? ps1->subgroup_size : 32U);
+            uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
+            uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (256U / ssg1) : (128U / ssg1);
             pc_moe_swiglu_t pc = {
                 .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
                 .x_q8_bda = shexp_inter_q8_bda, .out_bda = eng->bda_moe_shexp,
@@ -2397,25 +2425,14 @@ static void cmd_dispatch_expert_batch(
             cmd_matvec(eng, cmd, &L->ffn_down_shexp, 0ULL, shexp_inter_q8_bda, eng->bda_moe_shexp, M, 0U, 1.0f);
         }
     }
-    for (uint32_t i = 0; i < n_list; ++i) {
-        uint32_t u = u_list[i];
-        const sc_active_exp_t *a = &act[u];
-        VkDeviceAddress eb = eng->bda_moe_exp + (uint64_t)u * exp_slot_stride;
-        pc_moe_swiglu_t pc = {
-            .gate_bda = g_bdas[i], .up_bda = u_bdas[i], .down_bda = d_bdas[i],
-            .x_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)u * inter_q8_stride,
-            .out_bda  = (a->n_toks == 1U) ? (eb + (uint64_t)a->only_m * out_tok_stride) : eb,
-            .hidden   = H, .ff_dim = F,
-            .M        = (a->n_toks == 1U) ? 1U : M,
-            .accum    = 0U,
-            .rw       = { 0.0f, 0.0f, 0.0f, 0.0f }
+    if (n_list > 0U) {
+        pc_moe_swiglu_t pc1 = {
+            .gate_bda = desc_bda, .up_bda = 0ULL, .down_bda = 0ULL,
+            .x_q8_bda = 0ULL, .out_bda = 0ULL,
+            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
         };
-        if (a->n_toks == 1U) {
-            pc.rw[0] = a->rw[a->only_m];
-        } else {
-            for (uint32_t m = 0; m < M; ++m) pc.rw[m] = a->rw[m];
-        }
-        sc_vk_cmd_dispatch(cmd, p1, &pc, gx1, 1U, 1U);
+        sc_vk_cmd_dispatch(cmd, p1, &pc1, gx1, n_list, 1U);
     }
 }
 

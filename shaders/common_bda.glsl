@@ -11,6 +11,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 /* Primitive BDA buffer views */
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf {

@@ -35,7 +35,6 @@ shared float s_v[4][128];
 shared float s_out[4][128];
 shared float s_beta[4];
 shared float s_decay[4];
-shared int   s_q8[128];
 
 float wg_sum_128(float v) {
     float sg = subgroupAdd(v);
@@ -170,22 +169,20 @@ void main() {
             float d     = amax / 127.0;
             float id    = (d != 0.0) ? (1.0 / d) : 0.0;
             int   q     = clamp(int(round(val * id)), -127, 127);
-            s_q8[tid]   = q;
             int   sum_q = subgroupAdd(q);
-            barrier();
+            uint  qi    = (lane & 7u) * 4u;
+            int   q0    = subgroupShuffle(q, qi);
+            int   q1    = subgroupShuffle(q, qi + 1u);
+            int   q2    = subgroupShuffle(q, qi + 2u);
+            int   q3    = subgroupShuffle(q, qi + 3u);
 
             BlockQ8_1Buf Q8 = BlockQ8_1Buf(pc.qkv_out_bda);
             uint out_blk = m * 128u + h * 4u + sg_id;
-            if (lane < 8u) {
-                uint base = sg_id * 32u + lane * 4u;
-                Q8.b[out_blk].qs[lane] = sc_pack_i8x4(
-                    s_q8[base], s_q8[base + 1u], s_q8[base + 2u], s_q8[base + 3u]);
-            }
+            if (lane < 8u) Q8.b[out_blk].qs[lane] = sc_pack_i8x4(q0, q1, q2, q3);
             if (lane == 0u) {
                 Q8.b[out_blk].d = sc_to_f16_rte(d);
                 Q8.b[out_blk].s = sc_to_f16_rte(float(sum_q) * d);
             }
-            barrier();
         } else {
             F32Buf(pc.qkv_out_bda).d[o_idx] = val;
         }

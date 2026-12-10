@@ -13,8 +13,6 @@ layout(push_constant) uniform Push {
     uint     M;
 } pc;
 
-shared int s_q[32];
-
 void main() {
     uint blk = gl_WorkGroupID.x;
     uint m   = gl_WorkGroupID.y;
@@ -30,18 +28,17 @@ void main() {
     float d    = amax / 127.0;
     float id   = (d != 0.0) ? (1.0 / d) : 0.0;
     int   q    = clamp(int(round(v * id)), -127, 127);
-
-    s_q[tid] = q;
-    int sum_q = subgroupAdd(q);
-    barrier();
+    int   sumq = subgroupAdd(q);
+    uint  qi   = (tid & 7u) * 4u;
+    int   q0   = subgroupShuffle(q, qi);
+    int   q1   = subgroupShuffle(q, qi + 1u);
+    int   q2   = subgroupShuffle(q, qi + 2u);
+    int   q3   = subgroupShuffle(q, qi + 3u);
 
     uint out_blk = m * nb + blk;
-    if (tid < 8u) {
-        uint base = tid * 4u;
-        dst.b[out_blk].qs[tid] = sc_pack_i8x4(s_q[base], s_q[base + 1u], s_q[base + 2u], s_q[base + 3u]);
-    }
+    if (tid < 8u) dst.b[out_blk].qs[tid] = sc_pack_i8x4(q0, q1, q2, q3);
     if (tid == 0u) {
         dst.b[out_blk].d = sc_to_f16_rte(d);
-        dst.b[out_blk].s = sc_to_f16_rte(float(sum_q) * d);
+        dst.b[out_blk].s = sc_to_f16_rte(float(sumq) * d);
     }
 }
