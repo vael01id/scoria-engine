@@ -29,8 +29,12 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared float s_sg[8];
-shared vec4  s_q[32];
-shared vec4  s_k[32];
+shared vec4  s_q[4][32];
+shared vec4  s_k[4][32];
+shared float s_v[4][128];
+shared float s_out[4][128];
+shared float s_beta[4];
+shared float s_decay[4];
 
 float wg_sum_128(float v) {
     float sg = subgroupAdd(v);
@@ -89,10 +93,11 @@ void main() {
         return;
     }
 
-    /* mode == 1: State recurrence + RMSNorm(out, ssm_norm) * sigmoid(z) */
-    uint h  = gl_WorkGroupID.x; /* 0..31 */
-    uint kh = h % pc.n_k_heads; /* exact llama.cpp: iv1 % neq1 */
-    uint j  = tid;              /* 0..127: output/value row of state S[h, j, 0..127] */
+    /* mode == 1: Coalesced Wave32 recurrence + RMSNorm(out, ssm_norm) * sigmoid(z) */
+    uint h     = gl_WorkGroupID.x; /* 0..31 */
+    uint kh    = h % pc.n_k_heads; /* exact llama.cpp: iv1 % neq1 */
+    uint sg_id = gl_SubgroupID;          /* 0..3 */
+    uint lane  = gl_SubgroupInvocationID;/* 0..31 */
 
     F32Buf     QKV  = F32Buf(pc.qkv_in_bda);
     F32Buf     OUT  = F32Buf(pc.qkv_out_bda);
@@ -103,53 +108,54 @@ void main() {
     F32Buf     A    = F32Buf(pc.ssm_a_bda);
     F32Buf     NORM = F32Buf(pc.ssm_norm_bda);
 
-    const uint CONV_CH = 8192u;
-    const uint V_OFF   = 4096u; /* 16*128 (Q) + 16*128 (K) */
-    const uint K_OFF   = 2048u; /* 16*128 (Q) */
-    const float SCALE  = 0.08838834764831844; /* 1 / sqrt(128) */
+    const uint  CONV_CH = 8192u;
+    const uint  V_OFF   = 4096u; /* 16*128 (Q) + 16*128 (K) */
+    const uint  K_OFF   = 2048u; /* 16*128 (Q) */
+    const float SCALE   = 0.08838834764831844; /* 1 / sqrt(128) */
 
-    float norm_w  = NORM.d[j];
     float dt_bias = DT.d[h];
     float a_val   = A.d[h];
-    uint  s_row4  = (h * 128u + j) * 32u;
 
     for (uint m = 0u; m < pc.M; ++m) {
         uint qkv_base = m * CONV_CH;
         if (tid < 32u) {
             uint q_off = qkv_base + kh * 128u + tid * 4u;
             uint k_off = qkv_base + K_OFF + kh * 128u + tid * 4u;
-            s_q[tid] = vec4(QKV.d[q_off], QKV.d[q_off + 1u], QKV.d[q_off + 2u], QKV.d[q_off + 3u]);
-            s_k[tid] = vec4(QKV.d[k_off], QKV.d[k_off + 1u], QKV.d[k_off + 2u], QKV.d[k_off + 3u]);
+            s_q[m][tid] = vec4(QKV.d[q_off], QKV.d[q_off + 1u], QKV.d[q_off + 2u], QKV.d[q_off + 3u]);
+            s_k[m][tid] = vec4(QKV.d[k_off], QKV.d[k_off + 1u], QKV.d[k_off + 2u], QKV.d[k_off + 3u]);
         }
-        barrier();
-
-        float beta  = sc_sigmoid(BA.d[m * 64u + h]);
-        float alpha = BA.d[m * 64u + 32u + h];
-        float g     = sc_softplus(alpha + dt_bias) * a_val;
-        float decay = exp(g);
-        float vj    = QKV.d[qkv_base + V_OFF + h * 128u + j];
-
-        /* Pass 1: decay S and compute kv_mem[j] = dot(S[h, j, :], k) */
-        float kv_mem = 0.0;
-        for (uint i4 = 0u; i4 < 32u; ++i4) {
-            vec4 sv = S4.d[s_row4 + i4] * decay;
-            S4.d[s_row4 + i4] = sv;
-            kv_mem += dot(sv, s_k[i4]);
+        s_v[m][tid] = QKV.d[qkv_base + V_OFF + h * 128u + tid];
+        if (tid == 0u) {
+            float alpha = BA.d[m * 64u + 32u + h];
+            s_beta[m]   = sc_sigmoid(BA.d[m * 64u + h]);
+            s_decay[m]  = exp(sc_softplus(alpha + dt_bias) * a_val);
         }
-        float delta_j = (vj - kv_mem) * beta;
+    }
+    barrier();
 
-        /* Pass 2: S[h, j, :] += delta_j * k and out[j] = dot(S[h, j, :], q) * scale */
-        float out_j = 0.0;
-        for (uint i4 = 0u; i4 < 32u; ++i4) {
-            vec4 sv = S4.d[s_row4 + i4] + delta_j * s_k[i4];
-            S4.d[s_row4 + i4] = sv;
-            out_j += dot(sv, s_q[i4]);
+    uint h_base = h * 128u * 32u;
+    for (uint j = sg_id; j < 128u; j += 4u) {
+        uint s_idx = h_base + j * 32u + lane;
+        vec4 sv = S4.d[s_idx];
+        for (uint m = 0u; m < pc.M; ++m) {
+            sv *= s_decay[m];
+            vec4 kv = s_k[m][lane];
+            float kv_mem  = subgroupAdd(dot(sv, kv));
+            float delta_j = (s_v[m][j] - kv_mem) * s_beta[m];
+            sv += delta_j * kv;
+            float out_j = subgroupAdd(dot(sv, s_q[m][lane])) * SCALE;
+            if (lane == 0u) s_out[m][j] = out_j;
         }
-        out_j *= SCALE;
+        S4.d[s_idx] = sv;
+    }
+    barrier();
 
+    float norm_w = NORM.d[tid];
+    for (uint m = 0u; m < pc.M; ++m) {
+        float out_j   = s_out[m][tid];
         float ss      = wg_sum_128(out_j * out_j);
         float inv_rms = inversesqrt(ss / 128.0 + pc.eps);
-        uint  o_idx   = m * 4096u + h * 128u + j;
+        uint  o_idx   = m * 4096u + h * 128u + tid;
         OUT.d[o_idx]  = out_j * inv_rms * norm_w * sc_sigmoid(Z.d[o_idx]);
     }
 }

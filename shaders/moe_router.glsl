@@ -36,15 +36,19 @@ void main() {
     uint k4     = pc.K >> 2u;
     uint x_base = m * k4;
 
-    /* 1. Compute router logit for expert = tid */
+    /* 1. Compute router logit for expert = tid (or read precomputed F32 [M, n_experts] when pad != 0) */
     float logit = -3.402823466e+38;
     if (tid < pc.n_experts) {
-        uint w_base = tid * k4;
-        float acc = 0.0;
-        for (uint i = 0u; i < k4; ++i) {
-            acc += dot(W4.d[w_base + i], X4.d[x_base + i]);
+        if (pc.pad != 0u) {
+            logit = F32Buf(pc.w_router_bda).d[m * pc.n_experts + tid];
+        } else {
+            uint w_base = tid * k4;
+            float acc = 0.0;
+            for (uint i = 0u; i < k4; ++i) {
+                acc += dot(W4.d[w_base + i], X4.d[x_base + i]);
+            }
+            logit = acc;
         }
-        logit = acc;
     }
 
     /* 2. Softmax over n_experts */

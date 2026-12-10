@@ -130,6 +130,25 @@ typedef struct {
 } pc_deltanet_t;
 
 typedef struct {
+    uint64_t qkv_in_bda;
+    uint64_t qkv_out_bda;
+    uint64_t state_bda;
+    uint64_t w_conv_or_z;
+    uint64_t ba_bda;
+    uint64_t ssm_dt_bda;
+    uint64_t ssm_a_bda;
+    uint64_t ssm_norm_bda;
+    uint32_t M;
+    uint32_t mode;
+    float    eps;
+    uint32_t n_k_heads;
+    uint64_t ckpt_bda;
+    uint64_t ckpt_stride;
+    uint32_t n_save;
+    uint32_t out_q8;
+} pc_deltanet_ckpt_t;
+
+typedef struct {
     uint64_t a_bda;
     uint64_t b_bda;
     uint64_t c_bda;
@@ -220,7 +239,8 @@ _Static_assert(sizeof(pc_quant_q8_1_t)  == 24, "pc_quant_q8_1_t");
 _Static_assert(sizeof(pc_matvec_t)      == 48, "pc_matvec_t");
 _Static_assert(sizeof(pc_moe_swiglu_t)  == 72, "pc_moe_swiglu_t");
 _Static_assert(sizeof(pc_hc_t)          == 56, "pc_hc_t");
-_Static_assert(sizeof(pc_deltanet_t)    == 80, "pc_deltanet_t");
+_Static_assert(sizeof(pc_deltanet_t)      == 80,  "pc_deltanet_t");
+_Static_assert(sizeof(pc_deltanet_ckpt_t) == 104, "pc_deltanet_ckpt_t");
 _Static_assert(sizeof(pc_qsa_idx_t)     == 88, "pc_qsa_idx_t");
 _Static_assert(sizeof(pc_qsa_attn_t)    == 88, "pc_qsa_attn_t");
 _Static_assert(sizeof(pc_ple_t)         == 80, "pc_ple_t");
@@ -338,11 +358,12 @@ struct sc_engine {
 
     /* Pipelines */
     sc_vk_pipeline_t   p_quant_q8_1;
-    sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_q8_0, p_mv_q4_k, p_mv_q5_k, p_mv_iq4_xs;
+    sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_q8_0, p_mv_q4_k, p_mv_q4_k_w64, p_mv_q5_k, p_mv_iq4_xs;
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
     sc_vk_pipeline_t   p_ple;
     sc_vk_pipeline_t   p_deltanet;
+    sc_vk_pipeline_t   p_deltanet_ckpt;
     sc_vk_pipeline_t   p_qsa_idx;
     sc_vk_pipeline_t   p_qsa_attn[2];        /* 0=F16, 1=Q8_0 */
     sc_vk_pipeline_t   p_router;
@@ -751,7 +772,9 @@ static void cmd_matvec_rows(
     uint32_t            accum,
     float               scale
 ) {
-    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type);
+    const sc_vk_pipeline_t *p = (mat->type == SC_TYPE_Q4_K && mat->ne0 >= 2048U && row_count >= 1024U)
+        ? &eng->p_mv_q4_k_w64
+        : matvec_pipe(eng, mat->type);
     VkDeviceAddress x_use = x_f32;
     if (mat_needs_q8_1(mat->type)) {
         if (x_q8 == 0) {
@@ -801,7 +824,8 @@ static void cmd_hc_mix(
     const sc_gpu_mat_t *w_down_only,
     const sc_gpu_mat_t *w_up,
     VkDeviceAddress     out_mixed,
-    VkDeviceAddress     out_inject, /* 0 if head mix */
+    VkDeviceAddress     out_mixed_q8, /* optional BlockQ8_1 [M, D/32] (0 = skip) */
+    VkDeviceAddress     out_inject,   /* 0 if head mix */
     uint32_t            M
 ) {
     const uint32_t D     = eng->hp.hidden_size;
@@ -814,36 +838,34 @@ static void cmd_hc_mix(
     VkDeviceAddress lo   = eng->bda_b1;
     VkDeviceAddress gate = eng->bda_b2;
 
-    /* 1. Grouped RMSNorm per stream */
-    pc_hc_t pc0 = { res_hc, w_norm, 0, xn, D, hc, M, 0U, eps, 0U };
+    const sc_gpu_mat_t *wd = w_down_inj ? w_down_inj : w_down_only;
+    const bool wd_q8 = mat_needs_q8_1(wd->type);
+    const bool wu_q8 = mat_needs_q8_1(w_up->type);
+
+    /* 1. Grouped RMSNorm per stream (+ fused inline BlockQ8_1 quantize when wd needs Q8_1) */
+    VkDeviceAddress xn_q8 = wd_q8 ? eng->bda_tmp_q8 : 0ULL;
+    pc_hc_t pc0 = { res_hc, w_norm, xn_q8, xn, D, hc, M, wd_q8 ? 5U : 0U, eps, 0U };
     sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc0, hc * M, 1U, 1U);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 2. Down (+ optional split inject) with scale = 1/hc */
-    const sc_gpu_mat_t *wd = w_down_inj ? w_down_inj : w_down_only;
-    VkDeviceAddress xn_q8 = 0;
-    if (mat_needs_q8_1(wd->type)) {
-        cmd_quant_q8_1(eng, cmd, xn, eng->bda_tmp_q8, wd->ne0, M);
-        sc_vk_cmd_barrier_compute(cmd);
-        xn_q8 = eng->bda_tmp_q8;
-    }
-    cmd_matvec_rows(eng, cmd, wd, 0U, hc_lr, xn, xn_q8, lo, M, 0U, inv_hc);
-    if (w_down_inj && out_inject != 0) {
-        cmd_matvec_rows(eng, cmd, w_down_inj, hc_lr, hc, xn, xn_q8, out_inject, M, 0U, inv_hc);
-    }
+    /* 2. Single combined matvec for hc_down (+ hc_inject when present) with scale = 1/hc */
+    const uint32_t down_rows = (w_down_inj && out_inject != 0ULL) ? (hc_lr + hc) : hc_lr;
+    cmd_matvec_rows(eng, cmd, wd, 0U, down_rows, xn, xn_q8, lo, M, 0U, inv_hc);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 3. SiLU(lo) in-place */
-    pc_hc_t pc4 = { lo, 0, 0, lo, hc_lr, hc, M, 4U, eps, 0U };
-    sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc4, (hc_lr + 127U) / 128U, M, 1U);
+    /* 3. Fused SiLU(lo[0..hc_lr-1]) -> Q8_1 (or F32 b3) + extract inject[hc_lr..hc_lr+hc-1] */
+    VkDeviceAddress lo_f32 = eng->bda_b3;
+    VkDeviceAddress lo_q8  = wu_q8 ? eng->bda_tmp_q8 : 0ULL;
+    pc_hc_t pc6 = { lo, out_inject, lo_q8, lo_f32, hc_lr, hc, M, 6U, eps, down_rows };
+    sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc6, (hc_lr + 127U) / 128U, M, 1U);
     sc_vk_cmd_barrier_compute(cmd);
 
     /* 4. Up projection: lo -> gate[M, hc*D] */
-    cmd_matvec(eng, cmd, w_up, lo, 0, gate, M, 0U, 1.0f);
+    cmd_matvec(eng, cmd, w_up, lo_f32, lo_q8, gate, M, 0U, 1.0f);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 5. Pre-gated stream mean: out_mixed[M, D] */
-    pc_hc_t pc1 = { xn, gate, 0, out_mixed, D, hc, M, 1U, eps, 0U };
+    /* 5. Pre-gated stream mean: out_mixed[M, D] (+ optional fused BlockQ8_1 out_mixed_q8) */
+    pc_hc_t pc1 = { xn, gate, out_mixed_q8, out_mixed, D, hc, M, 1U, eps, 0U };
     sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc1, (D + 127U) / 128U, M, 1U);
 }
 
@@ -1554,12 +1576,14 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_mv_f16,      "matvec_f16.spv",     sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_q8_0,     "matvec_q8_0.spv",    sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_q4_k,     "matvec_q4_k.spv",    sizeof(pc_matvec_t),       32U, NULL);
+    LOAD_PIPE(eng->p_mv_q4_k_w64, "matvec_q4_k.spv",    sizeof(pc_matvec_t),       64U, NULL);
     LOAD_PIPE(eng->p_mv_q5_k,     "matvec_q5_k.spv",    sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_rmsnorm_rope,"rmsnorm_rope.spv",   sizeof(pc_rmsnorm_rope_t), 32U, NULL);
     LOAD_PIPE(eng->p_hc,          "hc_mix_combine.spv", sizeof(pc_hc_t),           32U, NULL);
     LOAD_PIPE(eng->p_ple,         "ple_engram.spv",     sizeof(pc_ple_t),          32U, NULL);
     LOAD_PIPE(eng->p_deltanet,    "deltanet_step.spv",  sizeof(pc_deltanet_t),     32U, NULL);
+    LOAD_PIPE(eng->p_deltanet_ckpt,"deltanet_ckpt.spv", sizeof(pc_deltanet_ckpt_t),32U, NULL);
     LOAD_PIPE(eng->p_qsa_idx,     "qsa_indexer.spv",    sizeof(pc_qsa_idx_t),      32U, NULL);
     LOAD_PIPE(eng->p_router,      "moe_router.spv",     sizeof(pc_router_t),       32U, NULL);
     LOAD_PIPE(eng->p_moe_reduce,  "moe_reduce.spv",     sizeof(pc_moe_reduce_t),   32U, NULL);
@@ -2201,12 +2225,14 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_f16);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_ple);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet_ckpt);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_idx);
     for (uint32_t i = 0; i < 2U; ++i) sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_attn[i]);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_router);
@@ -2649,9 +2675,9 @@ static int run_gpu_layer(
     }
     cmd_ts_mark(eng, cmd, 3U);
 
-    /* HC Attn Mix -> cur, inject */
+    /* HC Attn Mix -> cur (+ fused cur_q8!), inject */
     cmd_hc_mix(eng, cmd, eng->bda_res_hc, L->hc_attn_norm, &L->hc_attn_down_inj, NULL, &L->hc_attn_up,
-               eng->bda_cur, eng->bda_inject, M);
+               eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, M);
     sc_vk_cmd_barrier_compute(cmd);
     cmd_ts_mark(eng, cmd, 4U);
 
@@ -2660,82 +2686,47 @@ static int run_gpu_layer(
         const uint32_t conv_dim = hp->ssm_state_size * hp->ssm_group_count * 2U +
                                   hp->ssm_state_size * hp->ssm_time_step_rank;
         const uint32_t val_dim  = hp->ssm_state_size * hp->ssm_time_step_rank;
+        const VkDeviceAddress cur_q8 = eng->bda_cur_q8;
 
-        VkDeviceAddress cur_q8 = 0;
-        if (mat_needs_q8_1(L->attn_qkv_gate.type) || mat_needs_q8_1(L->ssm_beta_alpha.type)) {
-            cmd_quant_q8_1(eng, cmd, eng->bda_cur, eng->bda_cur_q8, D, M);
-            sc_vk_cmd_barrier_compute(cmd);
-            cur_q8 = eng->bda_cur_q8;
-        }
         /* Split attn_qkv_gate rows into contiguous qkv_in (b0) and z_in (b1) */
         cmd_matvec_rows(eng, cmd, &L->attn_qkv_gate, 0U, conv_dim, eng->bda_cur, cur_q8, eng->bda_b0, M, 0U, 1.0f);
         cmd_matvec_rows(eng, cmd, &L->attn_qkv_gate, conv_dim, val_dim, eng->bda_cur, cur_q8, eng->bda_b1, M, 0U, 1.0f);
         cmd_matvec(eng, cmd, &L->ssm_beta_alpha, eng->bda_cur, cur_q8, eng->bda_b2, M, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
-        /* DeltaNet mode 0 + mode 1: fused per-token GPU checkpoint when save_ckpts (1 copy barrier per token!) */
-        if (save_ckpts && n_save > 0U) {
-            const uint32_t ba_dim = 2U * hp->ssm_time_step_rank;
-            for (uint32_t m = 0U; m < M; ++m) {
-                uint64_t qkv_off = (uint64_t)m * conv_dim * 4ULL;
-                pc_deltanet_t dn0 = {
-                    .qkv_in_bda = eng->bda_b0 + qkv_off, .qkv_out_bda = eng->bda_b3 + qkv_off,
-                    .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
-                    .M = 1U, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count
-                };
-                sc_vk_cmd_dispatch(cmd, &eng->p_deltanet, &dn0, conv_dim / 128U, 1U, 1U);
-                sc_vk_cmd_barrier_compute(cmd);
+        /* Coalesced Wave32 DeltaNet mode 0 + mode 1 with inline register checkpointing & Q8_1 output! */
+        const uint32_t dn_save = (save_ckpts && n_save > 0U) ? n_save : 0U;
+        const uint64_t ck_base_bda = dn_save ? (eng->ckpt_slab.bda + (uint64_t)ckpt_base * eng->state_slab.size) : 0ULL;
 
-                pc_deltanet_t dn1 = {
-                    .qkv_in_bda   = eng->bda_b3 + qkv_off,
-                    .qkv_out_bda  = eng->bda_b4 + (uint64_t)m * val_dim * 4ULL,
-                    .state_bda    = rs->ssm_bda,
-                    .w_conv_or_z  = eng->bda_b1 + (uint64_t)m * val_dim * 4ULL,
-                    .ba_bda       = eng->bda_b2 + (uint64_t)m * ba_dim * 4ULL,
-                    .ssm_dt_bda   = L->ssm_dt,
-                    .ssm_a_bda    = L->ssm_a,
-                    .ssm_norm_bda = L->ssm_norm,
-                    .M = 1U, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count
-                };
-                sc_vk_cmd_dispatch(cmd, &eng->p_deltanet, &dn1, hp->ssm_time_step_rank, 1U, 1U);
+        pc_deltanet_ckpt_t dn0 = {
+            .qkv_in_bda = eng->bda_b0, .qkv_out_bda = eng->bda_b3,
+            .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
+            .M = M, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+            .ckpt_bda = dn_save ? (ck_base_bda + rs->conv_off) : 0ULL,
+            .ckpt_stride = eng->state_slab.size, .n_save = dn_save, .out_q8 = 0U
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 128U, 1U, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
 
-                if (m < n_save) {
-                    uint64_t ck_off = (uint64_t)(ckpt_base + m) * eng->state_slab.size;
-                    sc_vk_cmd_barrier_compute_to_transfer(cmd);
-                    VkBufferCopy ccs[2] = {
-                        { rs->conv_off, ck_off + rs->conv_off, eng->state_conv_bytes },
-                        { rs->ssm_off,  ck_off + rs->ssm_off,  eng->state_ssm_bytes  }
-                    };
-                    vkCmdCopyBuffer(cmd, eng->state_slab.buffer, eng->ckpt_slab.buffer, 2U, ccs);
-                    cmd_barrier_ckpt_post_copy(cmd);
-                } else {
-                    sc_vk_cmd_barrier_compute(cmd);
-                }
-            }
-        } else {
-            /* DeltaNet mode 0: Conv1D + SiLU + L2-norm(Q,K) -> b3 */
-            pc_deltanet_t dn0 = {
-                .qkv_in_bda = eng->bda_b0, .qkv_out_bda = eng->bda_b3,
-                .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
-                .M = M, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count
-            };
-            sc_vk_cmd_dispatch(cmd, &eng->p_deltanet, &dn0, conv_dim / 128U, 1U, 1U);
-            sc_vk_cmd_barrier_compute(cmd);
+        const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
+        pc_deltanet_ckpt_t dn1 = {
+            .qkv_in_bda   = eng->bda_b3,
+            .qkv_out_bda  = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
+            .state_bda    = rs->ssm_bda,
+            .w_conv_or_z  = eng->bda_b1,
+            .ba_bda       = eng->bda_b2,
+            .ssm_dt_bda   = L->ssm_dt,
+            .ssm_a_bda    = L->ssm_a,
+            .ssm_norm_bda = L->ssm_norm,
+            .M = M, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+            .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
+            .ckpt_stride = eng->state_slab.size, .n_save = dn_save, .out_q8 = ssm_q8 ? 1U : 0U
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn1, hp->ssm_time_step_rank, 1U, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
 
-            /* DeltaNet mode 1: Recurrence + RMSNorm * sigmoid(z) -> b4 */
-            pc_deltanet_t dn1 = {
-                .qkv_in_bda = eng->bda_b3, .qkv_out_bda = eng->bda_b4,
-                .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b1,
-                .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
-                .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda= L->ssm_norm,
-                .M = M, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count
-            };
-            sc_vk_cmd_dispatch(cmd, &eng->p_deltanet, &dn1, hp->ssm_time_step_rank, 1U, 1U);
-            sc_vk_cmd_barrier_compute(cmd);
-        }
-
-        /* ssm_out: b4 -> out */
-        cmd_matvec(eng, cmd, &L->ssm_out, eng->bda_b4, 0, eng->bda_out, M, 0U, 1.0f);
+        /* ssm_out: tmp_q8 (or b4) -> out */
+        cmd_matvec(eng, cmd, &L->ssm_out, eng->bda_b4, ssm_q8 ? eng->bda_tmp_q8 : 0ULL, eng->bda_out, M, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
         cmd_ts_mark(eng, cmd, 5U);
     } else {
@@ -2745,15 +2736,7 @@ static int run_gpu_layer(
         const uint32_t n_hkv = hp->n_heads_kv;
         const uint32_t hdim  = hp->key_length;
         const uint32_t kpool = (uint32_t)hp->compress_ratios[il];
-
-        VkDeviceAddress cur_q8 = 0;
-        if (mat_needs_q8_1(L->attn_q.type) || mat_needs_q8_1(L->attn_k.type) ||
-            mat_needs_q8_1(L->attn_v.type) || mat_needs_q8_1(L->idx_k_proj.type) ||
-            mat_needs_q8_1(L->idx_q_proj.type)) {
-            cmd_quant_q8_1(eng, cmd, eng->bda_cur, eng->bda_cur_q8, D, M);
-            sc_vk_cmd_barrier_compute(cmd);
-            cur_q8 = eng->bda_cur_q8;
-        }
+        const VkDeviceAddress cur_q8 = eng->bda_cur_q8;
 
         cmd_matvec(eng, cmd, &L->attn_q, eng->bda_cur, cur_q8, eng->bda_b0, M, 0U, 1.0f);
         cmd_matvec(eng, cmd, &L->attn_k, eng->bda_cur, cur_q8, eng->rb_k_cur_bda, M, 0U, 1.0f);
@@ -2913,19 +2896,20 @@ static int run_gpu_layer(
         cmd_ts_mark(eng, cmd, 5U);
     }
 
-    /* HC Attn Combine -> res_hc; HC FFN Mix -> cur, inject */
+    /* HC Attn Combine -> res_hc; HC FFN Mix -> cur (+ fused cur_q8!), inject */
     cmd_hc_combine(eng, cmd, eng->bda_res_hc, eng->bda_out, eng->bda_inject, M);
     sc_vk_cmd_barrier_compute(cmd);
     cmd_hc_mix(eng, cmd, eng->bda_res_hc, L->hc_ffn_norm, &L->hc_ffn_down_inj, NULL, &L->hc_ffn_up,
-               eng->bda_cur, eng->bda_inject, M);
+               eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, M);
     sc_vk_cmd_barrier_compute(cmd);
     cmd_ts_mark(eng, cmd, 6U);
 
-    /* Quantize cur -> cur_q8 + MoE Router -> rb_slab (shexp runs in Wave A overlapped with NVMe!) */
-    cmd_quant_q8_1(eng, cmd, eng->bda_cur, eng->bda_cur_q8, D, M);
+    /* Fast coalesced Wave32 router matvec (65 GB/s!) -> Softmax + Top-K + shexp_gate (cur_q8 already fused!) */
+    cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, eng->bda_cur_q8, eng->bda_b0, M, 0U, 1.0f);
+    sc_vk_cmd_barrier_compute(cmd);
     pc_router_t prt = {
         .x_bda            = eng->bda_cur,
-        .w_router_bda     = L->ffn_gate_inp.bda,
+        .w_router_bda     = eng->bda_b0,
         .w_shexp_gate_bda = L->ffn_gate_inp_shexp,
         .out_ids_bda      = eng->rb_router_ids_bda,
         .out_weights_bda  = eng->rb_router_w_bda,
@@ -2935,7 +2919,7 @@ static int run_gpu_layer(
         .top_k            = hp->n_experts_used,
         .M                = M,
         .weight_scale     = 1.0f,
-        .pad              = 0U
+        .pad              = 1U
     };
     sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt, M, 1U, 1U);
     cmd_ts_mark(eng, cmd, 7U);
@@ -3423,10 +3407,11 @@ static int forward_chunk_gpu(
                 h_src = eng->bda_res_hc + (uint64_t)(M - 1U) * hc_dim * 4ULL;
                 lm_M  = 1U;
             }
+            const bool lm_q8 = mat_needs_q8_1(eng->output_weight.type);
             cmd_hc_mix(eng, cmd, h_src, eng->output_hc_norm, NULL, &eng->output_hc_down, &eng->output_hc_up,
-                       eng->bda_cur, 0ULL, lm_M);
+                       eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, lm_M);
             sc_vk_cmd_barrier_compute(cmd);
-            cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, 0ULL, eng->rb_logits_bda, lm_M, 0U, 1.0f);
+            cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->rb_logits_bda, lm_M, 0U, 1.0f);
         }
         cmd_ts_mark(eng, cmd, 3U);
         uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -3608,10 +3593,12 @@ int sc_engine_mtp_step(
             vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->rb_slab.buffer, 1U, &ch);
         }
         if (out_logits) {
+            const bool lm_q8 = mat_needs_q8_1(eng->output_weight.type);
             cmd_hc_mix(eng, cmd, eng->bda_res_hc, eng->mtp_hc_head_norm, NULL,
-                       &eng->mtp_hc_head_down, &eng->mtp_hc_head_up, eng->bda_cur, 0ULL, 1U);
+                       &eng->mtp_hc_head_down, &eng->mtp_hc_head_up, eng->bda_cur,
+                       lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, 1U);
             sc_vk_cmd_barrier_compute(cmd);
-            cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, 0ULL, eng->rb_logits_bda, 1U, 0U, 1.0f);
+            cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->rb_logits_bda, 1U, 0U, 1.0f);
         }
         uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vh);
