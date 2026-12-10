@@ -1,0 +1,459 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <ioringapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "scoria_io.h"
+
+#define UD_REGISTER   ((UINT_PTR)0xFFFFFFF0u)
+#define MAX_OPS       SC_IO_MAX_INFLIGHT_OPS
+#define MAX_SUBS      SC_IO_MAX_INFLIGHT_SQES
+#define ST_EOF        0xC0000011L /* STATUS_END_OF_FILE */
+
+typedef struct {
+    OVERLAPPED ov;   /* must stay first: IOCP returns &ov */
+    void      *dst;
+    uint64_t   off;
+    uint32_t   len;
+    uint32_t   need; /* head_pad + logical_len: minimum bytes for a valid payload */
+    uint32_t   op;
+    uint32_t   shard;
+} sc_sub_t;
+
+typedef struct {
+    uint64_t tag;
+    uint32_t remaining;
+    int32_t  status;
+} sc_op_t;
+
+struct sc_io {
+    sc_io_backend_t backend;
+    HANDLE          files[SC_MAX_SHARDS];
+    uint64_t        sizes[SC_MAX_SHARDS];
+    uint32_t        n_shards;
+
+    HIORING         ring;
+    IORING_VERSION  ver;
+    HANDLE          cq_event;
+    bool            files_registered;
+    bool            um_emu;
+    bool            reg_done;
+    HRESULT         reg_hr;
+
+    HANDLE          iocp;
+    uint32_t        sq_size, cq_size, sub_cap;
+
+    IORING_BUFFER_INFO reg[SC_IO_MAX_REG_BUFS];
+    uint32_t           n_reg;
+
+    sc_sub_t  subs[MAX_SUBS];
+    uint32_t  sub_free[MAX_SUBS], sub_free_n;
+    uint32_t  pend[MAX_SUBS], n_pend; /* SQEs built but not yet submitted */
+    uint32_t  inflight_subs;
+
+    sc_op_t   ops[MAX_OPS];
+    uint32_t  op_free[MAX_OPS], op_free_n;
+    uint32_t  active_ops;
+    uint64_t  done_tag[MAX_OPS];
+    int32_t   done_st[MAX_OPS];
+    uint32_t  done_head, done_n;
+
+    sc_io_stats_t st;
+    int32_t       last_err;
+};
+
+static void set_err(char *buf, size_t cap, const char *msg, DWORD code) {
+    if (buf && cap) snprintf(buf, cap, "%s (win32 err %lu)", msg, (unsigned long)code);
+}
+
+/* ---------------- completion bookkeeping ---------------- */
+
+static void op_finish(sc_io_t *io, uint32_t op) {
+    uint32_t slot = (io->done_head + io->done_n) % MAX_OPS;
+    io->done_tag[slot] = io->ops[op].tag;
+    io->done_st[slot]  = io->ops[op].status;
+    io->done_n++;
+    io->op_free[io->op_free_n++] = op;
+    io->active_ops--;
+    io->st.ops_completed++;
+}
+
+static void complete_sub(sc_io_t *io, uint32_t si, bool ok, uint32_t bytes) {
+    sc_sub_t *s = &io->subs[si];
+    sc_op_t  *o = &io->ops[s->op];
+    if (!ok || bytes < s->need) {
+        o->status = SC_IO_EIO;
+        io->st.io_errors++;
+    }
+    io->st.bytes_read += bytes;
+    io->st.sqes_completed++;
+    io->sub_free[io->sub_free_n++] = si;
+    io->inflight_subs--;
+    if (--o->remaining == 0) op_finish(io, s->op);
+}
+
+/* Sub-SQEs [k..n) of an op were never queued (build failure): account them as failed. */
+static int abort_rest(sc_io_t *io, uint32_t op, uint32_t unqueued, int rc) {
+    sc_op_t *o = &io->ops[op];
+    o->status = SC_IO_EIO;
+    if (unqueued && (o->remaining -= unqueued) == 0) op_finish(io, op);
+    return rc;
+}
+
+/* Drain completions; timeout_ms only applies to the IOCP backend. Returns #CQEs reaped. */
+static uint32_t reap(sc_io_t *io, DWORD timeout_ms) {
+    uint32_t n = 0;
+    if (io->backend == SC_IO_BACKEND_IORING) {
+        IORING_CQE cqe;
+        while (PopIoRingCompletion(io->ring, &cqe) == S_OK) {
+            if (cqe.UserData == UD_REGISTER) {
+                io->reg_hr   = cqe.ResultCode;
+                io->reg_done = true;
+                continue;
+            }
+            complete_sub(io, (uint32_t)(cqe.UserData - 1U), SUCCEEDED(cqe.ResultCode), (uint32_t)cqe.Information);
+            ++n;
+        }
+        return n;
+    }
+    OVERLAPPED_ENTRY ents[64];
+    ULONG got = 0;
+    if (!GetQueuedCompletionStatusEx(io->iocp, ents, 64, &got, timeout_ms, FALSE)) return 0;
+    for (ULONG k = 0; k < got; ++k) {
+        sc_sub_t *s  = (sc_sub_t *)ents[k].lpOverlapped;
+        LONG      ns = (LONG)s->ov.Internal;
+        complete_sub(io, (uint32_t)(s - io->subs), ns == 0 || ns == ST_EOF, ents[k].dwNumberOfBytesTransferred);
+        ++n;
+    }
+    return n;
+}
+
+/* Block (bounded) until at least one more CQE may be available. */
+static void wait_some(sc_io_t *io, DWORD ms) {
+    if (io->backend != SC_IO_BACKEND_IORING) return; /* IOCP waits inside reap() */
+    if (io->cq_event) {
+        /* IORING_VERSION_1 may miss the event edge: cap the wait at 1 ms */
+        WaitForSingleObject(io->cq_event, io->ver < IORING_VERSION_2 && ms > 1 ? 1 : ms);
+    } else {
+        SubmitIoRing(io->ring, 1, ms, NULL);
+    }
+}
+
+/* ---------------- submission ---------------- */
+
+int sc_io_flush(sc_io_t *io) {
+    if (!io || io->n_pend == 0) return SC_IO_OK;
+    if (io->backend == SC_IO_BACKEND_IORING) {
+        UINT32 submitted = 0;
+        HRESULT hr = SubmitIoRing(io->ring, 0, 0, &submitted);
+        if (FAILED(hr)) { io->last_err = (int32_t)hr; return SC_IO_ESYS; }
+        io->st.sqes_submitted += submitted;
+    } else {
+        for (uint32_t i = 0; i < io->n_pend; ++i) {
+            uint32_t  si = io->pend[i];
+            sc_sub_t *s  = &io->subs[si];
+            memset(&s->ov, 0, sizeof(s->ov));
+            s->ov.Offset     = (DWORD)(s->off & 0xFFFFFFFFULL);
+            s->ov.OffsetHigh = (DWORD)(s->off >> 32);
+            if (!ReadFile(io->files[s->shard], s->dst, s->len, NULL, &s->ov)) {
+                DWORD e = GetLastError();
+                if (e != ERROR_IO_PENDING) { io->last_err = (int32_t)e; complete_sub(io, si, false, 0); }
+            }
+            io->st.sqes_submitted++;
+        }
+    }
+    io->n_pend = 0;
+    io->st.batches_flushed++;
+    return SC_IO_OK;
+}
+
+static int validate(const sc_io_t *io, uint32_t shard, const sc_slice_loc_t *l, const void *dst, uint32_t reg_idx) {
+    if (shard >= io->n_shards || !dst || l->logical_len == 0) return SC_IO_EINVAL;
+    if ((l->aligned_off & (SC_SECTOR_SIZE - 1)) || (l->aligned_len & (SC_SECTOR_SIZE - 1)) ||
+        ((uintptr_t)dst & (SC_SECTOR_SIZE - 1)) || l->aligned_len == 0) return SC_IO_EALIGN;
+    if (l->file_off - l->aligned_off != l->head_pad ||
+        (uint64_t)l->head_pad + l->logical_len > l->aligned_len) return SC_IO_EALIGN;
+    if (l->file_off + l->logical_len > io->sizes[shard]) return SC_IO_EINVAL; /* payload past EOF */
+    if (reg_idx != SC_IO_UNREGISTERED_BUF) {
+        if (reg_idx >= io->n_reg) return SC_IO_EINVAL;
+        const uint8_t *b = (const uint8_t *)io->reg[reg_idx].Address, *d = (const uint8_t *)dst;
+        if (d < b || (uint64_t)(d - b) + l->aligned_len > io->reg[reg_idx].Length) return SC_IO_EINVAL;
+    }
+    return SC_IO_OK;
+}
+
+/* Reserve 1 op + n sub-SQEs; flushes/reaps internally when the rings are saturated. */
+static int begin_op(sc_io_t *io, uint32_t n, uint64_t tag, uint32_t *out_op) {
+    if (n == 0 || n > io->sub_cap || n > io->sq_size) return SC_IO_EINVAL;
+    if (io->active_ops + io->done_n >= MAX_OPS || io->op_free_n == 0) return SC_IO_EBUSY;
+    if (io->n_pend + n > io->sq_size && sc_io_flush(io) != SC_IO_OK) return SC_IO_ESYS;
+    while (io->inflight_subs + n > io->sub_cap) {
+        if (sc_io_flush(io) != SC_IO_OK) return SC_IO_ESYS;
+        if (!reap(io, 1)) wait_some(io, 1);
+    }
+    uint32_t op = io->op_free[--io->op_free_n];
+    io->ops[op] = (sc_op_t){ tag, n, SC_IO_OK };
+    io->active_ops++;
+    *out_op = op;
+    return SC_IO_OK;
+}
+
+static int push_sub(sc_io_t *io, uint32_t op, uint32_t shard, const sc_slice_loc_t *l, void *dst, uint32_t reg_idx) {
+    uint32_t  si = io->sub_free[--io->sub_free_n];
+    sc_sub_t *s  = &io->subs[si];
+    s->dst = dst; s->off = l->aligned_off; s->len = l->aligned_len;
+    s->need = (uint32_t)l->head_pad + l->logical_len; s->op = op; s->shard = shard;
+    io->inflight_subs++;
+    if (io->backend == SC_IO_BACKEND_IORING) {
+        IORING_HANDLE_REF f;
+        IORING_BUFFER_REF b;
+        if (io->files_registered) { f.Kind = IORING_REF_REGISTERED; f.Handle.Index = shard; }
+        else                      { f.Kind = IORING_REF_RAW;        f.Handle.Handle = io->files[shard]; }
+        if (reg_idx != SC_IO_UNREGISTERED_BUF) {
+            b.Kind = IORING_REF_REGISTERED;
+            b.Buffer.IndexAndOffset.BufferIndex = reg_idx;
+            b.Buffer.IndexAndOffset.Offset = (UINT32)((uint8_t *)dst - (uint8_t *)io->reg[reg_idx].Address);
+        } else {
+            b.Kind = IORING_REF_RAW;
+            b.Buffer.Address = dst;
+        }
+        HRESULT hr = BuildIoRingReadFile(io->ring, f, b, s->len, s->off, (UINT_PTR)si + 1U, IOSQE_FLAGS_NONE);
+        if (hr == IORING_E_SUBMISSION_QUEUE_FULL && sc_io_flush(io) == SC_IO_OK)
+            hr = BuildIoRingReadFile(io->ring, f, b, s->len, s->off, (UINT_PTR)si + 1U, IOSQE_FLAGS_NONE);
+        if (FAILED(hr)) { io->last_err = (int32_t)hr; complete_sub(io, si, false, 0); return SC_IO_ESYS; }
+    }
+    io->pend[io->n_pend++] = si;
+    return SC_IO_OK;
+}
+
+int sc_io_submit_expert(sc_io_t *io, uint32_t shard_idx, const sc_slice_loc_t projs[SC_EXP_N_PROJS],
+                        void *slot_buf, uint32_t reg_buf_idx, uint64_t user_tag) {
+    if (!io || !projs || !slot_buf) return SC_IO_EINVAL;
+    uint32_t seg[SC_EXP_N_PROJS], total = sc_io_expert_layout(projs, seg, NULL);
+    for (uint32_t i = 0; i < SC_EXP_N_PROJS; ++i) {
+        int rc = validate(io, shard_idx, &projs[i], (uint8_t *)slot_buf + seg[i], SC_IO_UNREGISTERED_BUF);
+        if (rc) return rc;
+    }
+    if (reg_buf_idx != SC_IO_UNREGISTERED_BUF) {
+        if (reg_buf_idx >= io->n_reg) return SC_IO_EINVAL;
+        const uint8_t *b = (const uint8_t *)io->reg[reg_buf_idx].Address, *d = (const uint8_t *)slot_buf;
+        if (d < b || (uint64_t)(d - b) + total > io->reg[reg_buf_idx].Length) return SC_IO_EINVAL;
+    }
+    uint32_t op;
+    int rc = begin_op(io, SC_EXP_N_PROJS, user_tag, &op);
+    if (rc) return rc;
+    for (uint32_t i = 0; i < SC_EXP_N_PROJS; ++i) {
+        rc = push_sub(io, op, shard_idx, &projs[i], (uint8_t *)slot_buf + seg[i], reg_buf_idx);
+        if (rc) return abort_rest(io, op, SC_EXP_N_PROJS - 1 - i, rc);
+    }
+    return SC_IO_OK;
+}
+
+int sc_io_submit_ple_rows(sc_io_t *io, const sc_gguf_index_t *idx, const uint32_t *row_ids, uint32_t n_rows,
+                          void *bounce_4k_buf, uint32_t reg_buf_idx, uint64_t user_tag) {
+    if (!io || !idx || !row_ids || !bounce_4k_buf || n_rows == 0 || !idx->ple_table.present) return SC_IO_EINVAL;
+    const sc_ple_table_t *t = &idx->ple_table;
+    sc_slice_loc_t locs[MAX_SUBS];
+    if (n_rows > io->sub_cap) return SC_IO_EINVAL;
+    for (uint32_t i = 0; i < n_rows; ++i) {
+        if ((uint64_t)row_ids[i] >= t->n_rows) return SC_IO_EINVAL;
+        locs[i] = sc_make_slice_loc(t->file_off + (uint64_t)row_ids[i] * t->row_bytes, t->row_bytes, t->shard_id, t->ggml_type);
+        int rc = validate(io, t->shard_id, &locs[i], (uint8_t *)bounce_4k_buf + (size_t)i * SC_IO_PLE_SLOT_BYTES, reg_buf_idx);
+        if (rc) return rc;
+    }
+    uint32_t op;
+    int rc = begin_op(io, n_rows, user_tag, &op);
+    if (rc) return rc;
+    for (uint32_t i = 0; i < n_rows; ++i) {
+        rc = push_sub(io, op, t->shard_id, &locs[i], (uint8_t *)bounce_4k_buf + (size_t)i * SC_IO_PLE_SLOT_BYTES, reg_buf_idx);
+        if (rc) return abort_rest(io, op, n_rows - 1 - i, rc);
+    }
+    return SC_IO_OK;
+}
+
+int sc_io_submit_slice(sc_io_t *io, const sc_slice_loc_t *loc, void *dst_4k_buf, uint32_t reg_buf_idx, uint64_t user_tag) {
+    if (!io || !loc) return SC_IO_EINVAL;
+    int rc = validate(io, loc->shard_id, loc, dst_4k_buf, reg_buf_idx);
+    if (rc) return rc;
+    uint32_t op;
+    rc = begin_op(io, 1, user_tag, &op);
+    if (rc) return rc;
+    return push_sub(io, op, loc->shard_id, loc, dst_4k_buf, reg_buf_idx);
+}
+
+int sc_io_poll_completions_ex(sc_io_t *io, uint64_t *out_tags, int32_t *out_status,
+                              uint32_t max_tags, uint32_t wait_min, uint32_t timeout_ms) {
+    if (!io || !out_tags || max_tags == 0) return SC_IO_EINVAL;
+    if (wait_min > max_tags) wait_min = max_tags;
+    if (wait_min && sc_io_flush(io) != SC_IO_OK) return SC_IO_ESYS;
+    ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        reap(io, 0);
+        if (io->done_n >= wait_min || io->active_ops == 0) break;
+        ULONGLONG el = GetTickCount64() - t0;
+        if (timeout_ms != INFINITE && el >= timeout_ms) break;
+        DWORD left = timeout_ms == INFINITE ? 100 : (DWORD)(timeout_ms - el);
+        if (io->backend == SC_IO_BACKEND_IORING) wait_some(io, left);
+        else reap(io, left);
+    }
+    uint32_t n = io->done_n < max_tags ? io->done_n : max_tags;
+    for (uint32_t i = 0; i < n; ++i) {
+        out_tags[i] = io->done_tag[io->done_head];
+        if (out_status) out_status[i] = io->done_st[io->done_head];
+        io->done_head = (io->done_head + 1) % MAX_OPS;
+    }
+    io->done_n -= n;
+    return (int)n;
+}
+
+int sc_io_poll_completions(sc_io_t *io, uint64_t *out_tags, uint32_t max_tags, uint32_t wait_min) {
+    return sc_io_poll_completions_ex(io, out_tags, NULL, max_tags, wait_min, INFINITE);
+}
+
+/* ---------------- setup ---------------- */
+
+/* Submit queued control SQE (register files/buffers) and wait for its CQE. */
+static HRESULT sync_register(sc_io_t *io) {
+    io->reg_done = false;
+    HRESULT hr = SubmitIoRing(io->ring, 0, 0, NULL);
+    if (FAILED(hr)) return hr;
+    for (int i = 0; i < 5000 && !io->reg_done; ++i) {
+        reap(io, 0);
+        if (!io->reg_done) SubmitIoRing(io->ring, 1, 1, NULL);
+    }
+    return io->reg_done ? io->reg_hr : HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+}
+
+static int init_ioring(sc_io_t *io, uint32_t sq, uint32_t cq) {
+    IORING_CAPABILITIES caps;
+    if (FAILED(QueryIoRingCapabilities(&caps))) return -1;
+    io->um_emu = (caps.FeatureFlags & IORING_FEATURE_UM_EMULATION) != 0;
+    if (sq > caps.MaxSubmissionQueueSize) sq = caps.MaxSubmissionQueueSize;
+    if (cq > caps.MaxCompletionQueueSize) cq = caps.MaxCompletionQueueSize;
+    static const IORING_VERSION vers[] = { IORING_VERSION_3, IORING_VERSION_2, IORING_VERSION_1 };
+    IORING_CREATE_FLAGS fl = { IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_CREATE_ADVISORY_FLAGS_NONE };
+    HRESULT hr = E_FAIL;
+    for (uint32_t i = 0; i < 3 && FAILED(hr); ++i) {
+        if (vers[i] > caps.MaxVersion) continue;
+        hr = CreateIoRing(vers[i], fl, sq, cq, &io->ring);
+        if (SUCCEEDED(hr)) io->ver = vers[i];
+    }
+    if (FAILED(hr)) { io->ring = NULL; return -1; }
+    IORING_INFO info;
+    if (SUCCEEDED(GetIoRingInfo(io->ring, &info))) { sq = info.SubmissionQueueSize; cq = info.CompletionQueueSize; }
+    io->sq_size = sq;
+    io->cq_size = cq;
+    io->sub_cap = cq < MAX_SUBS ? cq : MAX_SUBS;
+    io->backend = SC_IO_BACKEND_IORING;
+    if (caps.FeatureFlags & IORING_FEATURE_SET_COMPLETION_EVENT) {
+        io->cq_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (io->cq_event && FAILED(SetIoRingCompletionEvent(io->ring, io->cq_event))) {
+            CloseHandle(io->cq_event);
+            io->cq_event = NULL;
+        }
+    }
+    if (SUCCEEDED(BuildIoRingRegisterFileHandles(io->ring, io->n_shards, io->files, UD_REGISTER)))
+        io->files_registered = SUCCEEDED(sync_register(io));
+    return 0;
+}
+
+int sc_io_open(sc_io_t **out_io, const char *shard1_path, const char *shard2_path,
+               const sc_io_opts_t *opts, char *err_buf, size_t err_cap) {
+    if (!out_io || !shard1_path) { set_err(err_buf, err_cap, "invalid arguments", 0); return SC_IO_EINVAL; }
+    *out_io = NULL;
+    sc_io_t *io = (sc_io_t *)calloc(1, sizeof(sc_io_t));
+    if (!io) { set_err(err_buf, err_cap, "out of memory", 0); return SC_IO_ESYS; }
+    const char *paths[SC_MAX_SHARDS] = { shard1_path, shard2_path };
+    for (uint32_t i = 0; i < SC_MAX_SHARDS && paths[i]; ++i) {
+        HANDLE h = CreateFileA(paths[i], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, NULL);
+        LARGE_INTEGER sz;
+        if (h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &sz)) {
+            set_err(err_buf, err_cap, "CreateFileA(NO_BUFFERING|OVERLAPPED) failed", GetLastError());
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            sc_io_close(io);
+            return SC_IO_EOPEN;
+        }
+        io->files[i] = h;
+        io->sizes[i] = (uint64_t)sz.QuadPart;
+        io->n_shards = i + 1;
+    }
+    for (uint32_t i = 0; i < MAX_SUBS; ++i) io->sub_free[i] = MAX_SUBS - 1 - i;
+    for (uint32_t i = 0; i < MAX_OPS; ++i)  io->op_free[i]  = MAX_OPS - 1 - i;
+    io->sub_free_n = MAX_SUBS;
+    io->op_free_n  = MAX_OPS;
+
+    uint32_t sq = opts && opts->sq_entries ? opts->sq_entries : 256;
+    uint32_t cq = opts && opts->cq_entries ? opts->cq_entries : 512;
+    if (!(opts && opts->force_fallback) && init_ioring(io, sq, cq) == 0) { *out_io = io; return SC_IO_OK; }
+
+    io->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    for (uint32_t i = 0; io->iocp && i < io->n_shards; ++i)
+        if (!CreateIoCompletionPort(io->files[i], io->iocp, (ULONG_PTR)i, 1)) { CloseHandle(io->iocp); io->iocp = NULL; }
+    if (!io->iocp) {
+        set_err(err_buf, err_cap, "IOCP fallback init failed", GetLastError());
+        sc_io_close(io);
+        return SC_IO_ESYS;
+    }
+    io->backend = SC_IO_BACKEND_OVERLAPPED;
+    io->sq_size = io->sub_cap = MAX_SUBS;
+    *out_io = io;
+    return SC_IO_OK;
+}
+
+int sc_io_register_buffers(sc_io_t *io, void *const *addrs, const uint32_t *lens, uint32_t count) {
+    if (!io || !addrs || !lens || count > SC_IO_MAX_REG_BUFS) return SC_IO_EINVAL;
+    if (io->inflight_subs) return SC_IO_EBUSY; /* re-registration only when idle */
+    for (uint32_t i = 0; i < count; ++i) {
+        if (((uintptr_t)addrs[i] & (SC_SECTOR_SIZE - 1)) || (lens[i] & (SC_SECTOR_SIZE - 1)) || !lens[i]) return SC_IO_EALIGN;
+        io->reg[i].Address = addrs[i];
+        io->reg[i].Length  = lens[i];
+    }
+    io->n_reg = count;
+    if (io->backend != SC_IO_BACKEND_IORING) return SC_IO_OK;
+    HRESULT hr = BuildIoRingRegisterBuffers(io->ring, count, io->reg, UD_REGISTER);
+    if (SUCCEEDED(hr)) hr = sync_register(io);
+    if (FAILED(hr)) { io->last_err = (int32_t)hr; io->n_reg = 0; return SC_IO_ESYS; }
+    return SC_IO_OK;
+}
+
+void sc_io_close(sc_io_t *io) {
+    if (!io) return;
+    sc_io_flush(io);
+    for (int i = 0; i < 10000 && io->active_ops; ++i) {
+        if (!reap(io, 1)) wait_some(io, 1);
+    }
+    if (io->ring)     CloseIoRing(io->ring);
+    if (io->cq_event) CloseHandle(io->cq_event);
+    if (io->iocp)     CloseHandle(io->iocp);
+    for (uint32_t i = 0; i < SC_MAX_SHARDS; ++i)
+        if (io->files[i] && io->files[i] != INVALID_HANDLE_VALUE) CloseHandle(io->files[i]);
+    free(io);
+}
+
+void sc_io_get_info(const sc_io_t *io, sc_io_info_t *o) {
+    if (!io || !o) return;
+    memset(o, 0, sizeof(*o));
+    o->backend = io->backend;
+    o->ioring_version = io->backend == SC_IO_BACKEND_IORING ? (uint32_t)io->ver : 0;
+    o->sq_size = io->sq_size;
+    o->cq_size = io->cq_size;
+    o->n_shards = io->n_shards;
+    o->n_reg_bufs = io->n_reg;
+    o->has_completion_event = io->cq_event != NULL;
+    o->is_um_emulated = io->um_emu;
+    for (uint32_t i = 0; i < SC_MAX_SHARDS; ++i) o->shard_sizes[i] = io->sizes[i];
+}
+
+void sc_io_get_stats(const sc_io_t *io, sc_io_stats_t *o) { if (io && o) *o = io->st; }
+int32_t sc_io_last_error(const sc_io_t *io) { return io ? io->last_err : 0; }
+
+void *sc_io_alloc_4k(size_t bytes) {
+    return bytes ? VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : NULL;
+}
+
+void sc_io_free_4k(void *ptr) {
+    if (ptr) VirtualFree(ptr, 0, MEM_RELEASE);
+}

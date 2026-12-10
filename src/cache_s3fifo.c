@@ -1,0 +1,542 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "scoria_cache.h"
+
+#define N_KEYS (SC_N_LAYERS * SC_N_EXPERTS)
+
+/* --------------- generic S3-FIFO core (Small 10% / Main 90% / Ghost == Main) --------------- */
+
+typedef struct {
+    uint32_t key, slot;
+    uint8_t  freq, in_main, pinned, ref, tier;
+} ent_t;
+
+typedef struct { uint32_t *buf, cap, head, len; } q_t;
+
+static void     q_push(q_t *q, uint32_t v) { q->buf[(q->head + q->len++) % q->cap] = v; }
+static uint32_t q_pop(q_t *q) { uint32_t v = q->buf[q->head]; q->head = (q->head + 1) % q->cap; q->len--; return v; }
+
+typedef struct {
+    q_t       small, main, ghost;
+    uint32_t *ghost_gen; /* parallel to ghost.buf */
+    uint32_t  small_cap;
+    uint32_t *gseq;      /* per-key ghost membership generation (0 = absent) */
+    uint32_t  gen;
+} s3_t;
+
+static void ghost_put(s3_t *s, uint32_t key) {
+    if (!s->ghost.cap) return;
+    if (s->ghost.len == s->ghost.cap) {
+        uint32_t i = s->ghost.head, k = q_pop(&s->ghost);
+        if (s->gseq[k] == s->ghost_gen[i]) s->gseq[k] = 0;
+    }
+    if (++s->gen == 0) s->gen = 1;
+    s->ghost_gen[(s->ghost.head + s->ghost.len) % s->ghost.cap] = s->gen;
+    q_push(&s->ghost, key);
+    s->gseq[key] = s->gen;
+}
+
+static bool ghost_take(s3_t *s, uint32_t key) {
+    if (!s->gseq[key]) return false;
+    s->gseq[key] = 0;
+    return true;
+}
+
+static void s3_admit(s3_t *s, ent_t *ents, uint32_t e, bool ghost_hit) {
+    ents[e].freq = 0;
+    ents[e].in_main = ghost_hit;
+    q_push(ghost_hit ? &s->main : &s->small, e);
+}
+
+/* Returns evicted entry id (already removed from queues) or -1 if everything is pinned. */
+static int32_t s3_evict(s3_t *s, ent_t *ents, uint64_t *promotions) {
+    for (uint32_t guard = 4U * (s->small.len + s->main.len) + 8U; guard; --guard) {
+        if (s->small.len && (s->small.len >= s->small_cap || !s->main.len)) {
+            uint32_t e = q_pop(&s->small);
+            if (ents[e].freq || ents[e].pinned) {
+                ents[e].freq = 0;
+                ents[e].in_main = 1;
+                q_push(&s->main, e);
+                ++*promotions;
+                continue;
+            }
+            ghost_put(s, ents[e].key);
+            return (int32_t)e;
+        }
+        if (!s->main.len) return -1;
+        uint32_t e = q_pop(&s->main);
+        if (ents[e].pinned || ents[e].freq) {
+            if (!ents[e].pinned) ents[e].freq--;
+            q_push(&s->main, e);
+            continue;
+        }
+        return (int32_t)e;
+    }
+    return -1;
+}
+
+static uint32_t small_cap_of(uint32_t n) { uint32_t s = (n + 5U) / 10U; return s ? s : (n ? 1U : 0U); }
+
+/* --------------- 3-pool x 3-tier expert cache --------------- */
+
+typedef struct {
+    uint32_t  n, sps, slot_bytes, slabs, free_n, hand;
+    int32_t  *owner;
+    uint32_t *free;
+    uint64_t  bda[SC_CACHE_MAX_SLABS_PER_TP];
+    uint8_t  *host[SC_CACHE_MAX_SLABS_PER_TP];
+    bool      host_owned;
+} tp_t;
+
+struct sc_cache {
+    sc_cache_sizing_t sz;
+    ent_t            *ents;
+    uint32_t         *u32;
+    uint32_t         *ent_free[SC_POOL_COUNT];
+    uint32_t          ent_free_n[SC_POOL_COUNT];
+    s3_t              s3[SC_POOL_COUNT];
+    tp_t              tp[SC_TIER_COUNT][SC_POOL_COUNT];
+    int32_t           lookup[SC_N_LAYERS][SC_N_EXPERTS];
+    uint32_t          gseq[N_KEYS];
+    sc_cache_stats_t  st;
+    sc_embd_cache_t  *embd;
+};
+
+/* Exact preset slot splits [tier][pool]: MiB totals match the plan to the KiB. */
+static const uint32_t PRESET_SLOTS[2][SC_TIER_COUNT][SC_POOL_COUNT] = {
+    { { 1040, 294, 0 }, { 1040, 256, 36 }, { 676, 110, 18 } }, /* exact:     1,334 + 1,332 + 804 = 3,470 */
+    { { 1420, 414, 0 }, { 1040, 256, 36 }, { 676, 110, 18 } }, /* hybrid-q4: 1,834 + 1,332 + 804 = 3,970 */
+};
+static const double PRESET_NON_CACHE_MIB[2] = { 3155.47, 2289.86 };
+
+static double slot_mib(uint32_t p) { return sc_cache_pool_slot_bytes((sc_pool_id_t)p) / 1048576.0; }
+
+static double slots_mib(const uint32_t s[SC_TIER_COUNT][SC_POOL_COUNT], int tier) {
+    double m = 0;
+    for (int t = 0; t < SC_TIER_COUNT; ++t)
+        for (uint32_t p = 0; p < SC_POOL_COUNT; ++p)
+            if (tier < 0 || tier == t) m += s[t][p] * slot_mib(p);
+    return m;
+}
+
+sc_cache_config_t sc_cache_config_preset(sc_cache_preset_t preset) {
+    sc_cache_config_t c;
+    memset(&c, 0, sizeof(c));
+    uint32_t k = preset == SC_CACHE_PRESET_HYBRID_Q4 ? 1U : 0U;
+    memcpy(c.explicit_slots, PRESET_SLOTS[k], sizeof(c.explicit_slots));
+    for (int t = 0; t < SC_TIER_COUNT; ++t) c.tier_mib[t] = slots_mib(PRESET_SLOTS[k], t);
+    c.non_cache_mib     = PRESET_NON_CACHE_MIB[k];
+    c.hard_ceiling_mb   = SC_CACHE_HARD_CEILING_MB;
+    c.enable_embd_cache = true;
+    c.embd_cache_cap    = SC_EMBD_CACHE_DEFAULT_CAP;
+    return c;
+}
+
+sc_cache_config_t sc_cache_config_budgets(double t1a, double t1b, double t2, double non_cache, double ceiling) {
+    sc_cache_config_t c;
+    memset(&c, 0, sizeof(c));
+    c.tier_mib[0] = t1a; c.tier_mib[1] = t1b; c.tier_mib[2] = t2;
+    c.non_cache_mib     = non_cache;
+    c.hard_ceiling_mb   = ceiling > 0 ? ceiling : SC_CACHE_HARD_CEILING_MB;
+    c.enable_embd_cache = true;
+    c.embd_cache_cap    = SC_EMBD_CACHE_DEFAULT_CAP;
+    return c;
+}
+
+static void compute_sizing(const sc_cache_config_t *cfg, sc_cache_sizing_t *z) {
+    memset(z, 0, sizeof(*z));
+    bool expl = false;
+    for (int t = 0; t < SC_TIER_COUNT; ++t)
+        for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) expl |= cfg->explicit_slots[t][p] != 0;
+    for (int t = 0; t < SC_TIER_COUNT; ++t) {
+        double ref = slots_mib(PRESET_SLOTS[0], t); /* pool byte-share per tier from exact preset */
+        for (uint32_t p = 0; p < SC_POOL_COUNT; ++p)
+            z->slots[t][p] = expl ? cfg->explicit_slots[t][p]
+                : (uint32_t)floor(cfg->tier_mib[t] * (PRESET_SLOTS[0][t][p] * slot_mib(p) / ref) / slot_mib(p) + 1e-6);
+    }
+    double ceil_mb = cfg->hard_ceiling_mb > 0 ? cfg->hard_ceiling_mb : SC_CACHE_HARD_CEILING_MB;
+    double avail   = ceil_mb * 1e6 / 1048576.0 - cfg->non_cache_mib;
+    while (slots_mib(z->slots, -1) > avail + 1e-9) { /* shed Tier-2 first, then 1B, then 1A */
+        int t = SC_TIER_COUNT - 1;
+        while (t >= 0 && !(z->slots[t][0] | z->slots[t][1] | z->slots[t][2])) --t;
+        if (t < 0) break;
+        uint32_t bp = 0;
+        for (uint32_t p = 1; p < SC_POOL_COUNT; ++p) if (z->slots[t][p] > z->slots[t][bp]) bp = p;
+        z->slots[t][bp]--;
+        z->clamped = true;
+    }
+    for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) {
+        for (int t = 0; t < SC_TIER_COUNT; ++t) z->pool_slots[p] += z->slots[t][p];
+        z->pool_small_cap[p] = small_cap_of(z->pool_slots[p]);
+        z->pool_main_cap[p]  = z->pool_slots[p] - z->pool_small_cap[p];
+        z->pool_ghost_cap[p] = z->pool_main_cap[p] ? z->pool_main_cap[p] : z->pool_slots[p];
+        z->total_slots += z->pool_slots[p];
+    }
+    for (int t = 0; t < SC_TIER_COUNT; ++t) z->tier_mib[t] = slots_mib(z->slots, t);
+    z->total_cache_mib = slots_mib(z->slots, -1);
+    z->total_engine_gb = (z->total_cache_mib + cfg->non_cache_mib) * 1048576.0 / 1e9;
+}
+
+int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
+    if (!out || !cfg) return -1;
+    *out = NULL;
+    sc_cache_t *c = (sc_cache_t *)calloc(1, sizeof(sc_cache_t));
+    if (!c) return -1;
+    compute_sizing(cfg, &c->sz);
+    memset(c->lookup, 0xFF, sizeof(c->lookup));
+
+    size_t nu = 0;
+    for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) {
+        nu += 3ULL * c->sz.pool_slots[p] + 2ULL * c->sz.pool_ghost_cap[p];
+        for (int t = 0; t < SC_TIER_COUNT; ++t) nu += 2ULL * c->sz.slots[t][p];
+    }
+    c->ents = (ent_t *)calloc(c->sz.total_slots + 1U, sizeof(ent_t));
+    c->u32  = (uint32_t *)calloc(nu + 1U, sizeof(uint32_t));
+    if (!c->ents || !c->u32) { sc_cache_destroy(c); return -1; }
+
+    uint32_t *cur = c->u32, base = 0;
+    for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) {
+        uint32_t n = c->sz.pool_slots[p], g = c->sz.pool_ghost_cap[p];
+        c->ent_free[p] = cur; cur += n;
+        for (uint32_t i = 0; i < n; ++i) c->ent_free[p][i] = base + n - 1U - i;
+        c->ent_free_n[p] = n;
+        base += n;
+        s3_t *s = &c->s3[p];
+        s->small = (q_t){ cur, n, 0, 0 }; cur += n;
+        s->main  = (q_t){ cur, n, 0, 0 }; cur += n;
+        s->ghost = (q_t){ cur, g, 0, 0 }; cur += g;
+        s->ghost_gen = cur; cur += g;
+        s->small_cap = c->sz.pool_small_cap[p];
+        s->gseq = c->gseq;
+        for (int t = 0; t < SC_TIER_COUNT; ++t) {
+            tp_t *x = &c->tp[t][p];
+            x->n = c->sz.slots[t][p];
+            x->slot_bytes = sc_cache_pool_slot_bytes((sc_pool_id_t)p);
+            x->sps   = (uint32_t)(SC_CACHE_MAX_SLAB_BYTES / x->slot_bytes);
+            x->slabs = (x->n + x->sps - 1U) / x->sps;
+            x->owner = (int32_t *)cur; cur += x->n;
+            x->free  = cur; cur += x->n;
+            for (uint32_t i = 0; i < x->n; ++i) { x->owner[i] = -1; x->free[i] = x->n - 1U - i; }
+            x->free_n = x->n;
+            if (x->slabs > SC_CACHE_MAX_SLABS_PER_TP) { sc_cache_destroy(c); return -2; }
+            if (t == SC_TIER_2 && cfg->alloc_tier2_host_ram) {
+                x->host_owned = true;
+                for (uint32_t sl = 0; sl < x->slabs; ++sl) {
+                    uint32_t ns = x->n - sl * x->sps < x->sps ? x->n - sl * x->sps : x->sps;
+                    x->host[sl] = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)ns * x->slot_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (!x->host[sl]) { sc_cache_destroy(c); return -3; }
+                }
+            }
+        }
+    }
+    if (cfg->enable_embd_cache &&
+        sc_embd_cache_create(&c->embd, cfg->embd_cache_cap ? cfg->embd_cache_cap : SC_EMBD_CACHE_DEFAULT_CAP) != 0) {
+        sc_cache_destroy(c);
+        return -4;
+    }
+    *out = c;
+    return 0;
+}
+
+void sc_cache_destroy(sc_cache_t *c) {
+    if (!c) return;
+    for (int t = 0; t < SC_TIER_COUNT; ++t)
+        for (uint32_t p = 0; p < SC_POOL_COUNT; ++p)
+            if (c->tp[t][p].host_owned)
+                for (uint32_t sl = 0; sl < SC_CACHE_MAX_SLABS_PER_TP; ++sl)
+                    if (c->tp[t][p].host[sl]) VirtualFree(c->tp[t][p].host[sl], 0, MEM_RELEASE);
+    sc_embd_cache_destroy(c->embd);
+    free(c->ents);
+    free(c->u32);
+    free(c);
+}
+
+void sc_cache_get_sizing(const sc_cache_t *c, sc_cache_sizing_t *o) { if (c && o) *o = c->sz; }
+
+void sc_cache_get_slab_layout(const sc_cache_t *c, sc_tier_t t, sc_pool_id_t p, sc_slab_layout_t *o) {
+    if (!c || !o || t >= SC_TIER_COUNT || p >= SC_POOL_COUNT) return;
+    memset(o, 0, sizeof(*o));
+    const tp_t *x = &c->tp[t][p];
+    o->slab_count = x->slabs;
+    for (uint32_t sl = 0; sl < x->slabs; ++sl) {
+        o->slab_slots[sl] = x->n - sl * x->sps < x->sps ? x->n - sl * x->sps : x->sps;
+        o->slab_bytes[sl] = (uint64_t)o->slab_slots[sl] * x->slot_bytes;
+    }
+}
+
+int sc_cache_attach_slab(sc_cache_t *c, sc_tier_t t, sc_pool_id_t p, uint16_t slab, uint64_t bda, void *host) {
+    if (!c || t >= SC_TIER_COUNT || p >= SC_POOL_COUNT || slab >= c->tp[t][p].slabs || c->tp[t][p].host_owned) return -1;
+    c->tp[t][p].bda[slab]  = bda;
+    c->tp[t][p].host[slab] = (uint8_t *)host;
+    return 0;
+}
+
+static sc_cache_slot_t slot_desc(const sc_cache_t *c, uint32_t t, uint32_t p, uint32_t s, const ent_t *e) {
+    const tp_t *x = &c->tp[t][p];
+    uint32_t sl = s / x->sps;
+    uint64_t off = (uint64_t)(s % x->sps) * x->slot_bytes;
+    sc_cache_slot_t o;
+    memset(&o, 0, sizeof(o));
+    o.tier = (sc_tier_t)t;
+    o.pool = (sc_pool_id_t)p;
+    o.slab_id = (uint16_t)sl;
+    o.slot_idx = s;
+    o.slot_offset = off;
+    o.gpu_bda = x->bda[sl] ? x->bda[sl] + off : 0;
+    o.host_ptr = x->host[sl] ? x->host[sl] + off : NULL;
+    if (e) { o.freq = e->freq; o.in_main = e->in_main; }
+    return o;
+}
+
+static void add_xfer(sc_cache_plan_t *pl, uint32_t idx, sc_xfer_kind_t k, const ent_t *e, uint32_t nbytes,
+                     sc_cache_slot_t src, sc_cache_slot_t dst) {
+    if (idx >= SC_CACHE_MAX_PLAN_XFERS) return;
+    sc_cache_xfer_t *x = &pl->xfers[idx];
+    x->kind = k;
+    x->layer = (uint8_t)(e->key >> 8);
+    x->expert_id = (uint8_t)(e->key & 0xFFU);
+    x->nbytes = nbytes;
+    x->src = src;
+    x->dst = dst;
+    if (idx >= pl->n_xfers) pl->n_xfers = idx + 1U;
+}
+
+static int next_tier(const sc_cache_t *c, uint32_t p, int t) {
+    for (int k = t + 1; k < SC_TIER_COUNT; ++k) if (c->tp[k][p].n) return k;
+    return -1;
+}
+
+/* Get a free slot in tier t, cascading clock-chosen victims down (1A -> 1B -> 2). */
+static int32_t take_slot(sc_cache_t *c, uint32_t p, int t, sc_cache_plan_t *pl) {
+    tp_t *x = &c->tp[t][p];
+    if (x->free_n) return (int32_t)x->free[--x->free_n];
+    int nt = next_tier(c, p, t);
+    if (nt < 0 || !x->n) return -1;
+    int32_t v = -1;
+    for (uint32_t i = 0; i < 2U * x->n + 1U && v < 0; ++i) {
+        uint32_t s = x->hand;
+        x->hand = (x->hand + 1U) % x->n;
+        int32_t e = x->owner[s];
+        if (e < 0 || c->ents[e].pinned) continue;
+        if (c->ents[e].ref) { c->ents[e].ref = 0; continue; }
+        v = (int32_t)s;
+    }
+    if (v < 0) return -1;
+    int32_t d = take_slot(c, p, nt, pl);
+    if (d < 0) return -1;
+    int32_t ei = x->owner[v];
+    ent_t  *e  = &c->ents[ei];
+    add_xfer(pl, pl->n_xfers, SC_XFER_DEMOTE, e, x->slot_bytes,
+             slot_desc(c, (uint32_t)t, p, (uint32_t)v, e), slot_desc(c, (uint32_t)nt, p, (uint32_t)d, e));
+    c->tp[nt][p].owner[d] = ei;
+    x->owner[v] = -1;
+    e->tier = (uint8_t)nt;
+    e->slot = (uint32_t)d;
+    c->st.tier_demotions++;
+    return v;
+}
+
+static bool key_ok(uint32_t layer, uint32_t expert) { return layer < SC_N_LAYERS && expert < SC_N_EXPERTS; }
+
+bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_slot_t *out) {
+    if (!c || !key_ok(layer, expert)) return false;
+    int32_t ei = c->lookup[layer][expert];
+    if (ei < 0) return false;
+    ent_t *e = &c->ents[ei];
+    if (e->freq < 3) e->freq++;
+    e->ref = 1;
+    if (e->tier == SC_TIER_1A)      c->st.tier1a_hits++;
+    else if (e->tier == SC_TIER_1B) c->st.tier1b_hits++;
+    else                            c->st.tier2_hits++;
+    if (out) *out = slot_desc(c, e->tier, sc_cache_pool_for_layer(layer), e->slot, e);
+    return true;
+}
+
+int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_plan_t *pl) {
+    sc_cache_plan_t local;
+    if (!pl) pl = &local;
+    memset(pl, 0, sizeof(*pl));
+    if (!c || !key_ok(layer, expert)) return -1;
+    uint32_t p = sc_cache_pool_for_layer(layer), key = (layer << 8) | expert;
+    int32_t ex = c->lookup[layer][expert];
+    if (ex >= 0) { pl->target_slot = slot_desc(c, c->ents[ex].tier, p, c->ents[ex].slot, &c->ents[ex]); return 0; }
+    if (!c->sz.pool_slots[p]) return -1;
+    if (!c->ent_free_n[p]) {
+        int32_t v = s3_evict(&c->s3[p], c->ents, &c->st.promotions);
+        if (v < 0) return -2;
+        ent_t *e = &c->ents[v];
+        tp_t  *x = &c->tp[e->tier][p];
+        x->owner[e->slot] = -1;
+        x->free[x->free_n++] = e->slot;
+        c->lookup[e->key >> 8][e->key & 0xFFU] = -1;
+        c->ent_free[p][c->ent_free_n[p]++] = (uint32_t)v;
+        c->st.evictions++;
+        pl->evicted_any = true;
+        pl->evicted_layer = (uint8_t)(e->key >> 8);
+        pl->evicted_expert = (uint8_t)(e->key & 0xFFU);
+    }
+    int t0 = next_tier(c, p, -1);
+    int32_t s = take_slot(c, p, t0, pl);
+    if (s < 0) return -2;
+    uint32_t ei = c->ent_free[p][--c->ent_free_n[p]];
+    ent_t   *e  = &c->ents[ei];
+    memset(e, 0, sizeof(*e));
+    e->key = key;
+    e->tier = (uint8_t)t0;
+    e->slot = (uint32_t)s;
+    bool gh = ghost_take(&c->s3[p], key);
+    s3_admit(&c->s3[p], c->ents, ei, gh);
+    c->tp[t0][p].owner[s] = (int32_t)ei;
+    c->lookup[layer][expert] = (int32_t)ei;
+    c->st.nvme_misses++;
+    c->st.bytes_read_nvme += sc_cache_pool_slot_bytes((sc_pool_id_t)p);
+    c->st.ghost_hits += gh;
+    pl->was_ghost_hit = gh;
+    pl->target_slot = slot_desc(c, (uint32_t)t0, p, (uint32_t)s, e);
+    sc_cache_slot_t none;
+    memset(&none, 0, sizeof(none));
+    add_xfer(pl, pl->n_xfers, SC_XFER_LOAD_NVME, e, sc_cache_pool_slot_bytes((sc_pool_id_t)p), none, pl->target_slot);
+    return 0;
+}
+
+int sc_cache_repromote(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_tier_t target, sc_cache_plan_t *pl) {
+    sc_cache_plan_t local;
+    if (!pl) pl = &local;
+    memset(pl, 0, sizeof(*pl));
+    if (!c || !key_ok(layer, expert) || target >= SC_TIER_COUNT) return -1;
+    int32_t ei = c->lookup[layer][expert];
+    if (ei < 0) return -1;
+    ent_t   *e = &c->ents[ei];
+    uint32_t p = sc_cache_pool_for_layer(layer), ot = e->tier, os = e->slot;
+    if ((uint32_t)target >= ot || !c->tp[target][p].n) { pl->target_slot = slot_desc(c, ot, p, os, e); return 0; }
+    sc_cache_slot_t src = slot_desc(c, ot, p, os, e);
+    tp_t *x = &c->tp[ot][p];
+    x->owner[os] = -1;
+    x->free[x->free_n++] = os;
+    pl->n_xfers = 1; /* xfers[0] reserved for the PROMOTE */
+    int32_t d = take_slot(c, p, (int)target, pl);
+    if (d < 0) {
+        x->free_n--;
+        x->owner[os] = ei;
+        memset(pl, 0, sizeof(*pl));
+        return -2;
+    }
+    e->tier = (uint8_t)target;
+    e->slot = (uint32_t)d;
+    e->ref = 1;
+    c->tp[target][p].owner[d] = ei;
+    pl->target_slot = slot_desc(c, (uint32_t)target, p, (uint32_t)d, e);
+    add_xfer(pl, 0, SC_XFER_PROMOTE, e, x->slot_bytes, src, pl->target_slot);
+    pl->stage_src_first = pl->n_xfers > 1;
+    c->st.tier_repromotions++;
+    return 0;
+}
+
+int sc_cache_pin(sc_cache_t *c, uint32_t layer, uint32_t expert) {
+    if (!c || !key_ok(layer, expert) || c->lookup[layer][expert] < 0) return -1;
+    ent_t *e = &c->ents[c->lookup[layer][expert]];
+    if (e->pinned == 255) return -2;
+    e->pinned++;
+    return 0;
+}
+
+int sc_cache_unpin(sc_cache_t *c, uint32_t layer, uint32_t expert) {
+    if (!c || !key_ok(layer, expert) || c->lookup[layer][expert] < 0) return -1;
+    ent_t *e = &c->ents[c->lookup[layer][expert]];
+    if (!e->pinned) return -2;
+    e->pinned--;
+    return 0;
+}
+
+void sc_cache_get_stats(const sc_cache_t *c, sc_cache_stats_t *o) { if (c && o) *o = c->st; }
+void sc_cache_reset_stats(sc_cache_t *c) { if (c) memset(&c->st, 0, sizeof(c->st)); }
+sc_embd_cache_t *sc_cache_embd(sc_cache_t *c) { return c ? c->embd : NULL; }
+
+/* --------------- hot token_embd row cache (4,096 x 2,176 B Q8_0 = 8.5 MiB) --------------- */
+
+struct sc_embd_cache {
+    uint32_t  cap, used;
+    uint8_t  *data;
+    ent_t    *ents;
+    int32_t  *map;  /* token_id -> entry, SC_VOCAB_SIZE */
+    uint32_t *u32;  /* gseq[vocab] + small[cap] + main[cap] + ghost[g] + ghost_gen[g] */
+    s3_t      s3;
+    sc_embd_cache_stats_t st;
+};
+
+int sc_embd_cache_create(sc_embd_cache_t **out, uint32_t cap) {
+    if (!out || !cap) return -1;
+    *out = NULL;
+    sc_embd_cache_t *ec = (sc_embd_cache_t *)calloc(1, sizeof(*ec));
+    if (!ec) return -1;
+    uint32_t sc = small_cap_of(cap), g = cap - sc ? cap - sc : cap;
+    ec->cap  = cap;
+    ec->data = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)cap * SC_EMBD_ROW_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    ec->ents = (ent_t *)calloc(cap, sizeof(ent_t));
+    ec->map  = (int32_t *)malloc(SC_VOCAB_SIZE * sizeof(int32_t));
+    ec->u32  = (uint32_t *)calloc((size_t)SC_VOCAB_SIZE + 2ULL * cap + 2ULL * g, sizeof(uint32_t));
+    if (!ec->data || !ec->ents || !ec->map || !ec->u32) { sc_embd_cache_destroy(ec); return -1; }
+    memset(ec->map, 0xFF, SC_VOCAB_SIZE * sizeof(int32_t));
+    uint32_t *cur = ec->u32;
+    ec->s3.gseq  = cur; cur += SC_VOCAB_SIZE;
+    ec->s3.small = (q_t){ cur, cap, 0, 0 }; cur += cap;
+    ec->s3.main  = (q_t){ cur, cap, 0, 0 }; cur += cap;
+    ec->s3.ghost = (q_t){ cur, g, 0, 0 };   cur += g;
+    ec->s3.ghost_gen = cur;
+    ec->s3.small_cap = sc;
+    ec->st.capacity = cap;
+    ec->st.data_bytes = (size_t)cap * SC_EMBD_ROW_BYTES;
+    *out = ec;
+    return 0;
+}
+
+void sc_embd_cache_destroy(sc_embd_cache_t *ec) {
+    if (!ec) return;
+    if (ec->data) VirtualFree(ec->data, 0, MEM_RELEASE);
+    free(ec->ents);
+    free(ec->map);
+    free(ec->u32);
+    free(ec);
+}
+
+const void *sc_embd_cache_lookup(sc_embd_cache_t *ec, uint32_t tok) {
+    if (!ec || tok >= SC_VOCAB_SIZE) return NULL;
+    int32_t e = ec->map[tok];
+    if (e < 0) { ec->st.misses++; return NULL; }
+    if (ec->ents[e].freq < 3) ec->ents[e].freq++;
+    ec->st.hits++;
+    return ec->data + (size_t)e * SC_EMBD_ROW_BYTES;
+}
+
+void *sc_embd_cache_insert(sc_embd_cache_t *ec, uint32_t tok, const void *row) {
+    if (!ec || !row || tok >= SC_VOCAB_SIZE) return NULL;
+    int32_t e = ec->map[tok];
+    if (e < 0) {
+        if (ec->used < ec->cap) e = (int32_t)ec->used++;
+        else {
+            e = s3_evict(&ec->s3, ec->ents, &ec->st.promotions);
+            if (e < 0) return NULL;
+            ec->map[ec->ents[e].key] = -1;
+            ec->st.evictions++;
+        }
+        memset(&ec->ents[e], 0, sizeof(ent_t));
+        ec->ents[e].key = tok;
+        bool gh = ghost_take(&ec->s3, tok);
+        ec->st.ghost_hits += gh;
+        s3_admit(&ec->s3, ec->ents, (uint32_t)e, gh);
+        ec->map[tok] = e;
+    }
+    uint8_t *dst = ec->data + (size_t)e * SC_EMBD_ROW_BYTES;
+    memcpy(dst, row, SC_EMBD_ROW_BYTES);
+    return dst;
+}
+
+void sc_embd_cache_get_stats(const sc_embd_cache_t *ec, sc_embd_cache_stats_t *o) {
+    if (!ec || !o) return;
+    *o = ec->st;
+    o->count = ec->used;
+}

@@ -1,0 +1,364 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "scoria_cache.h"
+
+#define N_KEYS (SC_N_LAYERS * SC_N_EXPERTS)
+
+static int      g_fail;
+static uint64_t g_rng = 0x2545F4914F6CDD1DULL;
+
+#define CHECK(c, ...) do { if (!(c)) { ++g_fail; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static uint64_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }
+static double   now_s(void) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (double)t.QuadPart / (double)f.QuadPart; }
+static size_t   private_bytes(void) { PROCESS_MEMORY_COUNTERS_EX m; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof(m)); return m.PrivateUsage; }
+
+static uint32_t count_tier(sc_cache_t *c, sc_tier_t t, uint32_t layer_lo, uint32_t layer_hi) {
+    uint32_t n = 0;
+    for (uint32_t l = layer_lo; l <= layer_hi; ++l)
+        for (uint32_t e = 0; e < SC_N_EXPERTS; ++e) {
+            sc_cache_slot_t s;
+            if (sc_cache_lookup(c, l, e, &s) && s.tier == t) ++n;
+        }
+    return n;
+}
+
+/* ---------------- sizing ---------------- */
+
+static void test_sizing(void) {
+    printf("[sizing]\n");
+    const char *nm[2] = { "--backbone-exact", "--backbone-hybrid-q4" };
+    const uint32_t want_slots[2] = { 3470, 3970 };
+    const double   want_mib[2]   = { 6011.875, 6876.875 };
+    for (int k = 0; k < 2; ++k) {
+        sc_cache_config_t cfg = sc_cache_config_preset((sc_cache_preset_t)k);
+        sc_cache_t *c = NULL;
+        CHECK(sc_cache_create(&c, &cfg) == 0, "create preset %d", k);
+        if (!c) continue;
+        sc_cache_sizing_t z;
+        sc_cache_get_sizing(c, &z);
+        printf("  %-21s slots=%u (T1A %u+%u | T1B %u+%u+%u | T2 %u+%u+%u) cache=%.3f MiB (T1A %.2f, T1B %.2f, T2 %.2f) engine=%.3f GB\n",
+               nm[k], z.total_slots, z.slots[0][0], z.slots[0][1], z.slots[1][0], z.slots[1][1], z.slots[1][2],
+               z.slots[2][0], z.slots[2][1], z.slots[2][2], z.total_cache_mib, z.tier_mib[0], z.tier_mib[1], z.tier_mib[2], z.total_engine_gb);
+        CHECK(z.total_slots == want_slots[k], "slots %u", z.total_slots);
+        CHECK(fabs(z.total_cache_mib - want_mib[k]) < 1e-6, "cache MiB %.4f", z.total_cache_mib);
+        CHECK(z.total_engine_gb <= 10.0 && fabs(z.total_engine_gb - 9.61) < 0.01 && !z.clamped, "engine GB %.4f", z.total_engine_gb);
+        for (int p = 0; p < SC_POOL_COUNT; ++p)
+            CHECK(z.pool_small_cap[p] + z.pool_main_cap[p] == z.pool_slots[p] && z.pool_ghost_cap[p] == z.pool_main_cap[p] &&
+                  z.pool_small_cap[p] == (z.pool_slots[p] + 5) / 10, "pool %d small/main/ghost split", p);
+        for (int t = 0; t < SC_TIER_COUNT; ++t)
+            for (int p = 0; p < SC_POOL_COUNT; ++p) {
+                sc_slab_layout_t sl;
+                sc_cache_get_slab_layout(c, (sc_tier_t)t, (sc_pool_id_t)p, &sl);
+                uint32_t tot = 0;
+                for (uint32_t i = 0; i < sl.slab_count; ++i) {
+                    tot += sl.slab_slots[i];
+                    CHECK(sl.slab_bytes[i] <= SC_CACHE_MAX_SLAB_BYTES && sl.slab_bytes[i] % sc_cache_pool_slot_bytes((sc_pool_id_t)p) == 0,
+                          "slab %d/%d/%u bytes %llu", t, p, i, (unsigned long long)sl.slab_bytes[i]);
+                }
+                CHECK(tot == z.slots[t][p], "slab slots %d/%d", t, p);
+            }
+        sc_slab_layout_t a;
+        sc_cache_get_slab_layout(c, SC_TIER_1A, SC_POOL_A, &a);
+        printf("    T1A pool A: %u slab(s) of %.2f MiB max (0%% fragmentation, < 2 GiB maxBufferSize)\n", a.slab_count, a.slab_bytes[0] / 1048576.0);
+        sc_cache_destroy(c);
+    }
+    /* dynamic MiB budgets reproduce exact preset, and clamp <= 10.0 GB */
+    sc_cache_config_t b = sc_cache_config_budgets(2296.375, 2332.75, 1382.75, 3155.47, 0);
+    sc_cache_t *c = NULL;
+    sc_cache_create(&c, &b);
+    sc_cache_sizing_t z;
+    sc_cache_get_sizing(c, &z);
+    CHECK(z.total_slots == 3470 && z.slots[0][0] == 1040 && z.slots[0][1] == 294 && z.slots[1][2] == 36 && z.slots[2][2] == 18,
+          "budget->slots mismatch (%u)", z.total_slots);
+    sc_cache_destroy(c);
+    b = sc_cache_config_budgets(5000, 3000, 3000, 3155.47, 10000);
+    sc_cache_create(&c, &b);
+    sc_cache_get_sizing(c, &z);
+    printf("  over-budget 11,000 MiB request -> clamped=%d slots=%u cache=%.2f MiB engine=%.4f GB\n", z.clamped, z.total_slots, z.total_cache_mib, z.total_engine_gb);
+    CHECK(z.clamped && z.total_engine_gb <= 10.0 && z.total_engine_gb > 9.99, "clamp %.4f", z.total_engine_gb);
+    sc_cache_destroy(c);
+}
+
+/* ---------------- O(1) lookup on full preset cache ---------------- */
+
+static void test_lookup_full(void) {
+    printf("[O(1) lookup, full hybrid-q4 cache]\n");
+    sc_cache_config_t cfg = sc_cache_config_preset(SC_CACHE_PRESET_HYBRID_Q4);
+    sc_cache_t *c = NULL;
+    sc_cache_create(&c, &cfg);
+    sc_cache_sizing_t z;
+    sc_cache_get_sizing(c, &z);
+    uint32_t fill[SC_POOL_COUNT] = { 0 }, keys[4096], nk = 0;
+    for (uint32_t l = 0; l < SC_N_LAYERS; ++l)
+        for (uint32_t e = 0; e < SC_N_EXPERTS; ++e) {
+            uint32_t p = sc_cache_pool_for_layer(l);
+            if (fill[p] >= z.pool_slots[p]) continue;
+            sc_cache_plan_t pl;
+            CHECK(sc_cache_insert(c, l, e, &pl) == 0, "insert %u/%u", l, e);
+            CHECK(p != SC_POOL_C || pl.target_slot.tier == SC_TIER_1B, "pool C must start at Tier-1B");
+            fill[p]++;
+            keys[nk++] = (l << 8) | e;
+        }
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    CHECK(nk == 3970 && st.evictions == 0, "filled %u, evictions %llu", nk, (unsigned long long)st.evictions);
+    uint32_t t1a = count_tier(c, SC_TIER_1A, 0, 40), t1b = count_tier(c, SC_TIER_1B, 0, 40), t2 = count_tier(c, SC_TIER_2, 0, 40);
+    CHECK(t1a == 1834 && t1b == 1332 && t2 == 804, "tier occupancy %u/%u/%u", t1a, t1b, t2);
+    const uint32_t N = 20000000;
+    uint32_t hits = 0;
+    double t0 = now_s();
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t k = keys[rnd() % nk];
+        hits += sc_cache_lookup(c, k >> 8, k & 0xFF, NULL);
+    }
+    double ns = (now_s() - t0) * 1e9 / N;
+    printf("  %u lookups: %.2f ns/lookup (incl. RNG), all hit=%d, tier occupancy 1A/1B/2 = %u/%u/%u\n", N, ns, hits == N, t1a, t1b, t2);
+    CHECK(hits == N && ns < 100.0, "lookup %.2f ns", ns);
+    sc_cache_destroy(c);
+}
+
+/* ---------------- leak check ---------------- */
+
+static void test_leak(void) {
+    printf("[memory leak]\n");
+    size_t base = 0;
+    for (int i = 0; i < 110; ++i) {
+        if (i == 10) base = private_bytes();
+        sc_cache_config_t cfg = sc_cache_config_preset(i & 1 ? SC_CACHE_PRESET_EXACT : SC_CACHE_PRESET_HYBRID_Q4);
+        if (i % 5 == 0) { cfg = sc_cache_config_budgets(0, 0, 256.0, 3155.47, 0); cfg.alloc_tier2_host_ram = true; }
+        sc_cache_t *c = NULL;
+        CHECK(sc_cache_create(&c, &cfg) == 0, "create %d", i);
+        for (uint32_t k = 0; k < 3000; ++k) {
+            uint32_t l = (uint32_t)(rnd() % SC_N_LAYERS), e = (uint32_t)(rnd() % SC_N_EXPERTS);
+            if (!sc_cache_lookup(c, l, e, NULL)) sc_cache_insert(c, l, e, NULL);
+        }
+        sc_embd_cache_t *ec = sc_cache_embd(c);
+        uint8_t row[SC_EMBD_ROW_BYTES] = { 1 };
+        for (uint32_t t = 0; t < 5000; ++t) sc_embd_cache_insert(ec, (uint32_t)(rnd() % SC_VOCAB_SIZE), row);
+        sc_cache_destroy(c);
+    }
+    long long d = (long long)private_bytes() - (long long)base;
+    printf("  100 create/fill/destroy cycles (incl. 256 MiB Tier-2 VirtualAlloc + 8.5 MiB embd): private bytes delta %+lld B\n", d);
+    CHECK(d < (512LL << 10), "leak %lld bytes", d);
+}
+
+/* ---------------- scan resistance vs LRU ---------------- */
+
+typedef struct { int32_t prev[N_KEYS], next[N_KEYS]; uint8_t in[N_KEYS]; int32_t head, tail; uint32_t n, cap; } lru_t;
+
+static bool lru_access(lru_t *L, uint32_t k) {
+    bool hit = L->in[k];
+    if (hit) { /* unlink */
+        if (L->prev[k] >= 0) L->next[L->prev[k]] = L->next[k]; else L->head = L->next[k];
+        if (L->next[k] >= 0) L->prev[L->next[k]] = L->prev[k]; else L->tail = L->prev[k];
+    } else {
+        if (L->n == L->cap) { int32_t v = L->tail; L->tail = L->prev[v]; if (L->tail >= 0) L->next[L->tail] = -1; else L->head = -1; L->in[v] = 0; L->n--; }
+        L->in[k] = 1;
+        L->n++;
+    }
+    L->prev[k] = -1; L->next[k] = L->head;
+    if (L->head >= 0) L->prev[L->head] = (int32_t)k;
+    L->head = (int32_t)k;
+    if (L->tail < 0) L->tail = (int32_t)k;
+    return hit;
+}
+
+static bool s3_access(sc_cache_t *c, uint32_t k) {
+    if (sc_cache_lookup(c, k >> 8, k & 0xFF, NULL)) return true;
+    sc_cache_insert(c, k >> 8, k & 0xFF, NULL);
+    return false;
+}
+
+static void test_scan_resistance(void) {
+    printf("[scan resistance: Zipf hot stream + 500-expert one-hit scans, Pool A 400 slots (200/100/100)]\n");
+    enum { HOT = 2000, ROUNDS = 40, ZIPF_PER_ROUND = 4000, SCAN = 500, TOP = 50 };
+    static double cdf[HOT];
+    static uint32_t hot_key[HOT];
+    double sum = 0;
+    for (uint32_t i = 0; i < HOT; ++i) { sum += 1.0 / pow(i + 1.0, 1.0); cdf[i] = sum; }
+    for (uint32_t i = 0; i < HOT; ++i) cdf[i] /= sum;
+    for (uint32_t i = 0; i < HOT; ++i) hot_key[i] = ((3U + i / 256U) << 8) | (i % 256U); /* layers 3..10 */
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[0][0] = 200; cfg.explicit_slots[1][0] = 100; cfg.explicit_slots[2][0] = 100;
+    sc_cache_t *c = NULL;
+    sc_cache_create(&c, &cfg);
+    static lru_t L;
+    memset(L.in, 0, sizeof(L.in));
+    L.head = L.tail = -1; L.n = 0; L.cap = 400;
+    uint64_t s3h = 0, lruh = 0, tot = 0, s3h_hot = 0, lruh_hot = 0, hot_tot = 0;
+    uint32_t scan_next = 0;
+    uint32_t s3_top_after = 0, lru_top_after = 0;
+    for (uint32_t r = 0; r < ROUNDS; ++r) {
+        for (uint32_t i = 0; i < ZIPF_PER_ROUND; ++i) {
+            double u = (double)(rnd() >> 11) / 9007199254740992.0;
+            uint32_t lo = 0, hi = HOT - 1;
+            while (lo < hi) { uint32_t m = (lo + hi) / 2; if (cdf[m] < u) lo = m + 1; else hi = m; }
+            uint32_t k = hot_key[lo];
+            bool a = s3_access(c, k), b = lru_access(&L, k);
+            s3h += a; lruh += b; s3h_hot += a; lruh_hot += b; ++tot; ++hot_tot;
+        }
+        for (uint32_t i = 0; i < SCAN; ++i) { /* one-hit scan experts from layers 25..32 (never hot) */
+            uint32_t k = ((25U + scan_next / 256U % 8U) << 8) | (scan_next % 256U);
+            ++scan_next;
+            s3h += s3_access(c, k); lruh += lru_access(&L, k); ++tot;
+        }
+        if (r == ROUNDS - 1)
+            for (uint32_t i = 0; i < TOP; ++i) {
+                s3_top_after  += sc_cache_lookup(c, hot_key[i] >> 8, hot_key[i] & 0xFF, NULL);
+                lru_top_after += L.in[hot_key[i]];
+            }
+    }
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    printf("  hit rate overall: S3-FIFO %.2f%% vs LRU %.2f%% | hot-stream: S3-FIFO %.2f%% vs LRU %.2f%%\n",
+           100.0 * s3h / tot, 100.0 * lruh / tot, 100.0 * s3h_hot / hot_tot, 100.0 * lruh_hot / hot_tot);
+    printf("  top-%d hot experts still cached right after a 500-scan burst: S3-FIFO %u/%d vs LRU %u/%d\n",
+           TOP, s3_top_after, TOP, lru_top_after, TOP);
+    printf("  telemetry: T1A %llu T1B %llu T2 %llu hits | NVMe misses %llu (%.2f GB) | ghost %llu | promotions %llu | evictions %llu | demotions %llu\n",
+           (unsigned long long)st.tier1a_hits, (unsigned long long)st.tier1b_hits, (unsigned long long)st.tier2_hits,
+           (unsigned long long)st.nvme_misses, st.bytes_read_nvme / 1e9, (unsigned long long)st.ghost_hits,
+           (unsigned long long)st.promotions, (unsigned long long)st.evictions, (unsigned long long)st.tier_demotions);
+    CHECK(s3h > lruh, "S3-FIFO must beat LRU");
+    CHECK(s3_top_after >= TOP * 9 / 10 && lru_top_after == 0, "hot experts must survive scans");
+    CHECK(st.tier1a_hits + st.tier1b_hits + st.tier2_hits == s3h + s3_top_after, "hit counters");
+    sc_cache_destroy(c);
+}
+
+/* ---------------- ghost promotion ---------------- */
+
+static void test_ghost(void) {
+    printf("[ghost queue + small->main promotion]\n");
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[0][0] = 10; /* small = 1, main = 9, ghost = 9 */
+    sc_cache_t *c = NULL;
+    sc_cache_create(&c, &cfg);
+    sc_cache_plan_t pl;
+    sc_cache_slot_t s;
+    sc_cache_insert(c, 5, 1, &pl);                               /* K -> small, freq 0 */
+    sc_cache_insert(c, 5, 2, &pl);
+    sc_cache_lookup(c, 5, 2, NULL);                              /* H gets freq 1 */
+    for (uint32_t e = 3; e <= 10; ++e) sc_cache_insert(c, 5, e, &pl);
+    sc_cache_insert(c, 5, 11, &pl);                              /* pool full: evict from small */
+    CHECK(pl.evicted_any && pl.evicted_layer == 5 && pl.evicted_expert == 1, "K (freq 0) must be evicted to ghost, got %u/%u",
+          pl.evicted_layer, pl.evicted_expert);
+    CHECK(!sc_cache_lookup(c, 5, 1, NULL), "K must be gone");
+    for (uint32_t e = 12; e <= 14; ++e) sc_cache_insert(c, 5, e, &pl);
+    CHECK(sc_cache_lookup(c, 5, 2, &s) && s.in_main == 1, "hit key H must be promoted small->main");
+    sc_cache_insert(c, 5, 1, &pl);                               /* ghost hit -> straight into main */
+    CHECK(pl.was_ghost_hit, "ghost hit expected");
+    CHECK(sc_cache_lookup(c, 5, 1, &s) && s.in_main == 1, "ghost-hit key must bypass small");
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    printf("  K evicted (freq=0) -> ghost; re-access -> ghost_hit=%d in_main=1 | H (freq=1) promoted | ghost_hits=%llu promotions=%llu evictions=%llu\n",
+           pl.was_ghost_hit, (unsigned long long)st.ghost_hits, (unsigned long long)st.promotions, (unsigned long long)st.evictions);
+    CHECK(st.ghost_hits == 1 && st.promotions >= 1, "ghost/promotion counters");
+    /* main second-chance: pinned / freq entries survive */
+    sc_cache_pin(c, 5, 2);
+    for (uint32_t e = 100; e < 160; ++e) sc_cache_insert(c, 5, e, NULL);
+    CHECK(sc_cache_lookup(c, 5, 2, NULL), "pinned expert evicted");
+    sc_cache_unpin(c, 5, 2);
+    sc_cache_destroy(c);
+}
+
+/* ---------------- tier demotion / re-promotion ---------------- */
+
+static void test_tiers(void) {
+    printf("[Tier-1A -> Tier-1B -> Tier-2 demotion & Tier-2 -> Tier-1A re-promotion]\n");
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[0][0] = 2; cfg.explicit_slots[1][0] = 2; cfg.explicit_slots[2][0] = 2;
+    cfg.alloc_tier2_host_ram = true;
+    sc_cache_t *c = NULL;
+    sc_cache_create(&c, &cfg);
+    CHECK(sc_cache_attach_slab(c, SC_TIER_1A, SC_POOL_A, 0, 0x100000000ULL, NULL) == 0, "attach 1A slab");
+    uint32_t demote_1a_1b = 0, demote_1b_2 = 0;
+    sc_cache_plan_t pl;
+    for (uint32_t e = 0; e < 6; ++e) {
+        CHECK(sc_cache_insert(c, 10, e, &pl) == 0, "insert %u", e);
+        CHECK(pl.target_slot.tier == SC_TIER_1A && pl.target_slot.gpu_bda == 0x100000000ULL + pl.target_slot.slot_offset,
+              "new miss lands in Tier-1A with BDA");
+        CHECK(pl.xfers[pl.n_xfers - 1].kind == SC_XFER_LOAD_NVME, "last xfer must be NVMe load");
+        for (uint32_t i = 0; i + 1 < pl.n_xfers; ++i) {
+            CHECK(pl.xfers[i].kind == SC_XFER_DEMOTE && pl.xfers[i].src.tier < pl.xfers[i].dst.tier, "demote order");
+            demote_1a_1b += pl.xfers[i].src.tier == SC_TIER_1A && pl.xfers[i].dst.tier == SC_TIER_1B;
+            demote_1b_2  += pl.xfers[i].src.tier == SC_TIER_1B && pl.xfers[i].dst.tier == SC_TIER_2;
+        }
+    }
+    uint32_t n1a = count_tier(c, SC_TIER_1A, 10, 10), n1b = count_tier(c, SC_TIER_1B, 10, 10), n2 = count_tier(c, SC_TIER_2, 10, 10);
+    CHECK(n1a == 2 && n1b == 2 && n2 == 2, "tier occupancy %u/%u/%u", n1a, n1b, n2);
+    CHECK(demote_1a_1b == 4 && demote_1b_2 == 2, "demotions 1A->1B %u, 1B->2 %u", demote_1a_1b, demote_1b_2);
+    uint32_t k2 = 99;
+    sc_cache_slot_t s;
+    for (uint32_t e = 0; e < 6; ++e) if (sc_cache_lookup(c, 10, e, &s) && s.tier == SC_TIER_2) { k2 = e; break; }
+    CHECK(k2 != 99 && s.host_ptr != NULL, "Tier-2 slot must have pinned host_ptr");
+    if (s.host_ptr) memset(s.host_ptr, 0xAB, SC_EXP_CLASS_A_BYTES);
+    CHECK(sc_cache_repromote(c, 10, k2, SC_TIER_1A, &pl) == 0, "repromote");
+    CHECK(pl.target_slot.tier == SC_TIER_1A && pl.xfers[0].kind == SC_XFER_PROMOTE && pl.xfers[0].src.tier == SC_TIER_2 &&
+          pl.n_xfers == 3 && pl.stage_src_first, "promote plan n=%u", pl.n_xfers);
+    CHECK(sc_cache_lookup(c, 10, k2, &s) && s.tier == SC_TIER_1A, "re-promoted key in Tier-1A");
+    n1a = count_tier(c, SC_TIER_1A, 10, 10); n1b = count_tier(c, SC_TIER_1B, 10, 10); n2 = count_tier(c, SC_TIER_2, 10, 10);
+    CHECK(n1a == 2 && n1b == 2 && n2 == 2, "occupancy after repromote %u/%u/%u", n1a, n1b, n2);
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    printf("  6 misses -> 1A/1B/2 = %u/%u/%u, demotions 1A->1B=%u 1B->2=%u | T2 expert %u -> 1A via %u-xfer staged cycle | repromotions=%llu\n",
+           n1a, n1b, n2, demote_1a_1b, demote_1b_2, k2, pl.n_xfers, (unsigned long long)st.tier_repromotions);
+    CHECK(st.tier_repromotions == 1, "repromotion counter");
+    sc_cache_destroy(c);
+}
+
+/* ---------------- hot token_embd cache ---------------- */
+
+static void test_embd(void) {
+    printf("[hot token_embd row cache]\n");
+    sc_embd_cache_t *ec = NULL;
+    CHECK(sc_embd_cache_create(&ec, SC_EMBD_CACHE_DEFAULT_CAP) == 0, "create");
+    static uint8_t row[SC_EMBD_ROW_BYTES];
+    for (uint32_t t = 0; t < 4096; ++t) {
+        for (uint32_t i = 0; i < SC_EMBD_ROW_BYTES; ++i) row[i] = (uint8_t)(t * 31U + i);
+        sc_embd_cache_insert(ec, t * 60U, row);
+    }
+    bool ok = true;
+    for (uint32_t t = 0; t < 4096 && ok; ++t) {
+        const uint8_t *p = (const uint8_t *)sc_embd_cache_lookup(ec, t * 60U);
+        for (uint32_t i = 0; p && i < SC_EMBD_ROW_BYTES && ok; ++i) ok = p[i] == (uint8_t)(t * 31U + i);
+        ok = ok && p;
+    }
+    CHECK(ok, "row data roundtrip");
+    /* 20,000 one-hit tokens interleaved 1:1 with a cycling 1,000-token hot set (reuse distance 2,000 < 4,096) */
+    for (uint32_t t = 0; t < 20000; ++t) {
+        uint32_t k = 245000U - t * 12U, h = (t % 1000U) * 60U;
+        if (!sc_embd_cache_lookup(ec, k)) sc_embd_cache_insert(ec, k, row);
+        if (!sc_embd_cache_lookup(ec, h)) sc_embd_cache_insert(ec, h, row);
+    }
+    uint32_t hot = 0;
+    for (uint32_t t = 0; t < 1000; ++t) hot += sc_embd_cache_lookup(ec, t * 60U) != NULL;
+    sc_embd_cache_stats_t st;
+    sc_embd_cache_get_stats(ec, &st);
+    double full = (double)SC_VOCAB_SIZE * SC_EMBD_ROW_BYTES / 1048576.0, cache = st.data_bytes / 1048576.0;
+    printf("  capacity=%u rows x %u B = %.2f MiB (vs full token_embd %.2f MiB -> saves %.2f MiB) | hot survived scan %u/1000 | evictions %llu\n",
+           st.capacity, SC_EMBD_ROW_BYTES, cache, full, full - cache, hot, (unsigned long long)st.evictions);
+    CHECK(st.data_bytes == 8912896 && fabs(full - cache - 506.81) < 0.01, "embd sizing");
+    CHECK(hot >= 990, "hot tokens survived %u", hot);
+    sc_embd_cache_destroy(ec);
+}
+
+int main(void) {
+    test_sizing();
+    test_lookup_full();
+    test_ghost();
+    test_tiers();
+    test_scan_resistance();
+    test_embd();
+    test_leak();
+    printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+    return g_fail ? 1 : 0;
+}
