@@ -977,7 +977,8 @@ static int parse_csv_tokens(const char *csv, int32_t *out, uint32_t cap) {
 
 static int run_real_shards(int argc, char **argv) {
     sc_engine_config_t cfg = sc_engine_default_config();
-    const char *tok_csv = "1,2,3,4";
+    const char *tok_csv     = "1,2,3,4";
+    const char *dump_logits = NULL;
     uint32_t n_gen = 4U;
     bool compare_cpu = true;
 
@@ -1005,13 +1006,17 @@ static int run_real_shards(int argc, char **argv) {
             cfg.prefetch_markov = true;
         } else if (strcmp(argv[i], "--prune-miss-thresh") == 0 && i + 1 < argc) {
             cfg.prune_miss_thresh = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--max-cache-mib") == 0 && i + 1 < argc) {
+            cfg.max_cache_mib = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--dump-logits") == 0 && i + 1 < argc) {
+            dump_logits = argv[++i];
         } else if (strcmp(argv[i], "--no-cpu") == 0) {
             compare_cpu = false;
         }
     }
     if (!cfg.shard1_path || !cfg.shard2_path) {
         fprintf(stderr, "Usage: test_vk_vs_cpu --self-test [--validate]\n"
-                        "       test_vk_vs_cpu --run <s1> <s2> --tokens <csv> --gen <n> [--validate] [--kv-f16] [--backbone-hybrid-q4] [--profile] [--no-cpu]\n");
+                        "       test_vk_vs_cpu --run <s1> <s2> --tokens <csv> --gen <n> [--validate] [--kv-f16] [--backbone-hybrid-q4] [--max-cache-mib <f>] [--dump-logits <path>] [--profile] [--no-cpu]\n");
         return 1;
     }
 
@@ -1050,6 +1055,17 @@ static int run_real_shards(int argc, char **argv) {
                 fprintf(stderr, "cpu prefill failed at %d\n", i);
                 return 1;
             }
+        }
+    }
+
+    if (dump_logits) {
+        FILE *df = fopen(dump_logits, "wb");
+        if (df) {
+            fwrite(vk_lg, sizeof(float), (size_t)vocab, df);
+            fclose(df);
+            printf("[dump-logits] wrote %u f32 logits to %s\n", vocab, dump_logits);
+        } else {
+            fprintf(stderr, "failed opening --dump-logits %s\n", dump_logits);
         }
     }
 

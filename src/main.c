@@ -248,6 +248,7 @@ static void print_usage(void) {
         "  --validate               Enable Vulkan validation layers\n"
         "  --profile                Enable Vulkan timestamp per-phase profiler\n"
         "  --force-io-fallback      Use OVERLAPPED+IOCP instead of Win11 IoRing\n"
+        "  --max-cache-mib <f>      Optional expert cache cap in MiB (0 = auto <=10 GB)\n"
         "  --threads <n>            CPU threads for startup requant\n"
     );
 }
@@ -328,6 +329,8 @@ int main(int argc, char **argv) {
             ecfg.enable_profile = true;
         } else if (strcmp(argv[i], "--force-io-fallback") == 0) {
             ecfg.force_io_fallback = true;
+        } else if (strcmp(argv[i], "--max-cache-mib") == 0 && i + 1 < argc) {
+            ecfg.max_cache_mib = atof(argv[++i]);
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             ecfg.n_threads = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else {

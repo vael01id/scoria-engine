@@ -328,6 +328,7 @@ struct sc_engine {
     uint32_t           xfer_cur;
     VkSemaphore        xfer_sem;
     uint64_t           xfer_val;
+    bool               vk_fatal;
 
     VkQueryPool        ts_pool;
 
@@ -565,12 +566,20 @@ static uint64_t comp_submit(sc_engine_t *eng, VkCommandBuffer cmd, VkSemaphore w
     uint64_t sig = ++eng->comp_val;
     uint32_t idx = (eng->comp_cur + SC_COMP_CMDS - 1U) % SC_COMP_CMDS;
     eng->comp_cmd_val[idx] = sig;
-    sc_vk_submit_timeline(&eng->vk, false, cmd, wait_sem, wait_val, eng->comp_sem, sig);
+    if (!sc_vk_submit_timeline(&eng->vk, false, cmd, wait_sem, wait_val, eng->comp_sem, sig)) {
+        fprintf(stderr, "[vk_engine] vkQueueSubmit2(compute) failed (sig=%llu)\n", (unsigned long long)sig);
+        eng->vk_fatal = true;
+    }
     return sig;
 }
 
 static void comp_wait(sc_engine_t *eng, uint64_t val) {
-    if (val > 0) sc_vk_timeline_wait(&eng->vk, eng->comp_sem, val, UINT64_MAX);
+    if (val > 0 && !eng->vk_fatal) {
+        if (!sc_vk_timeline_wait(&eng->vk, eng->comp_sem, val, UINT64_MAX)) {
+            fprintf(stderr, "[vk_engine] timeline wait failed (val=%llu)\n", (unsigned long long)val);
+            eng->vk_fatal = true;
+        }
+    }
 }
 
 static void xfer_wait(sc_engine_t *eng, uint64_t val) {
@@ -1714,18 +1723,47 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     if (t1a_mib > 3200.0) t1a_mib = 3200.0;
     if (t1b_mib > 2350.0) t1b_mib = 2350.0;
 
-    sc_cache_config_t ccfg;
+    /* On Windows WDDM unified-memory iGPUs (Radeon 680M), heap[0]+heap[1] share one combined
+     * GPU residency commit pool (~78% of heap0_budget + heap1_budget, <= 6,550 MiB). Clamp
+     * combined GPU cache to stay cleanly below the WDDM submit-residency cliff and shift freed
+     * budget into Tier-2 Host RAM (0.03 ms DDR5 memcpy) within the <= 10.0 GB hard ceiling. */
+    double combined_vk_cap_mib = (double)(ms.heap_budget[h0] + ms.heap_budget[h1]) / MiB * 0.78;
+    if (combined_vk_cap_mib > 6550.0) combined_vk_cap_mib = 6550.0;
+    double gpu_cache_room_mib = combined_vk_cap_mib - vk_fixed_mib;
+    if (gpu_cache_room_mib < 0.0) gpu_cache_room_mib = 0.0;
+    if (t1a_mib + t1b_mib > gpu_cache_room_mib) {
+        double excess = (t1a_mib + t1b_mib) - gpu_cache_room_mib;
+        double cut1b  = (excess <= t1b_mib) ? excess : t1b_mib;
+        t1b_mib -= cut1b;
+        excess  -= cut1b;
+        if (excess > 0.0) {
+            double cut1a = (excess <= t1a_mib) ? excess : t1a_mib;
+            t1a_mib -= cut1a;
+        }
+        double ceil_mib = SC_CACHE_HARD_CEILING_MB * 1e6 / MiB;
+        double room_t2  = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 96.0;
+        if (room_t2 > t2_mib) t2_mib = room_t2;
+    }
+
+    bool tiny_test_cap = (eng->cfg.max_cache_mib >= 48.0 && eng->cfg.max_cache_mib <= 128.0);
     if (eng->cfg.max_cache_mib > 0.0) {
-        /* Explicit compact cache cap (e.g. synthetic self-test exercising all 3 tiers + evictions) */
         double cap = eng->cfg.max_cache_mib;
         double c1a = cap * 0.40;
         double c1b = cap * 0.35;
         double c2  = cap * 0.25;
-        if (c1a > t1a_mib) c1a = t1a_mib;
-        if (c1b > t1b_mib) c1b = t1b_mib;
-        ccfg = sc_cache_config_budgets(c1a, c1b, c2, non_cache_mib, SC_CACHE_HARD_CEILING_MB);
-        /* Ensure Pool C (MTP) gets at least 2 slots in T1B and 2 in T2 for tests */
-        if (cap >= 48.0) {
+        if (c1a < t1a_mib) t1a_mib = c1a;
+        if (c1b < t1b_mib) t1b_mib = c1b;
+        t2_mib = c2;
+    }
+
+    /* Adaptive WDDM backoff loop: Radeon 680M heap[0]+heap[1] share a combined ~7.0 GiB WDDM
+     * commit pool; on slab OOM, back off 256 MiB from the failing GPU tier into Tier-2 Host RAM
+     * (still clamped <= 10.0 GB global ceiling by sc_cache_config_budgets). */
+    bool cache_ok = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        sc_cache_config_t ccfg = sc_cache_config_budgets(
+            t1a_mib, t1b_mib, t2_mib, non_cache_mib, SC_CACHE_HARD_CEILING_MB);
+        if (tiny_test_cap && attempt == 0) {
             ccfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 6U;
             ccfg.explicit_slots[SC_TIER_1A][SC_POOL_B] = 6U;
             ccfg.explicit_slots[SC_TIER_1A][SC_POOL_C] = 0U;
@@ -1736,46 +1774,98 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_B]  = 6U;
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_C]  = 4U;
         }
-    } else {
-        ccfg = sc_cache_config_budgets(t1a_mib, t1b_mib, t2_mib, non_cache_mib, SC_CACHE_HARD_CEILING_MB);
-    }
-    ccfg.alloc_tier2_host_ram = true;
-    ccfg.enable_embd_cache    = true;
-    ccfg.embd_cache_cap       = SC_EMBD_CACHE_DEFAULT_CAP;
+        ccfg.alloc_tier2_host_ram = true;
+        ccfg.enable_embd_cache    = true;
+        ccfg.embd_cache_cap       = SC_EMBD_CACHE_DEFAULT_CAP;
 
-    if (sc_cache_create(&eng->cache, &ccfg) != 0) {
-        set_err(err_buf, err_cap, "sc_cache_create failed");
-        return -7;
-    }
-    eng->embd_cache = sc_cache_embd(eng->cache);
+        if (sc_cache_create(&eng->cache, &ccfg) != 0) {
+            set_err(err_buf, err_cap, "sc_cache_create failed (attempt %d)", attempt);
+            return -7;
+        }
+        eng->embd_cache = sc_cache_embd(eng->cache);
 
-    /* Allocate & attach Tier-1A (heap[0]) and Tier-1B (heap[1] HOST_CACHED) Vulkan BDA slabs */
-    for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) {
-        sc_slab_layout_t lay;
-        sc_cache_get_slab_layout(eng->cache, SC_TIER_1A, (sc_pool_id_t)p, &lay);
-        eng->t1a_n_slabs[p] = lay.slab_count;
-        for (uint32_t s = 0; s < lay.slab_count; ++s) {
-            if (!sc_vk_slab_alloc(&eng->vk, lay.slab_bytes[s], SC_VK_MEM_DEVICE_LOCAL, 0, &eng->t1a_slabs[p][s])) {
-                set_err(err_buf, err_cap, "Tier-1A pool %u slab %u (%llu B) alloc failed",
-                        p, s, (unsigned long long)lay.slab_bytes[s]);
-                return -8;
+        int failed_tier = -1; /* 0 = T1A, 1 = T1B */
+        uint32_t fail_p = 0, fail_s = 0;
+        uint64_t fail_bytes = 0;
+
+        for (uint32_t p = 0; p < SC_POOL_COUNT && failed_tier < 0; ++p) {
+            sc_slab_layout_t lay;
+            sc_cache_get_slab_layout(eng->cache, SC_TIER_1A, (sc_pool_id_t)p, &lay);
+            eng->t1a_n_slabs[p] = 0;
+            for (uint32_t s = 0; s < lay.slab_count; ++s) {
+                if (!sc_vk_slab_alloc(&eng->vk, lay.slab_bytes[s], SC_VK_MEM_DEVICE_LOCAL, 0, &eng->t1a_slabs[p][s])) {
+                    failed_tier = 0; fail_p = p; fail_s = s; fail_bytes = lay.slab_bytes[s];
+                    break;
+                }
+                eng->t1a_n_slabs[p] = s + 1U;
+                sc_cache_attach_slab(eng->cache, SC_TIER_1A, (sc_pool_id_t)p, (uint16_t)s,
+                                     eng->t1a_slabs[p][s].bda, NULL);
             }
-            sc_cache_attach_slab(eng->cache, SC_TIER_1A, (sc_pool_id_t)p, (uint16_t)s,
-                                 eng->t1a_slabs[p][s].bda, NULL);
+            if (failed_tier >= 0) break;
+
+            sc_cache_get_slab_layout(eng->cache, SC_TIER_1B, (sc_pool_id_t)p, &lay);
+            eng->t1b_n_slabs[p] = 0;
+            for (uint32_t s = 0; s < lay.slab_count; ++s) {
+                if (!sc_vk_slab_alloc(&eng->vk, lay.slab_bytes[s], SC_VK_MEM_HOST_CACHED, 0, &eng->t1b_slabs[p][s])) {
+                    failed_tier = 1; fail_p = p; fail_s = s; fail_bytes = lay.slab_bytes[s];
+                    break;
+                }
+                eng->t1b_n_slabs[p] = s + 1U;
+                sc_cache_attach_slab(eng->cache, SC_TIER_1B, (sc_pool_id_t)p, (uint16_t)s,
+                                     eng->t1b_slabs[p][s].bda, eng->t1b_slabs[p][s].mapped);
+            }
         }
 
-        sc_cache_get_slab_layout(eng->cache, SC_TIER_1B, (sc_pool_id_t)p, &lay);
-        eng->t1b_n_slabs[p] = lay.slab_count;
-        for (uint32_t s = 0; s < lay.slab_count; ++s) {
-            if (!sc_vk_slab_alloc(&eng->vk, lay.slab_bytes[s], SC_VK_MEM_HOST_CACHED, 0, &eng->t1b_slabs[p][s])) {
-                set_err(err_buf, err_cap, "Tier-1B pool %u slab %u (%llu B) alloc failed",
-                        p, s, (unsigned long long)lay.slab_bytes[s]);
-                return -9;
+        if (failed_tier < 0) {
+            /* Live WDDM residency probe: vkAllocateMemory can succeed near the combined
+             * heap[0]+heap[1] commit limit while vkQueueSubmit2 fails with OUT_OF_DEVICE_MEMORY.
+             * Probe a 1-us dummy compute submit so we guarantee every slab can be made resident! */
+            VkCommandBuffer pcmd = comp_begin(eng);
+            vkCmdFillBuffer(pcmd, eng->scratch_slab.buffer, 0, 16ULL, 0U);
+            vkEndCommandBuffer(pcmd);
+            uint64_t psig = ++eng->comp_val;
+            uint32_t pidx = (eng->comp_cur + SC_COMP_CMDS - 1U) % SC_COMP_CMDS;
+            eng->comp_cmd_val[pidx] = psig;
+            if (sc_vk_submit_timeline(&eng->vk, false, pcmd, VK_NULL_HANDLE, 0, eng->comp_sem, psig) &&
+                sc_vk_timeline_wait(&eng->vk, eng->comp_sem, psig, UINT64_MAX)) {
+                cache_ok = true;
+                break;
             }
-            sc_cache_attach_slab(eng->cache, SC_TIER_1B, (sc_pool_id_t)p, (uint16_t)s,
-                                 eng->t1b_slabs[p][s].bda, eng->t1b_slabs[p][s].mapped);
+            /* Probe failed -> roll back cmd_val so next attempt won't wait on failed submit */
+            eng->comp_cmd_val[pidx] = 0;
+            failed_tier = (t1b_mib >= 256.0) ? 1 : 0;
+            fail_bytes  = eng->vk.total_allocated_bytes;
         }
+
+        /* Cleanly tear down partial Tier-1A/1B slabs & cache, shift 256 MiB to Tier-2, and retry */
+        for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) {
+            for (uint32_t s = 0; s < eng->t1a_n_slabs[p]; ++s) sc_vk_slab_free(&eng->vk, &eng->t1a_slabs[p][s]);
+            for (uint32_t s = 0; s < eng->t1b_n_slabs[p]; ++s) sc_vk_slab_free(&eng->vk, &eng->t1b_slabs[p][s]);
+            eng->t1a_n_slabs[p] = 0;
+            eng->t1b_n_slabs[p] = 0;
+        }
+        sc_cache_destroy(eng->cache);
+        eng->cache      = NULL;
+        eng->embd_cache = NULL;
+
+        if (attempt == 7) {
+            set_err(err_buf, err_cap, "Tier-%s pool %u slab %u (%llu B) alloc failed after 8 backoff attempts",
+                    failed_tier == 0 ? "1A" : "1B", fail_p, fail_s, (unsigned long long)fail_bytes);
+            return failed_tier == 0 ? -8 : -9;
+        }
+        if (failed_tier == 0 || (failed_tier == 1 && t1b_mib < 64.0)) {
+            double cut = (t1a_mib >= 256.0) ? 256.0 : t1a_mib;
+            t1a_mib -= cut;
+            t2_mib  += cut;
+        } else {
+            double cut = (t1b_mib >= 256.0) ? 256.0 : t1b_mib;
+            t1b_mib -= cut;
+            t2_mib  += cut;
+        }
+        fprintf(stderr, "[scoria] WDDM slab backoff #%d (tier %s): retry T1A=%.0f MiB T1B=%.0f MiB T2=%.0f MiB\n",
+                attempt + 1, failed_tier == 0 ? "1A" : "1B", t1a_mib, t1b_mib, t2_mib);
     }
+    if (!cache_ok) return -9;
 
     return 0;
 }
@@ -2801,7 +2891,7 @@ static int run_gpu_layer(
 
     /* Wait for comp_tail before next layer reads res_hc (or chain via GPU semaphore!) */
     comp_wait(eng, comp_tail);
-    return 0;
+    return eng->vk_fatal ? -20 : 0;
 }
 
 /* ---- Forward Chunk (M = 1..4) ---- */
