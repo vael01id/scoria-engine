@@ -34,7 +34,8 @@ typedef struct {
     double   prefill_tok_s;
     double   decode_tok_s;
     uint64_t prefill_tokens;
-    uint64_t decode_tokens;
+    uint64_t decode_tokens;           /* real emitted tokens (excludes rejected/rolled-back drafts) */
+    uint64_t decode_forwarded_tokens; /* total tokens forwarded through trunk (verify + decode) */
     double   prefill_ms;
     double   decode_ms;
 
@@ -134,6 +135,7 @@ sc_engine_state_snap_t *sc_engine_state_snap_create(const sc_engine_t *eng);
 int                     sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap);
 int                     sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t *snap);
 int                     sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos);
+bool                    sc_engine_has_checkpoint(const sc_engine_t *eng, uint32_t pos);
 void                    sc_engine_state_snap_free(sc_engine_state_snap_t *snap);
 
 /* Telemetry & profiler */

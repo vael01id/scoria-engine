@@ -22,15 +22,14 @@ static void on_sigint(int sig) {
 }
 
 typedef struct {
-    sc_engine_t            *eng;
-    sc_tok_t                tok;
-    sc_engine_state_snap_t *mtp_snap;
-    sc_spec_ctx_t          *spec;
-    sc_spec_config_t        spec_cfg;
-    int32_t                 eos_id;
-    int32_t                 im_end_id;
-    float                  *logits_buf;
-    float                  *h_buf;
+    sc_engine_t      *eng;
+    sc_tok_t          tok;
+    sc_spec_ctx_t    *spec;
+    sc_spec_config_t  spec_cfg;
+    int32_t           eos_id;
+    int32_t           im_end_id;
+    float            *logits_buf;
+    float            *h_buf;
 } sc_app_t;
 
 /* ---- sc_spec_backend_t adapter over sc_engine_t ---- */
@@ -43,18 +42,11 @@ static int vk_mtp(void *ctx, int32_t tok, const float *h_in, float *out_logits, 
     return sc_engine_mtp_step((sc_engine_t *)ctx, tok, h_in, out_logits, out_h);
 }
 
-static int vk_cap(void *ctx, void *snap) {
-    return sc_engine_state_snap_capture((sc_engine_t *)ctx, (sc_engine_state_snap_t *)snap);
-}
-
-static int vk_rst(void *ctx, void *snap) {
-    return sc_engine_state_snap_restore((sc_engine_t *)ctx, (const sc_engine_state_snap_t *)snap);
-}
-
 static int vk_trunc(void *ctx, uint32_t new_pos) {
-    (void)ctx;
-    (void)new_pos;
-    /* DeltaNet/Conv1D/PLE recurrent states require snapshot restore + accepted token replay */
+    sc_engine_t *eng = (sc_engine_t *)ctx;
+    if (sc_engine_has_checkpoint(eng, new_pos)) {
+        return sc_engine_state_truncate(eng, new_pos);
+    }
     return SC_SPEC_NEED_REPLAY;
 }
 
@@ -382,17 +374,16 @@ int main(int argc, char **argv) {
 
     app.logits_buf = (float *)malloc((size_t)hp->vocab_size * sizeof(float));
     app.h_buf      = (float *)malloc((size_t)hp->hc_count * hp->hidden_size * sizeof(float));
-    app.mtp_snap   = sc_engine_state_snap_create(app.eng);
 
     sc_spec_backend_t sb = {
         .ctx            = app.eng,
         .vocab_size     = hp->vocab_size,
         .h_dim          = hp->hc_count * hp->hidden_size,
-        .snap           = app.mtp_snap,
+        .snap           = NULL,
         .forward_batch  = vk_fb,
         .mtp_step       = sc_engine_has_mtp(app.eng) ? vk_mtp : NULL,
-        .state_capture  = vk_cap,
-        .state_restore  = vk_rst,
+        .state_capture  = NULL,
+        .state_restore  = NULL,
         .state_truncate = vk_trunc
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
@@ -474,7 +465,6 @@ int main(int argc, char **argv) {
 
 cleanup:
     sc_spec_free(app.spec);
-    sc_engine_state_snap_free(app.mtp_snap);
     free(app.logits_buf);
     free(app.h_buf);
     sc_engine_destroy(app.eng);

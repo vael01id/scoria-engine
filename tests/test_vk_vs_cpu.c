@@ -885,7 +885,29 @@ static int run_self_test(bool validate) {
         CHECK(diff == 0.0f, "snapshot restore not bit-exact at k=%u: diff=%.6e", k, diff);
     }
     CHECK(sc_engine_state_truncate(vk, 5U) == 0 && sc_engine_pos(vk) == 5U, "state_truncate failed");
-    printf("PASS [3/5]: State capture/restore/truncate bit-exact (diff=0.00e+00)\n");
+
+    /* 3b. Zero-Replay GPU Per-Position Checkpoint Rollback (M=6 -> truncate to pos=4 -> bit-exact!) */
+    sc_engine_reset_state(vk);
+    sc_engine_reset_telemetry(vk);
+    CHECK(sc_engine_forward(vk, toks, 2U, NULL, NULL) == 0, "ckpt prefix 2");
+    const int32_t spec6[6] = { toks[2], toks[3], 200, 201, 202, 203 };
+    CHECK(sc_engine_forward(vk, spec6, 6U, NULL, NULL) == 0, "ckpt spec6");
+    CHECK(sc_engine_pos(vk) == 8U, "ckpt pos expected 8");
+    for (uint32_t p = 3U; p <= 7U; ++p) {
+        CHECK(sc_engine_has_checkpoint(vk, p), "missing GPU checkpoint at pos=%u", p);
+    }
+    CHECK(sc_engine_state_truncate(vk, 4U) == 0 && sc_engine_pos(vk) == 4U, "gpu ckpt truncate to 4 failed");
+    for (uint32_t k = 0; k < 3U; ++k) {
+        CHECK(sc_engine_forward(vk, &toks[4U + k], 1U, rest_lg[k], NULL) == 0, "ckpt cont k=%u", k);
+        float diff = max_abs_err(vk_lg[4U + k], rest_lg[k], SYNTH_VOCAB);
+        CHECK(diff == 0.0f, "GPU ckpt rollback not bit-exact at k=%u: diff=%.6e", k, diff);
+    }
+    sc_engine_telemetry_t ck_tel;
+    sc_engine_get_telemetry(vk, &ck_tel);
+    CHECK(ck_tel.decode_tokens == 7ULL && ck_tel.decode_forwarded_tokens == 11ULL,
+          "emitted/fwd telemetry mismatch: emitted=%llu fwd=%llu",
+          (unsigned long long)ck_tel.decode_tokens, (unsigned long long)ck_tel.decode_forwarded_tokens);
+    printf("PASS [3/5]: State snap + zero-replay GPU M=6 checkpoint rollback bit-exact (diff=0.00e+00, emitted=7/fwd=11)\n");
 
     /* 4. Phase 6 --prefetch-markov Lossless Parity (2 passes so Markov learns cnt>=2 & actually prefetches!) */
     sc_engine_config_t mk_cfg = cfg;
