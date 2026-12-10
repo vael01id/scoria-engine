@@ -95,7 +95,7 @@ static int run_generation(
     size_t                         *out_new_prefix_len
 ) {
     if (n_prompt == 0) return -1;
-    if (prefix_hit_len > 0 && prefix_snap != NULL) {
+    if (prefix_hit_len > 0 && prefix_hit_len < n_prompt && prefix_snap != NULL) {
         if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) != 0) {
             return -2;
         }
@@ -104,26 +104,31 @@ static int run_generation(
         prefix_hit_len = 0;
     }
 
-    size_t rem_prompt = n_prompt - prefix_hit_len;
-    if (rem_prompt > 0) {
-        if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len, (uint32_t)rem_prompt,
+    if (n_prompt > 1U) {
+        const size_t snap_len = n_prompt - 1U;
+        if (snap_len > prefix_hit_len) {
+            if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len,
+                                  (uint32_t)(snap_len - prefix_hit_len), NULL, NULL) != 0) {
+                return -3;
+            }
+            /* Cache prefix state at n_prompt - 1 so exact-repeat turns replay only the final token */
+            if (out_new_snap && out_new_prefix_len) {
+                sc_engine_state_snap_t *ns = sc_engine_state_snap_create(app->eng);
+                if (ns && sc_engine_state_snap_capture(app->eng, ns) == 0) {
+                    *out_new_snap       = ns;
+                    *out_new_prefix_len = snap_len;
+                } else {
+                    sc_engine_state_snap_free(ns);
+                }
+            }
+        }
+        if (sc_engine_prefill(app->eng, &prompt_tokens[n_prompt - 1U], 1U,
                               app->logits_buf, app->h_buf) != 0) {
             return -3;
         }
     } else {
-        /* Exact full-prompt cache hit: recompute last token to recover logits & h_nextn */
-        if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) != 0) return -2;
-        if (sc_engine_forward(app->eng, &prompt_tokens[n_prompt - 1U], 1U, app->logits_buf, app->h_buf) != 0) return -3;
-    }
-
-    /* Capture prompt prefix snapshot for future multi-turn agentic turns */
-    if (out_new_snap && out_new_prefix_len && rem_prompt > 0) {
-        sc_engine_state_snap_t *ns = sc_engine_state_snap_create(app->eng);
-        if (ns && sc_engine_state_snap_capture(app->eng, ns) == 0) {
-            *out_new_snap       = ns;
-            *out_new_prefix_len = n_prompt;
-        } else {
-            sc_engine_state_snap_free(ns);
+        if (sc_engine_prefill(app->eng, prompt_tokens, 1U, app->logits_buf, app->h_buf) != 0) {
+            return -3;
         }
     }
 
@@ -250,7 +255,9 @@ static void print_usage(void) {
 int main(int argc, char **argv) {
     sc_engine_config_t ecfg = sc_engine_default_config();
     sc_spec_config_t   scfg = sc_spec_default_config();
-    scfg.max_draft_k = 0U;
+    scfg.max_draft_k          = 0U;
+    scfg.adaptive_k           = false;
+    scfg.enable_prompt_lookup = false;
 
     const char *model_dir = "C:\\models\\qwen4-35b-a3b";
     const char *prompt    = NULL;
@@ -328,6 +335,10 @@ int main(int argc, char **argv) {
             print_usage();
             return 1;
         }
+    }
+
+    if ((scfg.enable_prompt_lookup || scfg.adaptive_k) && scfg.max_draft_k == 0U) {
+        scfg.max_draft_k = 3U;
     }
 
     char auto_s1[512], auto_s2[512];

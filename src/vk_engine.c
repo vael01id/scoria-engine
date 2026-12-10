@@ -29,10 +29,10 @@
 #define SC_MAX_KV_SLABS         4U
 #define SC_RES_SLAB_LIMIT       (1300ULL * 1024ULL * 1024ULL) /* <= 1.27 GiB (< 1.75 GiB) */
 #define SC_STAGING_SLOT_BYTES   (4ULL * 1024ULL * 1024ULL)    /* 4 MiB per IoRing slot */
-#define SC_STAGING_SLOTS        32U                           /* 128 MiB zero-copy ring */
-#define SC_STAGING_EXP_SLOTS    30U                           /* slots 0..29: experts */
-#define SC_STAGING_PLE_SLOT     30U                           /* slot 30: PLE bounce */
-#define SC_STAGING_MISC_SLOT    31U                           /* slot 31: embd / state snap */
+#define SC_STAGING_SLOTS        38U                           /* 152 MiB zero-copy ring (<= 128 IoRing reg bufs) */
+#define SC_STAGING_EXP_SLOTS    36U                           /* slots 0..35: 32 cold M=4 + 2 in + 2 out Markov */
+#define SC_STAGING_PLE_SLOT     36U                           /* slot 36: PLE bounce */
+#define SC_STAGING_MISC_SLOT    37U                           /* slot 37: embd / state snap */
 #define SC_UPLOAD_CHUNK_BYTES   (64ULL * 1024ULL * 1024ULL)   /* 64 MiB streaming load chunk */
 #define SC_MARKOV_SLOTS         4U
 #define SC_COMP_CMDS            4U
@@ -824,7 +824,7 @@ static uint32_t alloc_staging_slot(sc_engine_t *eng, const bool *in_use_mask) {
             return s;
         }
     }
-    return 0U;
+    return UINT32_MAX;
 }
 
 static const sc_vk_slab_t *cache_slab_for(const sc_engine_t *eng, sc_tier_t tier, sc_pool_id_t pool, uint16_t slab_id) {
@@ -2552,6 +2552,7 @@ static int run_gpu_layer(
                 /* Tier-2 Host RAM hit: 0.03 ms DDR5 memcpy directly into zero-copy staging slot */
                 uint32_t slot_bytes = sc_cache_pool_slot_bytes(a->cslot.pool);
                 uint32_t s = alloc_staging_slot(eng, st_used);
+                if (s == UINT32_MAX) return -14;
                 st_used[s] = true;
                 a->st_slot = s;
                 if (a->cslot.host_ptr) {
@@ -2562,6 +2563,7 @@ static int run_gpu_layer(
         } else {
             /* NVMe miss -> submit 3 SQEs directly into VK_EXT_external_memory_host staging slot */
             uint32_t s = alloc_staging_slot(eng, st_used);
+            if (s == UINT32_MAX) return -14;
             st_used[s] = true;
             a->st_slot = s;
             a->io_tag  = ++eng->io_tag_seq;
@@ -2653,12 +2655,12 @@ static int run_gpu_layer(
     uint32_t remain_io = n_miss_io;
     while (remain_io > 0U) {
         double io_t0 = now_ms(eng);
-        uint64_t done_tags[32];
-        int got = sc_io_poll_completions(eng->io, done_tags, 32U, 1U);
+        uint64_t done_tags[40];
+        int got = sc_io_poll_completions(eng->io, done_tags, 40U, 1U);
         eng->prof_moe_io_ms += now_ms(eng) - io_t0;
         if (got <= 0) return -13;
 
-        uint32_t ready_list[32], n_ready = 0;
+        uint32_t ready_list[40], n_ready = 0;
         for (int g = 0; g < got; ++g) {
             bool matched = false;
             for (uint32_t u = 0; u < n_act; ++u) {
@@ -2771,6 +2773,7 @@ static int run_gpu_layer(
             uint32_t pe = pred[i];
             if (pe >= hp->n_experts || eng->in_cache[next_cl][pe]) continue;
             uint32_t s = alloc_staging_slot(eng, st_used);
+            if (s == UINT32_MAX) break;
             st_used[s] = true;
             sc_markov_pf_t *pf = &eng->pf_inflight[eng->pf_count];
             memset(pf, 0, sizeof(*pf));
