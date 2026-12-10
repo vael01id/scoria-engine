@@ -56,6 +56,7 @@ def vec_metrics(a, b):
 def run_cmd(cmd, capture=True):
     res = subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
         text=True,
@@ -272,6 +273,7 @@ def compare_prompt_case(name, prompt, args, tmp_root: Path):
             "--repeat-penalty", "1.0",
             "--no-display-prompt",
             "--no-warmup",
+            "-no-cnv",
             "-c", str(args.ctx),
             "-t", str(args.threads),
             "-ctk", kv_flag, "-ctv", kv_flag,

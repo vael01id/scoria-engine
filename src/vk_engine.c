@@ -906,6 +906,24 @@ typedef struct {
     bool            is_repromote;
 } sc_pending_promo_t;
 
+static bool copy_buf_on_compute(
+    sc_engine_t *eng,
+    VkBuffer     src,
+    uint64_t     src_off,
+    VkBuffer     dst,
+    uint64_t     dst_off,
+    uint64_t     size_bytes
+) {
+    VkCommandBuffer cmd = comp_begin(eng);
+    sc_vk_cmd_barrier_compute_to_transfer(cmd);
+    VkBufferCopy reg = { src_off, dst_off, size_bytes };
+    vkCmdCopyBuffer(cmd, src, dst, 1U, &reg);
+    sc_vk_cmd_barrier_transfer_to_compute(cmd);
+    uint64_t v = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+    comp_wait(eng, v);
+    return !eng->vk_fatal;
+}
+
 static void execute_promotions(
     sc_engine_t            *eng,
     sc_pending_promo_t     *promos,
@@ -913,29 +931,11 @@ static void execute_promotions(
     uint64_t                wait_comp_val
 ) {
     if (n_promos == 0) return;
+    /* Run all cache transfers on Queue 0 with transfer->compute barriers to eliminate
+     * AMD RDNA 2 WDDM dual-queue (Queue 1 <-> Queue 0) L2 / ext_host coherency hazards. */
+    comp_wait(eng, wait_comp_val);
 
-    /* Check if any plan needs a host-RAM Tier-2 demotion memcpy (requires waiting for compute + prev xfer) */
-    bool need_host_sync = false;
-    for (uint32_t i = 0; i < n_promos; ++i) {
-        const sc_cache_plan_t *pl = &promos[i].plan;
-        for (uint32_t j = 0; j < pl->n_xfers; ++j) {
-            if (pl->xfers[j].dst.tier == SC_TIER_2) { need_host_sync = true; break; }
-        }
-    }
-
-    if (need_host_sync) {
-        comp_wait(eng, wait_comp_val);
-        xfer_wait(eng, eng->xfer_val);
-    }
-
-    uint32_t xidx = eng->xfer_cur;
-    eng->xfer_cur = (eng->xfer_cur + 1U) % SC_XFER_CMDS;
-    if (eng->xfer_cmd_val[xidx] > 0) xfer_wait(eng, eng->xfer_cmd_val[xidx]);
-
-    VkCommandBuffer xcmd = eng->xfer_cmd[xidx];
-    vkResetCommandBuffer(xcmd, 0);
-    sc_vk_cmd_begin_one_time(xcmd);
-
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint32_t gpu_copies = 0;
     for (uint32_t i = 0; i < n_promos; ++i) {
         const sc_pending_promo_t *pr = &promos[i];
@@ -958,13 +958,10 @@ static void execute_promotions(
             if (xf->kind == SC_XFER_DEMOTE) {
                 if (xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
                     if (gpu_copies > 0) {
-                        vkEndCommandBuffer(xcmd);
-                        uint64_t sv = ++eng->xfer_val;
-                        eng->xfer_cmd_val[xidx] = sv;
-                        sc_vk_submit_timeline(&eng->vk, true, xcmd, VK_NULL_HANDLE, 0, eng->xfer_sem, sv);
-                        xfer_wait(eng, sv);
-                        vkResetCommandBuffer(xcmd, 0);
-                        sc_vk_cmd_begin_one_time(xcmd);
+                        sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                        uint64_t sv = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                        comp_wait(eng, sv);
+                        cmd = VK_NULL_HANDLE;
                         gpu_copies = 0;
                     }
                     if (xf->src.host_ptr && xf->dst.host_ptr) {
@@ -973,30 +970,27 @@ static void execute_promotions(
                 } else if (xf->src.tier == SC_TIER_1A && xf->dst.tier == SC_TIER_2) {
                     const sc_vk_slab_t *ss = cache_slab_for(eng, SC_TIER_1A, xf->src.pool, xf->src.slab_id);
                     if (ss && xf->dst.host_ptr) {
-                        /* Flush any queued copies before synchronous T1A->T2 bounce */
                         if (gpu_copies > 0) {
-                            vkEndCommandBuffer(xcmd);
-                            uint64_t sv = ++eng->xfer_val;
-                            eng->xfer_cmd_val[xidx] = sv;
-                            sc_vk_submit_timeline(&eng->vk, true, xcmd, VK_NULL_HANDLE, 0, eng->xfer_sem, sv);
-                            xfer_wait(eng, sv);
-                            vkResetCommandBuffer(xcmd, 0);
-                            sc_vk_cmd_begin_one_time(xcmd);
+                            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                            uint64_t sv = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                            comp_wait(eng, sv);
+                            cmd = VK_NULL_HANDLE;
                             gpu_copies = 0;
                         }
-                        sc_vk_copy_buffer_sync(&eng->vk, ss->buffer, xf->src.slot_offset,
-                                               eng->staging_slab.buffer,
-                                               (uint64_t)SC_STAGING_MISC_SLOT * SC_STAGING_SLOT_BYTES,
-                                               xf->nbytes);
+                        copy_buf_on_compute(eng, ss->buffer, xf->src.slot_offset,
+                                            eng->staging_slab.buffer,
+                                            (uint64_t)SC_STAGING_MISC_SLOT * SC_STAGING_SLOT_BYTES,
+                                            xf->nbytes);
                         memcpy(xf->dst.host_ptr, staging_slot_ptr(eng, SC_STAGING_MISC_SLOT), xf->nbytes);
                     }
                 } else {
                     const sc_vk_slab_t *ss = cache_slab_for(eng, xf->src.tier, xf->src.pool, xf->src.slab_id);
                     const sc_vk_slab_t *ds = cache_slab_for(eng, xf->dst.tier, xf->dst.pool, xf->dst.slab_id);
                     if (ss && ds) {
-                        if (gpu_copies > 0) cmd_barrier_transfer(xcmd);
+                        if (!cmd) cmd = comp_begin(eng);
+                        if (gpu_copies > 0) cmd_barrier_transfer(cmd);
                         VkBufferCopy reg = { xf->src.slot_offset, xf->dst.slot_offset, xf->nbytes };
-                        vkCmdCopyBuffer(xcmd, ss->buffer, ds->buffer, 1U, &reg);
+                        vkCmdCopyBuffer(cmd, ss->buffer, ds->buffer, 1U, &reg);
                         gpu_copies++;
                     }
                 }
@@ -1013,7 +1007,8 @@ static void execute_promotions(
                 } else {
                     const sc_vk_slab_t *ds = cache_slab_for(eng, xf->dst.tier, xf->dst.pool, xf->dst.slab_id);
                     if (ds) {
-                        if (gpu_copies > 0) cmd_barrier_transfer(xcmd);
+                        if (!cmd) cmd = comp_begin(eng);
+                        if (gpu_copies > 0) cmd_barrier_transfer(cmd);
                         VkBufferCopy regs[SC_EXP_N_PROJS];
                         uint64_t dst_cur = xf->dst.slot_offset;
                         for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
@@ -1022,35 +1017,28 @@ static void execute_promotions(
                             regs[p].size      = pr->loc[p].logical_len;
                             dst_cur += pr->loc[p].logical_len;
                         }
-                        vkCmdCopyBuffer(xcmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
+                        vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
                         gpu_copies++;
                     }
                 }
             } else if (xf->kind == SC_XFER_PROMOTE) {
                 const sc_vk_slab_t *ds = cache_slab_for(eng, xf->dst.tier, xf->dst.pool, xf->dst.slab_id);
                 if (ds) {
-                    if (gpu_copies > 0) cmd_barrier_transfer(xcmd);
+                    if (!cmd) cmd = comp_begin(eng);
+                    if (gpu_copies > 0) cmd_barrier_transfer(cmd);
                     /* Data was already copied dense into staging_slab[st] for GPU compute */
                     VkBufferCopy reg = { st_base, xf->dst.slot_offset, xf->nbytes };
-                    vkCmdCopyBuffer(xcmd, eng->staging_slab.buffer, ds->buffer, 1U, &reg);
+                    vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, 1U, &reg);
                     gpu_copies++;
                 }
             }
         }
     }
 
-    if (gpu_copies > 0) {
-        vkEndCommandBuffer(xcmd);
-        uint64_t sv = ++eng->xfer_val;
-        eng->xfer_cmd_val[xidx] = sv;
-        VkSemaphore wsem = need_host_sync ? VK_NULL_HANDLE : eng->comp_sem;
-        uint64_t    wval = need_host_sync ? 0ULL : wait_comp_val;
-        sc_vk_submit_timeline(&eng->vk, true, xcmd, wsem, wval, eng->xfer_sem, sv);
-        for (uint32_t i = 0; i < n_promos; ++i) {
-            eng->st_busy_xfer[promos[i].st_slot] = sv;
-        }
-    } else {
-        vkEndCommandBuffer(xcmd);
+    if (gpu_copies > 0 && cmd) {
+        sc_vk_cmd_barrier_transfer_to_compute(cmd);
+        uint64_t sv = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+        comp_wait(eng, sv);
     }
 }
 
@@ -2914,9 +2902,7 @@ static int run_gpu_layer(
     }
 
     cmd_ts_mark(eng, cmd, 1U);
-    uint64_t comp_tail = comp_submit(eng, cmd,
-                                     eng->xfer_val > 0ULL ? eng->xfer_sem : VK_NULL_HANDLE,
-                                     eng->xfer_val);
+    uint64_t comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
 
     /* ---- Wave B: Poll IoRing CQ per Expert & Dispatch Directly from Staging BDA (Zero De-Pad Copy!) ---- */
     uint32_t remain_io = n_miss_io;
@@ -3440,8 +3426,8 @@ int sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap)
     while (done < eng->state_slab.size) {
         uint64_t chunk = eng->state_slab.size - done;
         if (chunk > SC_UPLOAD_CHUNK_BYTES) chunk = SC_UPLOAD_CHUNK_BYTES;
-        if (!sc_vk_copy_buffer_sync(&eng->vk, eng->state_slab.buffer, done,
-                                    eng->staging_slab.buffer, 0, chunk)) {
+        if (!copy_buf_on_compute(eng, eng->state_slab.buffer, done,
+                                 eng->staging_slab.buffer, 0ULL, chunk)) {
             return -2;
         }
         memcpy((uint8_t *)snap->state_host + done, eng->staging_slab.mapped, (size_t)chunk);
@@ -3465,8 +3451,8 @@ int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t 
         uint64_t chunk = eng->state_slab.size - done;
         if (chunk > SC_UPLOAD_CHUNK_BYTES) chunk = SC_UPLOAD_CHUNK_BYTES;
         memcpy(eng->staging_slab.mapped, (const uint8_t *)snap->state_host + done, (size_t)chunk);
-        if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
-                                    eng->state_slab.buffer, done, chunk)) {
+        if (!copy_buf_on_compute(eng, eng->staging_slab.buffer, 0ULL,
+                                 eng->state_slab.buffer, done, chunk)) {
             return -2;
         }
         done += chunk;
@@ -3503,9 +3489,9 @@ int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
             if (eng->ckpt_pos[c] == new_pos) { found = c; break; }
         }
         if (found != UINT32_MAX && eng->ckpt_slab.buffer != VK_NULL_HANDLE) {
-            if (!sc_vk_copy_buffer_sync(&eng->vk, eng->ckpt_slab.buffer,
-                                        (uint64_t)found * eng->state_slab.size,
-                                        eng->state_slab.buffer, 0ULL, eng->state_slab.size)) {
+            if (!copy_buf_on_compute(eng, eng->ckpt_slab.buffer,
+                                     (uint64_t)found * eng->state_slab.size,
+                                     eng->state_slab.buffer, 0ULL, eng->state_slab.size)) {
                 return -2;
             }
             eng->pos             = new_pos;
