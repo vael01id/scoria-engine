@@ -35,7 +35,9 @@
 #define SC_STAGING_PLE_SLOT     36U                           /* slot 36: PLE bounce */
 #define SC_STAGING_MISC_SLOT    37U                           /* slot 37: embd / state snap */
 #define SC_UPLOAD_CHUNK_BYTES   (64ULL * 1024ULL * 1024ULL)   /* 64 MiB streaming load chunk */
-#define SC_MARKOV_SLOTS         4U
+#define SC_MARKOV_SLOTS         8U
+#define SC_PF_MAX_SLOTS         8U
+#define SC_PF_PER_LAYER         3U
 #define SC_COMP_CMDS            4U
 #define SC_XFER_CMDS            2U
 #define SC_TS_CAP               32U
@@ -248,7 +250,35 @@ typedef struct {
     float    rw[4];
 } sc_moe_desc_t;
 
-_Static_assert(sizeof(sc_moe_desc_t)     == 80,  "sc_moe_desc_t");
+typedef struct {
+    uint64_t lo_bda;
+    uint64_t w_up_bda;
+    uint64_t xn_bda;
+    uint64_t out_bda;
+    uint64_t out_q8_bda;
+    uint64_t inject_bda;
+    uint32_t D;
+    uint32_t hc;
+    uint32_t M;
+    uint32_t lo_stride;
+} pc_hc_up_mix_t;
+
+typedef struct {
+    uint64_t res_hc_bda;
+    uint64_t blk_out_bda;
+    uint64_t inj_bda;
+    uint64_t w_norm_bda;
+    uint64_t xn_bda;
+    uint64_t xn_q8_bda;
+    uint32_t D;
+    uint32_t hc;
+    uint32_t M;
+    float    eps;
+} pc_hc_combine_norm_t;
+
+_Static_assert(sizeof(pc_hc_up_mix_t)       == 64, "pc_hc_up_mix_t");
+_Static_assert(sizeof(pc_hc_combine_norm_t) == 64, "pc_hc_combine_norm_t");
+_Static_assert(sizeof(sc_moe_desc_t)        == 80, "sc_moe_desc_t");
 _Static_assert(sizeof(pc_quant_q8_1_t)   == 24,  "pc_quant_q8_1_t");
 _Static_assert(sizeof(pc_matvec_t)      == 48, "pc_matvec_t");
 _Static_assert(sizeof(pc_moe_swiglu_t)  == 72, "pc_moe_swiglu_t");
@@ -375,6 +405,8 @@ struct sc_engine {
     sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_q8_0, p_mv_q4_k, p_mv_q5_k, p_mv_iq4_xs;
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
+    sc_vk_pipeline_t   p_hc_up_mix;
+    sc_vk_pipeline_t   p_hc_combine_norm;
     sc_vk_pipeline_t   p_ple;
     sc_vk_pipeline_t   p_deltanet;
     sc_vk_pipeline_t   p_deltanet_ckpt;
@@ -530,9 +562,9 @@ struct sc_engine {
     bool               in_mtp_draft;
     uint32_t           mtp_draft_base;
 
-    /* Phase 6 Markov cross-layer prefetch & PLE async IoRing state */
+    /* Phase 6 Markov + Lookahead Router cross-layer prefetch & PLE async IoRing state */
     sc_markov_entry_t *markov; /* [SC_N_LAYERS * SC_N_EXPERTS] */
-    sc_markov_pf_t     pf_inflight[2];
+    sc_markov_pf_t     pf_inflight[SC_PF_MAX_SLOTS];
     uint32_t           pf_count;
     bool               ple_inflight;
     bool               ple_completed;
@@ -828,10 +860,12 @@ static void cmd_matvec(
     cmd_matvec_rows(eng, cmd, mat, 0U, mat->ne1, x_f32, x_q8, y_f32, M, accum, scale);
 }
 
-static void cmd_hc_mix(
+static void cmd_hc_mix_ex(
     const sc_engine_t  *eng,
     VkCommandBuffer     cmd,
     VkDeviceAddress     res_hc,
+    VkDeviceAddress     combine_blk_out, /* optional: fuse post-combine(res_hc += 2*sig(inj)*blk) */
+    VkDeviceAddress     combine_inj,
     VkDeviceAddress     w_norm,
     const sc_gpu_mat_t *w_down_inj,
     const sc_gpu_mat_t *w_down_only,
@@ -855,10 +889,23 @@ static void cmd_hc_mix(
     const bool wd_q8 = mat_needs_q8_1(wd->type);
     const bool wu_q8 = mat_needs_q8_1(w_up->type);
 
-    /* 1. Grouped RMSNorm per stream (+ fused inline BlockQ8_1 quantize when wd needs Q8_1) */
+    /* 1. Grouped RMSNorm (+ fused inline post-combine & BlockQ8_1 quantize!) */
     VkDeviceAddress xn_q8 = wd_q8 ? eng->bda_tmp_q8 : 0ULL;
-    pc_hc_t pc0 = { res_hc, w_norm, xn_q8, xn, D, hc, M, wd_q8 ? 5U : 0U, eps, 0U };
-    sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc0, hc * M, 1U, 1U);
+    if (combine_blk_out != 0ULL && combine_inj != 0ULL) {
+        pc_hc_combine_norm_t pcn = {
+            .res_hc_bda  = res_hc,
+            .blk_out_bda = combine_blk_out,
+            .inj_bda     = combine_inj,
+            .w_norm_bda  = w_norm,
+            .xn_bda      = xn,
+            .xn_q8_bda   = xn_q8,
+            .D = D, .hc = hc, .M = M, .eps = eps
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_hc_combine_norm, &pcn, hc * M, 1U, 1U);
+    } else {
+        pc_hc_t pc0 = { res_hc, w_norm, xn_q8, xn, D, hc, M, wd_q8 ? 5U : 0U, eps, 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc0, hc * M, 1U, 1U);
+    }
     sc_vk_cmd_barrier_compute(cmd);
 
     /* 2. Single combined matvec for hc_down (+ hc_inject when present) with scale = 1/hc */
@@ -866,34 +913,53 @@ static void cmd_hc_mix(
     cmd_matvec_rows(eng, cmd, wd, 0U, down_rows, xn, xn_q8, lo, M, 0U, inv_hc);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 3. Fused SiLU(lo[0..hc_lr-1]) -> Q8_1 (or F32 b3) + extract inject[hc_lr..hc_lr+hc-1] */
+    /* 3. Fused SiLU(lo) + inject + W_up(Q8_0, 0 dead lanes) + Pre-gated mean + Q8_1 in ONE dispatch! */
+    if (w_up->type == SC_TYPE_Q8_0 && hc_lr == 256U && (D & 31U) == 0U && hc <= 4U) {
+        pc_hc_up_mix_t pum = {
+            .lo_bda     = lo,
+            .w_up_bda   = w_up->bda,
+            .xn_bda     = xn,
+            .out_bda    = out_mixed,
+            .out_q8_bda = out_mixed_q8,
+            .inject_bda = out_inject,
+            .D          = D,
+            .hc         = hc,
+            .M          = M,
+            .lo_stride  = down_rows
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_hc_up_mix, &pum, D >> 5U, 1U, 1U);
+        return;
+    }
+
+    /* Fallback for non-Q8_0 w_up or non-256 hc_low_rank */
     VkDeviceAddress lo_f32 = eng->bda_b3;
     VkDeviceAddress lo_q8  = wu_q8 ? eng->bda_tmp_q8 : 0ULL;
     pc_hc_t pc6 = { lo, out_inject, lo_q8, lo_f32, hc_lr, hc, M, 6U, eps, down_rows };
     sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc6, (hc_lr + 127U) / 128U, M, 1U);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 4. Up projection: lo -> gate[M, hc*D] */
     cmd_matvec(eng, cmd, w_up, lo_f32, lo_q8, gate, M, 0U, 1.0f);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 5. Pre-gated stream mean: out_mixed[M, D] (+ optional fused BlockQ8_1 out_mixed_q8) */
     pc_hc_t pc1 = { xn, gate, out_mixed_q8, out_mixed, D, hc, M, 1U, eps, 0U };
     sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc1, (D + 127U) / 128U, M, 1U);
 }
 
-static void cmd_hc_combine(
-    const sc_engine_t *eng,
-    VkCommandBuffer    cmd,
-    VkDeviceAddress    res_hc,
-    VkDeviceAddress    block_out,
-    VkDeviceAddress    inject,
-    uint32_t           M
+static void cmd_hc_mix(
+    const sc_engine_t  *eng,
+    VkCommandBuffer     cmd,
+    VkDeviceAddress     res_hc,
+    VkDeviceAddress     w_norm,
+    const sc_gpu_mat_t *w_down_inj,
+    const sc_gpu_mat_t *w_down_only,
+    const sc_gpu_mat_t *w_up,
+    VkDeviceAddress     out_mixed,
+    VkDeviceAddress     out_mixed_q8,
+    VkDeviceAddress     out_inject,
+    uint32_t            M
 ) {
-    const uint32_t D  = eng->hp.hidden_size;
-    const uint32_t hc = eng->hp.hc_count;
-    pc_hc_t pc2 = { res_hc, block_out, inject, res_hc, D, hc, M, 2U, eng->hp.rms_eps, 0U };
-    sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc2, (D + 127U) / 128U, M, 1U);
+    cmd_hc_mix_ex(eng, cmd, res_hc, 0ULL, 0ULL, w_norm, w_down_inj, w_down_only, w_up,
+                  out_mixed, out_mixed_q8, out_inject, M);
 }
 
 /* ---- Staging Slot & Slab Helpers ---- */
@@ -1097,22 +1163,33 @@ static void markov_update(sc_engine_t *eng, uint32_t prev_layer, uint32_t prev_e
     me->cnt[min_i] = 1U;
 }
 
-static uint32_t markov_predict_top2(const sc_engine_t *eng, uint32_t layer, uint32_t exp_id, uint32_t out[2]) {
-    if (!eng->markov || layer >= SC_N_LAYERS || exp_id >= SC_N_EXPERTS) return 0;
+static uint32_t markov_predict_uncached(
+    const sc_engine_t *eng,
+    uint32_t           layer,
+    uint32_t           next_cl,
+    uint32_t           exp_id,
+    uint32_t          *out,
+    uint32_t           max_out
+) {
+    if (!eng->markov || layer >= SC_N_LAYERS || exp_id >= SC_N_EXPERTS || max_out == 0U) return 0U;
     const sc_markov_entry_t *me = &eng->markov[layer * SC_N_EXPERTS + exp_id];
-    uint32_t n = 0;
-    uint32_t best0 = 0xFFFFFFFFU, best1 = 0xFFFFFFFFU;
-    uint16_t c0 = 1U, c1 = 1U; /* require count >= 2 */
-    for (uint32_t i = 0; i < SC_MARKOV_SLOTS; ++i) {
-        if (me->cnt[i] > c0) {
-            c1 = c0; best1 = best0;
-            c0 = me->cnt[i]; best0 = me->exp[i];
-        } else if (me->cnt[i] > c1) {
-            c1 = me->cnt[i]; best1 = me->exp[i];
+    uint32_t n = 0U;
+    bool picked[SC_MARKOV_SLOTS] = { false };
+    while (n < max_out) {
+        uint32_t best_i = UINT32_MAX;
+        uint16_t best_c = 1U; /* require count >= 2 */
+        for (uint32_t i = 0; i < SC_MARKOV_SLOTS; ++i) {
+            if (picked[i]) continue;
+            uint32_t eid = me->exp[i];
+            if (me->cnt[i] > best_c && eid < SC_N_EXPERTS && !eng->in_cache[next_cl][eid]) {
+                best_c = me->cnt[i];
+                best_i = i;
+            }
         }
+        if (best_i == UINT32_MAX) break;
+        picked[best_i] = true;
+        out[n++] = me->exp[best_i];
     }
-    if (best0 != 0xFFFFFFFFU) out[n++] = best0;
-    if (best1 != 0xFFFFFFFFU && best1 != best0) out[n++] = best1;
     return n;
 }
 
@@ -1130,10 +1207,13 @@ static void handle_bg_io_tag(sc_engine_t *eng, uint64_t tag) {
     }
 }
 
-static void markov_drain_unused(sc_engine_t *eng) {
+static void markov_drain_layer(sc_engine_t *eng, uint32_t target_layer, bool drain_all) {
     uint32_t need = 0;
     for (uint32_t i = 0; i < eng->pf_count; ++i) {
-        if (eng->pf_inflight[i].active && !eng->pf_inflight[i].completed) need++;
+        if (eng->pf_inflight[i].active && !eng->pf_inflight[i].completed &&
+            (drain_all || eng->pf_inflight[i].layer == target_layer)) {
+            need++;
+        }
     }
     while (need > 0) {
         uint64_t tags[16];
@@ -1145,7 +1225,7 @@ static void markov_drain_unused(sc_engine_t *eng) {
                 if (eng->pf_inflight[i].active && !eng->pf_inflight[i].completed &&
                     eng->pf_inflight[i].io_tag == tags[g]) {
                     eng->pf_inflight[i].completed = true;
-                    need--;
+                    if (drain_all || eng->pf_inflight[i].layer == target_layer) need--;
                     mine = true;
                     break;
                 }
@@ -1153,7 +1233,93 @@ static void markov_drain_unused(sc_engine_t *eng) {
             if (!mine) handle_bg_io_tag(eng, tags[g]);
         }
     }
-    eng->pf_count = 0;
+    if (drain_all) {
+        eng->pf_count = 0;
+        return;
+    }
+    uint32_t keep = 0U;
+    for (uint32_t i = 0; i < eng->pf_count; ++i) {
+        if (eng->pf_inflight[i].active && eng->pf_inflight[i].layer != target_layer) {
+            if (keep != i) eng->pf_inflight[keep] = eng->pf_inflight[i];
+            keep++;
+        }
+    }
+    eng->pf_count = keep;
+}
+
+static void markov_drain_unused(sc_engine_t *eng) {
+    markov_drain_layer(eng, 0U, true);
+}
+
+static uint32_t submit_next_layer_prefetches(
+    sc_engine_t   *eng,
+    uint32_t       il,
+    uint32_t       M,
+    uint32_t       top_k,
+    const uint32_t top_ids[SC_MAX_BATCH_GPU][16],
+    const uint32_t pf_ids[SC_MAX_BATCH_GPU][16],
+    const float    pf_w[SC_MAX_BATCH_GPU][16],
+    bool           has_lookahead,
+    bool          *st_used,
+    uint32_t       budget
+) {
+    if (!eng->cfg.prefetch_markov || il + 1U >= eng->n_trunk || budget == 0U) return 0U;
+    const uint32_t next_il = il + 1U;
+    const uint32_t next_cl = cache_layer_id(eng, next_il);
+    const uint32_t n_exp   = eng->hp.n_experts;
+
+    uint32_t cands[16], n_cand = 0U;
+    /* 1. High-confidence Residual-Lookahead Router uncached experts (handles cold misses too!) */
+    if (has_lookahead) {
+        for (uint32_t k = 0; k < top_k && n_cand < budget; ++k) {
+            for (uint32_t m = 0; m < M && n_cand < budget; ++m) {
+                uint32_t pe = pf_ids[m][k];
+                if (pe >= n_exp || eng->in_cache[next_cl][pe] || pf_w[m][k] < 0.08f) continue;
+                bool dup = false;
+                for (uint32_t j = 0; j < n_cand; ++j) if (cands[j] == pe) { dup = true; break; }
+                if (!dup) cands[n_cand++] = pe;
+            }
+        }
+    }
+    /* 2. Fill remaining budget from multi-rank uncached Markov transitions */
+    for (uint32_t m = 0; m < M && n_cand < budget; ++m) {
+        uint32_t mp[SC_PF_PER_LAYER];
+        uint32_t nm = markov_predict_uncached(eng, il, next_cl, top_ids[m][0], mp, budget - n_cand);
+        for (uint32_t i = 0; i < nm && n_cand < budget; ++i) {
+            bool dup = false;
+            for (uint32_t j = 0; j < n_cand; ++j) if (cands[j] == mp[i]) { dup = true; break; }
+            if (!dup) cands[n_cand++] = mp[i];
+        }
+    }
+
+    uint32_t pf_sub = 0U;
+    for (uint32_t i = 0; i < n_cand && eng->pf_count < SC_PF_MAX_SLOTS; ++i) {
+        uint32_t pe = cands[i];
+        uint32_t s = alloc_staging_slot(eng, st_used);
+        if (s == UINT32_MAX) break;
+        st_used[s] = true;
+        sc_markov_pf_t *pf = &eng->pf_inflight[eng->pf_count];
+        memset(pf, 0, sizeof(*pf));
+        pf->active      = true;
+        pf->layer       = next_il;
+        pf->cache_layer = next_cl;
+        pf->eid         = pe;
+        pf->st_slot     = s;
+        pf->io_tag      = ++eng->io_tag_seq;
+        for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
+            pf->loc[p] = eng->gguf->expert_loc[next_il][pe][p];
+        }
+        sc_io_expert_layout(pf->loc, NULL, pf->data_off);
+        if (sc_io_submit_expert(eng->io, pf->loc[0].shard_id, pf->loc,
+                                staging_slot_ptr(eng, s), s, pf->io_tag) == SC_IO_OK) {
+            eng->pf_count++;
+            eng->markov_pf_submitted++;
+            pf_sub++;
+        } else {
+            pf->active = false;
+        }
+    }
+    return pf_sub;
 }
 
 /* ---- Token Embedding Fetch (IoRing + Hot 4,096-Row S3-FIFO Cache) ---- */
@@ -1592,7 +1758,9 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_mv_q5_k,     "matvec_q5_k.spv",    sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_rmsnorm_rope,"rmsnorm_rope.spv",   sizeof(pc_rmsnorm_rope_t), 32U, NULL);
-    LOAD_PIPE(eng->p_hc,          "hc_mix_combine.spv", sizeof(pc_hc_t),           32U, NULL);
+    LOAD_PIPE(eng->p_hc,              "hc_mix_combine.spv",  sizeof(pc_hc_t),              32U, NULL);
+    LOAD_PIPE(eng->p_hc_up_mix,       "hc_up_mix.spv",       sizeof(pc_hc_up_mix_t),       32U, NULL);
+    LOAD_PIPE(eng->p_hc_combine_norm, "hc_combine_norm.spv", sizeof(pc_hc_combine_norm_t), 32U, NULL);
     LOAD_PIPE(eng->p_ple,         "ple_engram.spv",     sizeof(pc_ple_t),          32U, NULL);
     LOAD_PIPE(eng->p_deltanet,    "deltanet_step.spv",  sizeof(pc_deltanet_t),     32U, NULL);
     LOAD_PIPE(eng->p_deltanet_ckpt,"deltanet_ckpt.spv", sizeof(pc_deltanet_ckpt_t),32U, NULL);
@@ -2241,6 +2409,8 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_combine_norm);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_ple);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet_ckpt);
@@ -2913,11 +3083,9 @@ static int run_gpu_layer(
         cmd_ts_mark(eng, cmd, 5U);
     }
 
-    /* HC Attn Combine -> res_hc; HC FFN Mix -> cur (+ fused cur_q8!), inject */
-    cmd_hc_combine(eng, cmd, eng->bda_res_hc, eng->bda_out, eng->bda_inject, M);
-    sc_vk_cmd_barrier_compute(cmd);
-    cmd_hc_mix(eng, cmd, eng->bda_res_hc, L->hc_ffn_norm, &L->hc_ffn_down_inj, NULL, &L->hc_ffn_up,
-               eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, M);
+    /* Fused HC Attn Combine + HC FFN Mix -> res_hc, cur (+ cur_q8), new FFN inject (3 dispatches, 2 barriers!) */
+    cmd_hc_mix_ex(eng, cmd, eng->bda_res_hc, eng->bda_out, eng->bda_inject, L->hc_ffn_norm,
+                  &L->hc_ffn_down_inj, NULL, &L->hc_ffn_up, eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, M);
     sc_vk_cmd_barrier_compute(cmd);
     cmd_ts_mark(eng, cmd, 6U);
 
@@ -2967,9 +3135,11 @@ static int run_gpu_layer(
         }
     }
 
-    /* Update Markov transition table from previous layer -> this layer's rank-0 expert */
+    /* Update multi-rank Markov transition table from previous layer -> ALL top_k experts of this layer */
     if (eng->cfg.prefetch_markov && io_prev_top0_exp && *io_prev_top0_exp < SC_N_EXPERTS && il > 0U && il < eng->n_trunk) {
-        markov_update(eng, il - 1U, *io_prev_top0_exp, top_ids[0][0]);
+        for (uint32_t k = 0; k < top_k; ++k) {
+            markov_update(eng, il - 1U, *io_prev_top0_exp, top_ids[0][k]);
+        }
     }
     if (io_prev_top0_exp) *io_prev_top0_exp = top_ids[0][0];
 
@@ -3029,6 +3199,13 @@ static int run_gpu_layer(
     memset(st_used, 0, sizeof(st_used));
     for (uint32_t p = 0; p < eng->pf_count; ++p) {
         if (eng->pf_inflight[p].active) st_used[eng->pf_inflight[p].st_slot] = true;
+    }
+
+    /* Non-blocking reap so already-completed prefetches jump directly into Wave A (0 MoE_IO wait!) */
+    if (eng->pf_count > 0U) {
+        uint64_t bg_tags[40];
+        int bg_got = sc_io_poll_completions(eng->io, bg_tags, 40U, 0U);
+        for (int g = 0; g < bg_got; ++g) handle_bg_io_tag(eng, bg_tags[g]);
     }
 
     uint32_t n_miss_io = 0;
@@ -3095,7 +3272,17 @@ static int run_gpu_layer(
         }
     }
 
-    /* Flush all NVMe miss SQEs BEFORE GPU starts Shared Expert + Cached Hit Experts! */
+    /* Submit next-layer high-precision Markov prefetches EARLY in the SAME IoRing flush when QD is low */
+    const bool do_markov_pf = eng->cfg.prefetch_markov && (il + 1U < eng->n_trunk);
+    bool pf_early_done = false;
+    if (do_markov_pf && n_miss_io <= 2U) {
+        uint32_t pf_s = submit_next_layer_prefetches(
+            eng, il, M, top_k, top_ids, NULL, NULL, false, st_used, 2U);
+        n_io_submitted += pf_s;
+        pf_early_done = true;
+    }
+
+    /* Flush all NVMe miss (+ early L+1 prefetch) SQEs BEFORE GPU starts Shared + Hit Experts! */
     if (n_io_submitted > 0U) {
         if (sc_io_flush(eng->io) != SC_IO_OK) return -12;
     }
@@ -3126,7 +3313,7 @@ static int run_gpu_layer(
         comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         cmd = VK_NULL_HANDLE;
 
-        /* ---- Wave B: Poll IoRing CQ & Dispatch Misses in Batched Zero-Barrier Passes ---- */
+        /* ---- Wave B: Poll IoRing CQ & Dispatch Misses in Overlapped Batched Passes ---- */
         uint32_t remain_io = n_miss_io;
         while (remain_io > 0U) {
             double io_t0 = now_ms(eng);
@@ -3151,11 +3338,9 @@ static int run_gpu_layer(
             }
             if (n_ready == 0U) continue;
 
-            /* Wait for previous GPU batch (only before reusing ts_pool / writing next Wave B) */
             comp_wait(eng, comp_tail);
             if (eng->cfg.enable_profile) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
 
-            /* Non-blocking scoop of any additional NVMe completions that landed while GPU ran */
             if (remain_io > 0U) {
                 int got2 = sc_io_poll_completions(eng->io, done_tags, 40U, 0U);
                 for (int g = 0; g < got2; ++g) {
@@ -3211,7 +3396,7 @@ static int run_gpu_layer(
     cmd_ts_mark(eng, cmd, 1U);
     sc_vk_cmd_barrier_compute(cmd);
     eng->open_cmd_has_moe_ts = true;
-    markov_drain_unused(eng);
+    markov_drain_layer(eng, il, false);
 
     /* ---- Phase C: Plan S3-FIFO Promotions WHILE Hits Still Pinned (Zero Eviction of Active Slots!), Then Unpin ---- */
     if (eng->xfer_val > 0ULL) xfer_wait(eng, eng->xfer_val);
@@ -3259,40 +3444,10 @@ static int run_gpu_layer(
         eng->open_cmd = cmd;
     }
 
-    /* ---- Phase 6 Opt-In Cross-Layer Markov Predictive Prefetch for Layer il+1 ---- */
-    if (eng->cfg.prefetch_markov && il + 1U < eng->n_trunk) {
-        uint32_t next_il = il + 1U;
-        uint32_t next_cl = cache_layer_id(eng, next_il);
-        uint32_t pred[2];
-        uint32_t np = markov_predict_top2(eng, il, top_ids[0][0], pred);
-        uint32_t pf_sub = 0;
-        for (uint32_t i = 0; i < np && eng->pf_count < 2U; ++i) {
-            uint32_t pe = pred[i];
-            if (pe >= hp->n_experts || eng->in_cache[next_cl][pe]) continue;
-            uint32_t s = alloc_staging_slot(eng, st_used);
-            if (s == UINT32_MAX) break;
-            st_used[s] = true;
-            sc_markov_pf_t *pf = &eng->pf_inflight[eng->pf_count];
-            memset(pf, 0, sizeof(*pf));
-            pf->active      = true;
-            pf->layer       = next_il;
-            pf->cache_layer = next_cl;
-            pf->eid         = pe;
-            pf->st_slot     = s;
-            pf->io_tag      = ++eng->io_tag_seq;
-            for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
-                pf->loc[p] = eng->gguf->expert_loc[next_il][pe][p];
-            }
-            sc_io_expert_layout(pf->loc, NULL, pf->data_off);
-            if (sc_io_submit_expert(eng->io, pf->loc[0].shard_id, pf->loc,
-                                    staging_slot_ptr(eng, s), s, pf->io_tag) == SC_IO_OK) {
-                eng->pf_count++;
-                eng->markov_pf_submitted++;
-                pf_sub++;
-            } else {
-                pf->active = false;
-            }
-        }
+    /* ---- Phase 6 Late Cross-Layer Markov Prefetch for Layer il+1 (if deferred when n_miss_io > 2) ---- */
+    if (do_markov_pf && !pf_early_done) {
+        uint32_t pf_sub = submit_next_layer_prefetches(
+            eng, il, M, top_k, top_ids, NULL, NULL, false, st_used, 2U);
         if (pf_sub > 0U) sc_io_flush(eng->io);
     }
 
