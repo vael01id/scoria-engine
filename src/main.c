@@ -1,0 +1,469 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "scoria_engine.h"
+#include "scoria_http.h"
+#include "scoria_mtp.h"
+#include "scoria_tok.h"
+#include "scoria_types.h"
+
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile int32_t g_stop_flag = 0;
+
+static void on_sigint(int sig) {
+    (void)sig;
+    g_stop_flag = 1;
+}
+
+typedef struct {
+    sc_engine_t            *eng;
+    sc_tok_t                tok;
+    sc_engine_state_snap_t *mtp_snap;
+    sc_spec_ctx_t          *spec;
+    sc_spec_config_t        spec_cfg;
+    int32_t                 eos_id;
+    int32_t                 im_end_id;
+    float                  *logits_buf;
+    float                  *h_buf;
+} sc_app_t;
+
+/* ---- sc_spec_backend_t adapter over sc_engine_t ---- */
+
+static int vk_fb(void *ctx, const int32_t *tokens, uint32_t n, float *out_logits, float *out_h) {
+    return sc_engine_forward((sc_engine_t *)ctx, tokens, n, out_logits, out_h);
+}
+
+static int vk_mtp(void *ctx, int32_t tok, const float *h_in, float *out_logits, float *out_h) {
+    return sc_engine_mtp_step((sc_engine_t *)ctx, tok, h_in, out_logits, out_h);
+}
+
+static int vk_cap(void *ctx, void *snap) {
+    return sc_engine_state_snap_capture((sc_engine_t *)ctx, (sc_engine_state_snap_t *)snap);
+}
+
+static int vk_rst(void *ctx, void *snap) {
+    return sc_engine_state_snap_restore((sc_engine_t *)ctx, (const sc_engine_state_snap_t *)snap);
+}
+
+static int vk_trunc(void *ctx, uint32_t new_pos) {
+    (void)ctx;
+    (void)new_pos;
+    /* DeltaNet/Conv1D/PLE recurrent states require snapshot restore + accepted token replay */
+    return SC_SPEC_NEED_REPLAY;
+}
+
+/* ---- sc_http_engine_cb_t adapters ---- */
+
+static int http_cb_encode(void *ctx, const char *text, size_t len, int32_t *out_ids, size_t max_ids) {
+    sc_app_t *app = (sc_app_t *)ctx;
+    return sc_tok_encode(&app->tok, text, len, out_ids, max_ids, true);
+}
+
+static int http_cb_decode(void *ctx, const int32_t *ids, size_t n_ids, char *out_buf, size_t max_buf) {
+    sc_app_t *app = (sc_app_t *)ctx;
+    return sc_tok_decode(&app->tok, ids, n_ids, out_buf, max_buf);
+}
+
+static void http_cb_snap_free(void *ctx, void *snap) {
+    (void)ctx;
+    sc_engine_state_snap_free((sc_engine_state_snap_t *)snap);
+}
+
+static bool is_stop_tok(const sc_app_t *app, int32_t tid) {
+    if (tid == app->eos_id) return true;
+    if (app->im_end_id >= 0 && tid == app->im_end_id) return true;
+    return false;
+}
+
+static int run_generation(
+    sc_app_t                       *app,
+    const int32_t                  *prompt_tokens,
+    size_t                          n_prompt,
+    int32_t                         max_tokens,
+    const sc_spec_sample_params_t  *sp,
+    size_t                          prefix_hit_len,
+    void                           *prefix_snap,
+    sc_token_emit_fn                emit,
+    void                           *emit_ctx,
+    void                          **out_new_snap,
+    size_t                         *out_new_prefix_len
+) {
+    if (n_prompt == 0) return -1;
+    if (prefix_hit_len > 0 && prefix_snap != NULL) {
+        if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) != 0) {
+            return -2;
+        }
+    } else {
+        sc_engine_reset_state(app->eng);
+        prefix_hit_len = 0;
+    }
+
+    size_t rem_prompt = n_prompt - prefix_hit_len;
+    if (rem_prompt > 0) {
+        if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len, (uint32_t)rem_prompt,
+                              app->logits_buf, app->h_buf) != 0) {
+            return -3;
+        }
+    } else {
+        /* Exact full-prompt cache hit: recompute last token to recover logits & h_nextn */
+        if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) != 0) return -2;
+        if (sc_engine_forward(app->eng, &prompt_tokens[n_prompt - 1U], 1U, app->logits_buf, app->h_buf) != 0) return -3;
+    }
+
+    /* Capture prompt prefix snapshot for future multi-turn agentic turns */
+    if (out_new_snap && out_new_prefix_len && rem_prompt > 0) {
+        sc_engine_state_snap_t *ns = sc_engine_state_snap_create(app->eng);
+        if (ns && sc_engine_state_snap_capture(app->eng, ns) == 0) {
+            *out_new_snap       = ns;
+            *out_new_prefix_len = n_prompt;
+        } else {
+            sc_engine_state_snap_free(ns);
+        }
+    }
+
+    if (sc_spec_reset(app->spec, prompt_tokens, n_prompt, sc_engine_pos(app->eng), app->h_buf) != 0) {
+        return -4;
+    }
+
+    int32_t cur_tok = sc_spec_sample_logits(app->spec, app->logits_buf, sp);
+    int32_t emitted = 0;
+    if (max_tokens <= 0) return 0;
+
+    if (emit) {
+        if (!emit(emit_ctx, cur_tok, NULL, 0)) return 0;
+    }
+    emitted++;
+    if (is_stop_tok(app, cur_tok) || emitted >= max_tokens) return 0;
+
+    int32_t step_out[SC_MTP_MAX_K + 1U];
+    sc_spec_step_info_t sinfo;
+    while (emitted < max_tokens && !g_stop_flag) {
+        int n_em = sc_spec_step(app->spec, cur_tok, sp, step_out, &sinfo);
+        if (n_em <= 0) return -5;
+        bool stop = false;
+        for (int i = 0; i < n_em && emitted < max_tokens; ++i) {
+            int32_t tid = step_out[i];
+            if (emit && !emit(emit_ctx, tid, NULL, 0)) { stop = true; break; }
+            emitted++;
+            if (is_stop_tok(app, tid)) { stop = true; break; }
+        }
+        if (stop) break;
+        cur_tok = step_out[n_em - 1];
+    }
+    return 0;
+}
+
+static int http_cb_generate(
+    void                   *ctx,
+    const int32_t          *prompt_tokens,
+    size_t                  n_prompt,
+    const sc_chat_params_t *params,
+    size_t                  prefix_hit_len,
+    void                   *prefix_snap,
+    sc_token_emit_fn        emit,
+    void                   *emit_ctx,
+    void                  **out_new_snap,
+    size_t                 *out_new_prefix_len
+) {
+    sc_app_t *app = (sc_app_t *)ctx;
+    sc_spec_sample_params_t sp = {
+        .temperature = params ? params->temperature : 0.0f,
+        .top_k       = params ? params->top_k : 0,
+        .top_p       = params ? params->top_p : 1.0f
+    };
+    int32_t max_tok = (params && params->max_tokens > 0) ? params->max_tokens : SC_HTTP_DEFAULT_MAX_TOKENS;
+    return run_generation(app, prompt_tokens, n_prompt, max_tok, &sp,
+                          prefix_hit_len, prefix_snap, emit, emit_ctx,
+                          out_new_snap, out_new_prefix_len);
+}
+
+static bool cli_emit_stdout(void *emit_ctx, int32_t token_id, const char *piece, size_t piece_len) {
+    sc_app_t *app = (sc_app_t *)emit_ctx;
+    if (is_stop_tok(app, token_id)) return false;
+    if (piece && piece_len > 0) {
+        fwrite(piece, 1U, piece_len, stdout);
+        fflush(stdout);
+        return true;
+    }
+    char buf[512];
+    int n = sc_tok_decode(&app->tok, &token_id, 1U, buf, sizeof(buf));
+    if (n > 0) {
+        fwrite(buf, 1U, (size_t)n, stdout);
+        fflush(stdout);
+    }
+    return true;
+}
+
+static bool find_shards_in_dir(const char *dir, char *s1, size_t cap1, char *s2, size_t cap2) {
+    char pat[512];
+    WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof(pat), "%s\\*-00001-of-00002.gguf", dir);
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    snprintf(s1, cap1, "%s\\%s", dir, fd.cFileName);
+    FindClose(h);
+
+    snprintf(pat, sizeof(pat), "%s\\*-00002-of-00002.gguf", dir);
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    snprintf(s2, cap2, "%s\\%s", dir, fd.cFileName);
+    FindClose(h);
+    return true;
+}
+
+static void print_usage(void) {
+    printf(
+        "scoria - Bare-Metal Vulkan RDNA 2 + Win11 IoRing Engine for Qwen4-35B-A3B\n"
+        "Usage: scoria [options]\n"
+        "  -m <s1> <s2>             Shard 1 and Shard 2 GGUF paths\n"
+        "  --model-dir <dir>        Auto-discover 2-shard GGUF (default C:\\models\\qwen4-35b-a3b)\n"
+        "  -p, --prompt <text>      Prompt text\n"
+        "  --chat                   Wrap prompt in Qwen4 ChatML template\n"
+        "  -n, --max-tokens <n>     Max generated tokens (default 256)\n"
+        "  --ctx <n>                Context length (default 16384 Q8_0 / 8192 F16)\n"
+        "  --kv-f16                 Use FP16 KV cache instead of Q8_0\n"
+        "  --backbone-exact         Keep Q8_0 backbone (default)\n"
+        "  --backbone-hybrid-q4     On-the-fly Q4_K/Q5_K backbone requant (+500 GPU expert slots)\n"
+        "  --ssm-q5k-fallback       Keep DeltaNet attn_qkv_gate/ssm_out in Q5_K under hybrid-q4\n"
+        "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
+        "  --adaptive-k             Adaptive MTP K via EMA acceptance rate\n"
+        "  --prompt-lookup          Phase 6 0-cost N-gram prompt lookup drafting\n"
+        "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
+        "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
+        "  --temp <f> --top-k <k> --top-p <p> --seed <u>\n"
+        "  --serve <port>           Start OpenAI-compatible HTTP/SSE server on 127.0.0.1:<port>\n"
+        "  --host <addr>            Server bind address (default 127.0.0.1)\n"
+        "  --prefix-cache-slots <n> Prefix snapshot cache slots (default 2)\n"
+        "  --validate               Enable Vulkan validation layers\n"
+        "  --profile                Enable Vulkan timestamp per-phase profiler\n"
+        "  --force-io-fallback      Use OVERLAPPED+IOCP instead of Win11 IoRing\n"
+        "  --threads <n>            CPU threads for startup requant\n"
+    );
+}
+
+int main(int argc, char **argv) {
+    sc_engine_config_t ecfg = sc_engine_default_config();
+    sc_spec_config_t   scfg = sc_spec_default_config();
+    scfg.max_draft_k = 0U;
+
+    const char *model_dir = "C:\\models\\qwen4-35b-a3b";
+    const char *prompt    = NULL;
+    const char *bind_host = "127.0.0.1";
+    int32_t     max_tok   = 256;
+    uint16_t    serve_port = 0;
+    size_t      prefix_slots = SC_HTTP_DEFAULT_CACHE_SLOTS;
+    bool        wrap_chat = false;
+    sc_spec_sample_params_t sp = { .temperature = 0.0f, .top_k = 40, .top_p = 0.95f };
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage();
+            return 0;
+        } else if (strcmp(argv[i], "-m") == 0 && i + 2 < argc) {
+            ecfg.shard1_path = argv[++i];
+            ecfg.shard2_path = argv[++i];
+        } else if (strcmp(argv[i], "--shard1") == 0 && i + 1 < argc) {
+            ecfg.shard1_path = argv[++i];
+        } else if (strcmp(argv[i], "--shard2") == 0 && i + 1 < argc) {
+            ecfg.shard2_path = argv[++i];
+        } else if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) {
+            model_dir = argv[++i];
+        } else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (strcmp(argv[i], "--chat") == 0) {
+            wrap_chat = true;
+        } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--max-tokens") == 0) && i + 1 < argc) {
+            max_tok = (int32_t)strtol(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) {
+            ecfg.max_ctx = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--kv-f16") == 0) {
+            ecfg.kv_f16 = true;
+        } else if (strcmp(argv[i], "--backbone-exact") == 0) {
+            ecfg.backbone_hybrid_q4 = false;
+        } else if (strcmp(argv[i], "--backbone-hybrid-q4") == 0) {
+            ecfg.backbone_hybrid_q4 = true;
+        } else if (strcmp(argv[i], "--ssm-q5k-fallback") == 0) {
+            ecfg.ssm_q5k_fallback = true;
+        } else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) {
+            scfg.max_draft_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (scfg.max_draft_k > SC_MTP_MAX_K) scfg.max_draft_k = SC_MTP_MAX_K;
+        } else if (strcmp(argv[i], "--adaptive-k") == 0) {
+            scfg.adaptive_k = true;
+        } else if (strcmp(argv[i], "--prompt-lookup") == 0) {
+            scfg.enable_prompt_lookup = true;
+        } else if (strcmp(argv[i], "--prefetch-markov") == 0) {
+            ecfg.prefetch_markov = true;
+        } else if (strcmp(argv[i], "--prune-miss-thresh") == 0 && i + 1 < argc) {
+            ecfg.prune_miss_thresh = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
+            sp.temperature = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            sp.top_k = (int32_t)strtol(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+            sp.top_p = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            scfg.rng_seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) {
+            serve_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
+            bind_host = argv[++i];
+        } else if (strcmp(argv[i], "--prefix-cache-slots") == 0 && i + 1 < argc) {
+            prefix_slots = (size_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--validate") == 0) {
+            ecfg.enable_validation = true;
+        } else if (strcmp(argv[i], "--profile") == 0) {
+            ecfg.enable_profile = true;
+        } else if (strcmp(argv[i], "--force-io-fallback") == 0) {
+            ecfg.force_io_fallback = true;
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            ecfg.n_threads = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            print_usage();
+            return 1;
+        }
+    }
+
+    char auto_s1[512], auto_s2[512];
+    if (!ecfg.shard1_path || !ecfg.shard2_path) {
+        if (!find_shards_in_dir(model_dir, auto_s1, sizeof(auto_s1), auto_s2, sizeof(auto_s2))) {
+            fprintf(stderr, "Could not locate 2-shard GGUF in '%s' (pass -m <s1> <s2>)\n", model_dir);
+            return 1;
+        }
+        ecfg.shard1_path = auto_s1;
+        ecfg.shard2_path = auto_s2;
+    }
+
+    signal(SIGINT, on_sigint);
+    sc_app_t app;
+    memset(&app, 0, sizeof(app));
+    app.spec_cfg  = scfg;
+    app.im_end_id = -1;
+
+    char err[256] = {0};
+    fprintf(stderr, "[scoria] loading tokenizer & engine (%s)...\n",
+            ecfg.backbone_hybrid_q4 ? "hybrid-q4" : "exact-q8");
+    if (sc_tok_load(&app.tok, ecfg.shard1_path) != 0) {
+        fprintf(stderr, "[scoria] sc_tok_load failed\n");
+        return 1;
+    }
+    if (sc_engine_create(&app.eng, &ecfg, err, sizeof(err)) != 0) {
+        fprintf(stderr, "[scoria] sc_engine_create failed: %s\n", err);
+        sc_tok_free(&app.tok);
+        return 1;
+    }
+
+    const sc_hparams_t *hp = sc_engine_hparams(app.eng);
+    app.eos_id = (int32_t)(hp->eos_token_id ? hp->eos_token_id : SC_HTTP_DEFAULT_EOS_ID);
+    int32_t im_tok[4];
+    if (sc_tok_encode(&app.tok, "<|im_end|>", 10U, im_tok, 4U, true) == 1) {
+        app.im_end_id = im_tok[0];
+    }
+
+    app.logits_buf = (float *)malloc((size_t)hp->vocab_size * sizeof(float));
+    app.h_buf      = (float *)malloc((size_t)hp->hc_count * hp->hidden_size * sizeof(float));
+    app.mtp_snap   = sc_engine_state_snap_create(app.eng);
+
+    sc_spec_backend_t sb = {
+        .ctx            = app.eng,
+        .vocab_size     = hp->vocab_size,
+        .h_dim          = hp->hc_count * hp->hidden_size,
+        .snap           = app.mtp_snap,
+        .forward_batch  = vk_fb,
+        .mtp_step       = sc_engine_has_mtp(app.eng) ? vk_mtp : NULL,
+        .state_capture  = vk_cap,
+        .state_restore  = vk_rst,
+        .state_truncate = vk_trunc
+    };
+    if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
+        fprintf(stderr, "[scoria] sc_spec_create failed\n");
+        goto cleanup;
+    }
+
+    if (serve_port > 0) {
+        sc_http_config_t hcfg = {
+            .bind_addr          = bind_host,
+            .port               = serve_port,
+            .model_name         = SC_HTTP_DEFAULT_MODEL,
+            .prefix_cache_slots = prefix_slots,
+            .default_max_tokens = max_tok,
+            .eos_token_id       = app.im_end_id >= 0 ? app.im_end_id : app.eos_id,
+            .external_stop_flag = &g_stop_flag
+        };
+        sc_http_engine_cb_t hcb = {
+            .ctx          = &app,
+            .on_encode    = http_cb_encode,
+            .on_decode    = http_cb_decode,
+            .on_generate  = http_cb_generate,
+            .on_snap_free = http_cb_snap_free
+        };
+        sc_http_server_t *srv = NULL;
+        if (sc_http_server_create(&srv, &hcfg, &hcb) != 0) {
+            fprintf(stderr, "[scoria] sc_http_server_create failed on %s:%u\n", bind_host, serve_port);
+            goto cleanup;
+        }
+        fprintf(stderr, "[scoria] OpenAI HTTP/SSE server listening on http://%s:%u/v1/chat/completions\n",
+                bind_host, sc_http_server_port(srv));
+        sc_http_server_run(srv);
+        sc_http_server_destroy(srv);
+    } else {
+        if (!prompt) prompt = "Hello! Explain Vulkan buffer device addresses in one sentence.";
+        char *chat_buf = NULL;
+        const char *text_in = prompt;
+        if (wrap_chat) {
+            size_t need = strlen(prompt) + 128U;
+            chat_buf = (char *)malloc(need);
+            snprintf(chat_buf, need,
+                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", prompt);
+            text_in = chat_buf;
+        }
+        size_t text_len = strlen(text_in);
+        int need_ids = sc_tok_encode(&app.tok, text_in, text_len, NULL, 0U, true);
+        if (need_ids < 0) need_ids = -need_ids;
+        int32_t *pids = (int32_t *)malloc((size_t)(need_ids + 4) * sizeof(int32_t));
+        int n_ids = sc_tok_encode(&app.tok, text_in, text_len, pids, (size_t)(need_ids + 4), true);
+        free(chat_buf);
+        if (n_ids <= 0) {
+            fprintf(stderr, "[scoria] failed to encode prompt\n");
+            free(pids);
+            goto cleanup;
+        }
+
+        fprintf(stderr, "[scoria] prompt=%d tok, max_gen=%d, mtp_k=%u, pld=%d, markov=%d\n",
+                n_ids, max_tok, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0,
+                ecfg.prefetch_markov ? 1 : 0);
+        int rc = run_generation(&app, pids, (size_t)n_ids, max_tok, &sp,
+                                0U, NULL, cli_emit_stdout, &app, NULL, NULL);
+        printf("\n");
+        free(pids);
+        if (rc != 0) fprintf(stderr, "[scoria] generation error: %d\n", rc);
+
+        sc_engine_print_telemetry(app.eng, stderr);
+        if (scfg.max_draft_k > 0U) {
+            sc_spec_stats_t ss;
+            sc_spec_get_stats(app.spec, &ss);
+            fprintf(stderr,
+                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu)\n",
+                    (unsigned long long)ss.total_steps, (unsigned long long)ss.total_emitted,
+                    ss.avg_tokens_per_step, ss.mtp_accept_rate * 100.0,
+                    (unsigned long long)ss.mtp_accepted, (unsigned long long)ss.mtp_drafted,
+                    ss.pld_accept_rate * 100.0,
+                    (unsigned long long)ss.pld_accepted, (unsigned long long)ss.pld_drafted);
+        }
+    }
+
+cleanup:
+    sc_spec_free(app.spec);
+    sc_engine_state_snap_free(app.mtp_snap);
+    free(app.logits_buf);
+    free(app.h_buf);
+    sc_engine_destroy(app.eng);
+    sc_tok_free(&app.tok);
+    return 0;
+}

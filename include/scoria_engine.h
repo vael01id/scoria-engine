@@ -1,0 +1,148 @@
+#ifndef SCORIA_ENGINE_H
+#define SCORIA_ENGINE_H
+
+#include "scoria_gguf.h"
+#include "scoria_types.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    const char *shard1_path;
+    const char *shard2_path;
+    const char *spv_dir;            /* optional; NULL -> auto-locate spv/ next to exe or build/spv */
+    uint32_t    max_ctx;            /* 0 -> 16384 (Q8_0) or 8192 (F16) */
+    bool        kv_f16;             /* false = Q8_0 KV (default), true = F16 KV */
+    bool        backbone_hybrid_q4; /* false = exact Q8_0, true = hybrid Q4_K/Q5_K on-the-fly */
+    bool        ssm_q5k_fallback;   /* true = keep attn_qkv_gate/ssm_out in Q5_K under hybrid-q4 */
+    bool        enable_validation;  /* VK_LAYER_KHRONOS_validation */
+    bool        enable_profile;     /* VK_QUERY_TYPE_TIMESTAMP per-phase GPU profiler */
+    bool        force_io_fallback;  /* force OVERLAPPED+IOCP fallback instead of Win11 IoRing */
+    float       prune_miss_thresh;  /* Phase 6 opt-in: 0.0 = lossless; >0 skips NVMe-miss rank 7-8 < thresh */
+    bool        prefetch_markov;    /* Phase 6 opt-in: online Markov top-2 cross-layer prefetch (lossless) */
+    double      max_cache_mib;      /* 0.0 = full auto <=10.0 GB budget; >0 = cap for tests */
+    uint32_t    n_threads;          /* 0 -> auto CPU threads for startup requant */
+} sc_engine_config_t;
+
+typedef struct {
+    double   prefill_tok_s;
+    double   decode_tok_s;
+    uint64_t prefill_tokens;
+    uint64_t decode_tokens;
+    double   prefill_ms;
+    double   decode_ms;
+
+    double   tier1a_hit_pct;
+    double   tier1b_hit_pct;
+    double   tier2_hit_pct;
+    double   nvme_miss_pct;
+    double   nvme_mb_per_tok;
+    uint64_t total_expert_lookups;
+    uint64_t experts_pruned;
+    uint64_t markov_prefetch_submitted;
+    uint64_t markov_prefetch_hits;
+
+    double   peak_vk_mb;
+    double   peak_host_mb;
+    double   total_mem_gb;
+    double   backbone_mib;
+    double   requant_ms;
+
+    uint32_t vk_validation_errors;
+    uint32_t vk_validation_warnings;
+
+    /* Per-phase GPU/IO profile breakdown (ms, populated when enable_profile=true) */
+    double   prof_ple_ms;
+    double   prof_hc_ms;
+    double   prof_deltanet_ms;
+    double   prof_qsa_ms;
+    double   prof_router_ms;
+    double   prof_moe_gpu_ms;
+    double   prof_moe_io_ms;
+    double   prof_lm_head_ms;
+    double   prof_mtp_ms;
+} sc_engine_telemetry_t;
+
+typedef struct sc_engine            sc_engine_t;
+typedef struct sc_engine_state_snap sc_engine_state_snap_t;
+
+sc_engine_config_t sc_engine_default_config(void);
+
+int  sc_engine_create(
+    sc_engine_t              **out_eng,
+    const sc_engine_config_t  *cfg,
+    char                      *err_buf,
+    size_t                     err_cap
+);
+void sc_engine_destroy(sc_engine_t *eng);
+void sc_engine_reset_state(sc_engine_t *eng);
+
+const sc_hparams_t *sc_engine_hparams(const sc_engine_t *eng);
+uint32_t            sc_engine_pos(const sc_engine_t *eng);
+uint32_t            sc_engine_mtp_pos(const sc_engine_t *eng);
+bool                sc_engine_has_mtp(const sc_engine_t *eng);
+
+/*
+ * Forward n_tokens (supports 1..6 for decode, prefill chunks, and MTP 1+K verification).
+ *   out_logits:  optional F32 [n_tokens, vocab_size] (pass NULL to skip LM head)
+ *   out_h_nextn: optional F32 [n_tokens, hc_count * hidden_size]
+ */
+int sc_engine_forward(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    float         *out_logits,
+    float         *out_h_nextn
+);
+
+/*
+ * Fast batched prefill (chunks into M=4, computes LM head only on the last token).
+ *   out_last_logits:  optional F32 [vocab_size]
+ *   out_last_h_nextn: optional F32 [hc_count * hidden_size]
+ */
+int sc_engine_prefill(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    float         *out_last_logits,
+    float         *out_last_h_nextn
+);
+
+/*
+ * 1-layer MTP step (blk.40 / last layer):
+ *   token:            next candidate token ID
+ *   h_nextn:          F32 [hc_count * hidden_size] from trunk or previous MTP step
+ *   out_logits:       optional F32 [vocab_size]
+ *   out_h_nextn_next: optional F32 [hc_count * hidden_size]
+ */
+int sc_engine_mtp_step(
+    sc_engine_t *eng,
+    int32_t      token,
+    const float *h_nextn,
+    float       *out_logits,
+    float       *out_h_nextn_next
+);
+
+/* State snapshot & rollback (DeltaNet 60 MiB + Conv1D 3.2 MiB + PLE hist + KV/indexer pos) */
+sc_engine_state_snap_t *sc_engine_state_snap_create(const sc_engine_t *eng);
+int                     sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap);
+int                     sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t *snap);
+int                     sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos);
+void                    sc_engine_state_snap_free(sc_engine_state_snap_t *snap);
+
+/* Telemetry & profiler */
+void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out);
+void sc_engine_reset_telemetry(sc_engine_t *eng);
+void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCORIA_ENGINE_H */

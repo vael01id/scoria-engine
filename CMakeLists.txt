@@ -188,4 +188,118 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             add_dependencies(test_vk_kernels scoria_shaders)
         endif()
     endif()
+
+    # Phase 3-4: Full Vulkan RDNA 2 qwen4exp Engine vs CPU Ref
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_engine.c"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vk_vs_cpu.c")
+        set(SCORIA_ENGINE_SRCS
+            src/gguf_index.c
+            src/quant_cpu.c
+            src/cpu_ref.c
+            src/vk_core.c
+            src/io_win32_ioring.c
+            src/cache_s3fifo.c
+            src/vk_engine.c
+        )
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/requant_backbone.c")
+            list(APPEND SCORIA_ENGINE_SRCS src/requant_backbone.c)
+        endif()
+
+        add_executable(test_vk_vs_cpu
+            ${SCORIA_ENGINE_SRCS}
+            tests/test_vk_vs_cpu.c
+        )
+        target_include_directories(test_vk_vs_cpu PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${SCORIA_VK_INCLUDE}"
+        )
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/requant_backbone.c")
+            target_compile_definitions(test_vk_vs_cpu PRIVATE SCORIA_HAS_REQUANT=1)
+        endif()
+        target_link_libraries(test_vk_vs_cpu PRIVATE "${SCORIA_VK_LIB}")
+        if(WIN32)
+            target_link_libraries(test_vk_vs_cpu PRIVATE kernel32 OneCore psapi)
+        endif()
+        if(TARGET scoria_shaders)
+            add_dependencies(test_vk_vs_cpu scoria_shaders)
+        endif()
+    endif()
+
+    # Final integrated scoria CLI + OpenAI HTTP/SSE Server
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.c"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_engine.c"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/requant_backbone.c"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/mtp_spec.c"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http_server.c")
+        add_executable(scoria
+            src/gguf_index.c
+            src/tokenizer.c
+            src/quant_cpu.c
+            src/cpu_ref.c
+            src/vk_core.c
+            src/io_win32_ioring.c
+            src/cache_s3fifo.c
+            src/requant_backbone.c
+            src/mtp_spec.c
+            src/http_server.c
+            src/vk_engine.c
+            src/main.c
+        )
+        target_include_directories(scoria PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${SCORIA_VK_INCLUDE}"
+        )
+        target_compile_definitions(scoria PRIVATE SCORIA_HAS_REQUANT=1)
+        target_link_libraries(scoria PRIVATE "${SCORIA_VK_LIB}")
+        if(WIN32)
+            target_link_libraries(scoria PRIVATE kernel32 OneCore psapi ws2_32)
+        endif()
+        if(TARGET scoria_shaders)
+            add_dependencies(scoria scoria_shaders)
+        endif()
+    endif()
+endif()
+
+# Phase 5: On-the-fly backbone hybrid-Q4 requantizer tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/requant_backbone.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_requant.c")
+    add_executable(test_requant
+        src/gguf_index.c
+        src/quant_cpu.c
+        src/requant_backbone.c
+        tests/test_requant.c
+    )
+    target_include_directories(test_requant PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_requant PRIVATE kernel32)
+    endif()
+endif()
+
+# Phase 5-6: MTP + Prompt-Lookup speculative decoding tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/mtp_spec.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mtp_verify.c")
+    add_executable(test_mtp_verify
+        src/gguf_index.c
+        src/quant_cpu.c
+        src/cpu_ref.c
+        src/mtp_spec.c
+        tests/test_mtp_verify.c
+    )
+    target_include_directories(test_mtp_verify PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_mtp_verify PRIVATE kernel32)
+    endif()
+endif()
+
+# Phase 6: Bare-metal WinSock2 OpenAI HTTP/SSE server tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http_server.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_http_server.c")
+    add_executable(test_http_server
+        src/http_server.c
+        tests/test_http_server.c
+    )
+    target_include_directories(test_http_server PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_http_server PRIVATE kernel32 ws2_32)
+    endif()
 endif()
