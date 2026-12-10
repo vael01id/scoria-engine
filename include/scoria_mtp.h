@@ -1,0 +1,166 @@
+#ifndef SCORIA_MTP_H
+#define SCORIA_MTP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define SC_MTP_MAX_K            5U
+#define SC_SPEC_NEED_REPLAY     1   /* state_truncate return: restore snap + replay accepted tokens */
+
+typedef enum {
+    SC_DRAFT_NONE = 0,
+    SC_DRAFT_MTP  = 1,
+    SC_DRAFT_PLD  = 2
+} sc_draft_source_t;
+
+/* Backend-agnostic vtable implemented by cpu_ref or vk_engine. */
+typedef struct sc_spec_backend {
+    void    *ctx;
+    uint32_t vocab_size;
+    uint32_t h_dim;      /* pre-head hidden dim (e.g. SC_HC_WIDTH = 8192; 0 if MTP unused) */
+    void    *snap;       /* opaque snapshot handle passed to state_capture / state_restore */
+
+    /*
+     * Forward `n` tokens (1 <= n <= 1 + SC_MTP_MAX_K) sequentially from current pos.
+     * Writes logits for token i into out_logits_all + i * vocab_size (if out_logits_all != NULL).
+     * Writes pre-head h_nextn for token i into out_h_all + i * h_dim (if out_h_all != NULL && h_dim > 0).
+     * Returns 0 on success, negative on error.
+     */
+    int (*forward_batch)(
+        void          *ctx,
+        const int32_t *tokens,
+        uint32_t       n,
+        float         *out_logits_all,
+        float         *out_h_all
+    );
+
+    /*
+     * Iterative 1-layer MTP draft step (blk.40 + shared output head). Optional (NULL disables MTP).
+     * Returns 0 on success, negative on error.
+     */
+    int (*mtp_step)(
+        void        *ctx,
+        int32_t      token,
+        const float *h_in,
+        float       *out_logits,
+        float       *out_h_out
+    );
+
+    /*
+     * State rollback hooks (KV cache, QSA indexer, DeltaNet, Conv1D, PLE, MTP KV).
+     * state_truncate(ctx, new_pos):
+     *   0                   : backend rolled back ALL state cleanly to new_pos.
+     *   SC_SPEC_NEED_REPLAY : mtp_spec calls state_restore(ctx, snap) then replays
+     *                         the (1 + accepted) verified tokens via forward_batch(..., NULL, NULL).
+     *   < 0                 : fatal error.
+     */
+    int (*state_capture)(void *ctx, void *snap);
+    int (*state_restore)(void *ctx, void *snap);
+    int (*state_truncate)(void *ctx, uint32_t new_pos);
+} sc_spec_backend_t;
+
+typedef struct {
+    uint32_t max_draft_k;          /* 0 = K=0 baseline (no draft), 1..SC_MTP_MAX_K */
+    bool     adaptive_k;           /* dynamically adjust K in [1..max_draft_k] via EMA accept rate */
+    bool     enable_prompt_lookup; /* Phase 6: 0-cost N-gram (4,3,2) context draft before MTP */
+    uint32_t pld_window;           /* recent history window for PLD (0 -> default 4096) */
+    float    ema_alpha;            /* EMA smoothing factor for adaptive_k (0 -> default 0.2f) */
+    uint64_t rng_seed;             /* deterministic PRNG seed for stochastic sampling (0 -> default) */
+} sc_spec_config_t;
+
+typedef struct {
+    float   temperature; /* <= 0.0f: exact greedy argmax; > 0.0f: stochastic rejection sampling */
+    int32_t top_k;       /* <= 0: disabled */
+    float   top_p;       /* <= 0.0f or >= 1.0f: disabled */
+} sc_spec_sample_params_t;
+
+typedef struct {
+    sc_draft_source_t draft_source;
+    uint32_t          k_drafted;
+    uint32_t          k_accepted;
+    uint32_t          n_emitted;     /* k_accepted + 1 */
+    uint32_t          new_pos;       /* exact backend position after step + rollback */
+} sc_spec_step_info_t;
+
+typedef struct {
+    uint64_t total_steps;
+    uint64_t total_emitted;
+    uint64_t total_drafted;
+    uint64_t total_accepted;
+    uint64_t mtp_drafted;
+    uint64_t mtp_accepted;
+    uint64_t pld_drafted;
+    uint64_t pld_accepted;
+    uint32_t current_k;
+    float    ema_accept_rate;
+    double   mtp_accept_rate;
+    double   pld_accept_rate;
+    double   overall_accept_rate;
+    double   avg_tokens_per_step;
+} sc_spec_stats_t;
+
+typedef struct sc_spec_ctx sc_spec_ctx_t;
+
+sc_spec_config_t sc_spec_default_config(void);
+
+int  sc_spec_create(
+    sc_spec_ctx_t           **out_ctx,
+    const sc_spec_backend_t  *backend,
+    const sc_spec_config_t   *cfg
+);
+void sc_spec_free(sc_spec_ctx_t *ctx);
+
+/*
+ * Reset sequence state after prompt prefill.
+ * prompt_tokens[0..n_prompt-1] seeds the Prompt-Lookup N-gram history;
+ * start_pos is the backend's current KV/recurrent position (normally n_prompt);
+ * last_h_nextn [backend->h_dim] is the trunk hidden state from the last prompt token (optional).
+ */
+int sc_spec_reset(
+    sc_spec_ctx_t *ctx,
+    const int32_t *prompt_tokens,
+    size_t         n_prompt,
+    uint32_t       start_pos,
+    const float   *last_h_nextn
+);
+
+void sc_spec_reset_stats(sc_spec_ctx_t *ctx);
+void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats);
+uint32_t sc_spec_pos(const sc_spec_ctx_t *ctx);
+
+/* Sample a single token from logits using the context's RNG and (temperature, top_k, top_p). */
+int32_t sc_spec_sample_logits(
+    sc_spec_ctx_t                 *ctx,
+    const float                   *logits,
+    const sc_spec_sample_params_t *sp
+);
+
+/*
+ * Phase 6 standalone Prompt-Lookup N-gram matcher (n = 4, 3, 2 longest recent suffix match).
+ * Returns number of continuation tokens written into out_draft [0 .. max_k].
+ */
+uint32_t sc_spec_prompt_lookup(
+    const int32_t *history,
+    size_t         hist_len,
+    uint32_t       window,
+    uint32_t       max_k,
+    int32_t       *out_draft
+);
+
+/*
+ * Execute one speculative decode step for `cur_tok` (verified token not yet fed to trunk).
+ * Writes `n_emitted = k_accepted + 1` verified continuation tokens into out_tokens
+ * (caller buffer must hold at least SC_MTP_MAX_K + 1 int32s); out_tokens[n_emitted - 1]
+ * becomes the next step's `cur_tok`.
+ * Returns n_emitted (1 .. SC_MTP_MAX_K + 1) on success, negative on error.
+ */
+int sc_spec_step(
+    sc_spec_ctx_t                 *ctx,
+    int32_t                        cur_tok,
+    const sc_spec_sample_params_t *sp,
+    int32_t                       *out_tokens,
+    sc_spec_step_info_t           *out_info
+);
+
+#endif /* SCORIA_MTP_H */

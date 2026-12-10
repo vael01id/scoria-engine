@@ -1,0 +1,685 @@
+#include "scoria_mtp.h"
+
+#include <float.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    float    p;
+    uint32_t id;
+} sc_prob_item_t;
+
+struct sc_spec_ctx {
+    sc_spec_backend_t be;
+    sc_spec_config_t  cfg;
+
+    uint32_t  pos;
+    uint32_t  cur_k;
+    float     ema_accept;
+    uint64_t  rng;
+
+    /* Token history for Phase 6 Prompt-Lookup N-gram draft */
+    int32_t  *hist;
+    size_t    hist_len;
+    size_t    hist_cap;
+
+    /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
+    float    *last_h;
+    float    *h_all;       /* [(1 + SC_MTP_MAX_K) * h_dim] */
+    float    *h_mtp[2];    /* ping-pong buffers [h_dim] for iterative MTP */
+    bool      has_last_h;
+
+    /* Logit & probability scratch buffers */
+    float          *logits_all;    /* [(1 + SC_MTP_MAX_K) * vocab_size] */
+    float          *draft_logits;  /* [vocab_size] */
+    float          *draft_probs;   /* lazily allocated: [SC_MTP_MAX_K * vocab_size] */
+    float          *target_probs;  /* lazily allocated: [vocab_size] */
+    float          *resid_probs;   /* lazily allocated: [vocab_size] */
+    sc_prob_item_t *cand_buf;      /* lazily allocated: [vocab_size] */
+
+    /* Telemetry counters */
+    uint64_t total_steps;
+    uint64_t total_emitted;
+    uint64_t total_drafted;
+    uint64_t total_accepted;
+    uint64_t mtp_drafted;
+    uint64_t mtp_accepted;
+    uint64_t pld_drafted;
+    uint64_t pld_accepted;
+};
+
+/* ---- Deterministic xorshift64* PRNG ---- */
+
+static inline uint64_t rng_next_u64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 2685821657736338717ULL;
+}
+
+static inline double rng_uniform01(uint64_t *state) {
+    return (double)(rng_next_u64(state) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+/* ---- History buffer helper ---- */
+
+static int hist_reserve(sc_spec_ctx_t *ctx, size_t need) {
+    if (need <= ctx->hist_cap) return 0;
+    size_t cap = ctx->hist_cap ? ctx->hist_cap : 4096U;
+    while (cap < need) cap *= 2U;
+    int32_t *p = (int32_t *)realloc(ctx->hist, cap * sizeof(int32_t));
+    if (!p) return -1;
+    ctx->hist     = p;
+    ctx->hist_cap = cap;
+    return 0;
+}
+
+static int hist_push(sc_spec_ctx_t *ctx, int32_t tok) {
+    if (hist_reserve(ctx, ctx->hist_len + 1U) != 0) return -1;
+    ctx->hist[ctx->hist_len++] = tok;
+    return 0;
+}
+
+/* ---- Exact greedy & stochastic sampling helpers ---- */
+
+static int32_t argmax_logits(const float *logits, uint32_t vocab_size) {
+    int32_t best = 0;
+    float   bval = logits[0];
+    for (uint32_t i = 1U; i < vocab_size; ++i) {
+        if (logits[i] > bval) {
+            bval = logits[i];
+            best = (int32_t)i;
+        }
+    }
+    return best;
+}
+
+static int cmp_prob_desc(const void *a, const void *b) {
+    const sc_prob_item_t *pa = (const sc_prob_item_t *)a;
+    const sc_prob_item_t *pb = (const sc_prob_item_t *)b;
+    if (pa->p > pb->p) return -1;
+    if (pa->p < pb->p) return  1;
+    return (pa->id < pb->id) ? -1 : ((pa->id > pb->id) ? 1 : 0);
+}
+
+static int ensure_stochastic_bufs(sc_spec_ctx_t *ctx, bool need_cand) {
+    const size_t v = (size_t)ctx->be.vocab_size;
+    if (!ctx->draft_probs) {
+        ctx->draft_probs = (float *)malloc((size_t)SC_MTP_MAX_K * v * sizeof(float));
+        if (!ctx->draft_probs) return -1;
+    }
+    if (!ctx->target_probs) {
+        ctx->target_probs = (float *)malloc(v * sizeof(float));
+        if (!ctx->target_probs) return -1;
+    }
+    if (!ctx->resid_probs) {
+        ctx->resid_probs = (float *)malloc(v * sizeof(float));
+        if (!ctx->resid_probs) return -1;
+    }
+    if (need_cand && !ctx->cand_buf) {
+        ctx->cand_buf = (sc_prob_item_t *)malloc(v * sizeof(sc_prob_item_t));
+        if (!ctx->cand_buf) return -1;
+    }
+    return 0;
+}
+
+static int logits_to_probs(
+    sc_spec_ctx_t                 *ctx,
+    const float                   *logits,
+    const sc_spec_sample_params_t *sp,
+    float                         *probs
+) {
+    const uint32_t V     = ctx->be.vocab_size;
+    const float    inv_t = 1.0f / sp->temperature;
+
+    float max_z = -FLT_MAX;
+    for (uint32_t i = 0U; i < V; ++i) {
+        float z = logits[i] * inv_t;
+        if (isfinite(z) && z > max_z) max_z = z;
+    }
+    if (max_z == -FLT_MAX) {
+        const float u = 1.0f / (float)V;
+        for (uint32_t i = 0U; i < V; ++i) probs[i] = u;
+        return 0;
+    }
+
+    double sum = 0.0;
+    for (uint32_t i = 0U; i < V; ++i) {
+        float z = logits[i] * inv_t;
+        float e = isfinite(z) ? expf(z - max_z) : 0.0f;
+        probs[i] = e;
+        sum += (double)e;
+    }
+    if (sum <= 0.0) {
+        memset(probs, 0, (size_t)V * sizeof(float));
+        probs[argmax_logits(logits, V)] = 1.0f;
+        return 0;
+    }
+    const double inv_sum = 1.0 / sum;
+    for (uint32_t i = 0U; i < V; ++i) {
+        probs[i] = (float)((double)probs[i] * inv_sum);
+    }
+
+    const bool need_topk = (sp->top_k > 0) && ((uint32_t)sp->top_k < V);
+    const bool need_topp = (sp->top_p > 0.0f) && (sp->top_p < 1.0f);
+    if (!need_topk && !need_topp) return 0;
+
+    if (ensure_stochastic_bufs(ctx, true) != 0) return -1;
+    sc_prob_item_t *cand = ctx->cand_buf;
+    uint32_t nc = 0U;
+
+    /* Fast sparse collection for large vocabularies; falls back to full scan if needed */
+    if (V > 2048U) {
+        double csum = 0.0;
+        for (uint32_t i = 0U; i < V; ++i) {
+            if (probs[i] > 1e-8f) {
+                cand[nc].p  = probs[i];
+                cand[nc].id = i;
+                csum += (double)probs[i];
+                nc++;
+            }
+        }
+        bool ok = (nc > 0U)
+               && (!need_topk || nc >= (uint32_t)sp->top_k)
+               && (!need_topp || csum >= (double)sp->top_p);
+        if (!ok) nc = 0U;
+    }
+    if (nc == 0U) {
+        for (uint32_t i = 0U; i < V; ++i) {
+            cand[i].p  = probs[i];
+            cand[i].id = i;
+        }
+        nc = V;
+    }
+
+    qsort(cand, nc, sizeof(sc_prob_item_t), cmp_prob_desc);
+
+    if (need_topk && (uint32_t)sp->top_k < nc) {
+        nc = (uint32_t)sp->top_k;
+    }
+    if (need_topp) {
+        double cum = 0.0;
+        uint32_t keep = 0U;
+        for (uint32_t i = 0U; i < nc; ++i) {
+            cum += (double)cand[i].p;
+            keep = i + 1U;
+            if (cum >= (double)sp->top_p) break;
+        }
+        if (keep < 1U) keep = 1U;
+        nc = keep;
+    }
+
+    memset(probs, 0, (size_t)V * sizeof(float));
+    double kept_sum = 0.0;
+    for (uint32_t i = 0U; i < nc; ++i) kept_sum += (double)cand[i].p;
+    if (kept_sum <= 0.0) {
+        probs[cand[0].id] = 1.0f;
+    } else {
+        const double inv_kept = 1.0 / kept_sum;
+        for (uint32_t i = 0U; i < nc; ++i) {
+            probs[cand[i].id] = (float)((double)cand[i].p * inv_kept);
+        }
+    }
+    return 0;
+}
+
+static int32_t sample_from_probs(sc_spec_ctx_t *ctx, const float *probs) {
+    const uint32_t V = ctx->be.vocab_size;
+    const double   u = rng_uniform01(&ctx->rng);
+    double cdf = 0.0;
+    int32_t last_nz = 0;
+    for (uint32_t i = 0U; i < V; ++i) {
+        if (probs[i] > 0.0f) {
+            last_nz = (int32_t)i;
+            cdf += (double)probs[i];
+            if (u < cdf) return (int32_t)i;
+        }
+    }
+    return last_nz;
+}
+
+/* ---- Public API ---- */
+
+sc_spec_config_t sc_spec_default_config(void) {
+    sc_spec_config_t c;
+    memset(&c, 0, sizeof(c));
+    c.max_draft_k          = 3U;
+    c.adaptive_k           = true;
+    c.enable_prompt_lookup = true;
+    c.pld_window           = 4096U;
+    c.ema_alpha            = 0.2f;
+    c.rng_seed             = 0x5C081A2026ULL;
+    return c;
+}
+
+int sc_spec_create(
+    sc_spec_ctx_t           **out_ctx,
+    const sc_spec_backend_t  *backend,
+    const sc_spec_config_t   *cfg
+) {
+    if (!out_ctx || !backend || !backend->forward_batch || backend->vocab_size == 0U) {
+        return -1;
+    }
+    *out_ctx = NULL;
+
+    sc_spec_ctx_t *ctx = (sc_spec_ctx_t *)calloc(1U, sizeof(sc_spec_ctx_t));
+    if (!ctx) return -2;
+
+    ctx->be  = *backend;
+    ctx->cfg = cfg ? *cfg : sc_spec_default_config();
+    if (ctx->cfg.max_draft_k > SC_MTP_MAX_K) ctx->cfg.max_draft_k = SC_MTP_MAX_K;
+    if (ctx->cfg.pld_window == 0U)           ctx->cfg.pld_window  = 4096U;
+    if (ctx->cfg.ema_alpha <= 0.0f || ctx->cfg.ema_alpha > 1.0f) ctx->cfg.ema_alpha = 0.2f;
+    ctx->rng = ctx->cfg.rng_seed ? ctx->cfg.rng_seed : 0x5C081A2026ULL;
+
+    if (ctx->cfg.max_draft_k == 0U) {
+        ctx->cur_k = 0U;
+    } else if (ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 2U) {
+        ctx->cur_k = 2U;
+    } else {
+        ctx->cur_k = ctx->cfg.max_draft_k;
+    }
+    ctx->ema_accept = 0.6f;
+
+    const size_t max_batch = (size_t)(1U + SC_MTP_MAX_K);
+    ctx->logits_all   = (float *)malloc(max_batch * (size_t)ctx->be.vocab_size * sizeof(float));
+    ctx->draft_logits = (float *)malloc((size_t)ctx->be.vocab_size * sizeof(float));
+    if (!ctx->logits_all || !ctx->draft_logits) {
+        sc_spec_free(ctx);
+        return -3;
+    }
+
+    if (ctx->be.h_dim > 0U) {
+        ctx->last_h   = (float *)calloc((size_t)ctx->be.h_dim, sizeof(float));
+        ctx->h_all    = (float *)malloc(max_batch * (size_t)ctx->be.h_dim * sizeof(float));
+        ctx->h_mtp[0] = (float *)malloc((size_t)ctx->be.h_dim * sizeof(float));
+        ctx->h_mtp[1] = (float *)malloc((size_t)ctx->be.h_dim * sizeof(float));
+        if (!ctx->last_h || !ctx->h_all || !ctx->h_mtp[0] || !ctx->h_mtp[1]) {
+            sc_spec_free(ctx);
+            return -4;
+        }
+    }
+
+    *out_ctx = ctx;
+    return 0;
+}
+
+void sc_spec_free(sc_spec_ctx_t *ctx) {
+    if (!ctx) return;
+    free(ctx->hist);
+    free(ctx->last_h);
+    free(ctx->h_all);
+    free(ctx->h_mtp[0]);
+    free(ctx->h_mtp[1]);
+    free(ctx->logits_all);
+    free(ctx->draft_logits);
+    free(ctx->draft_probs);
+    free(ctx->target_probs);
+    free(ctx->resid_probs);
+    free(ctx->cand_buf);
+    free(ctx);
+}
+
+void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
+    if (!ctx) return;
+    ctx->total_steps    = 0ULL;
+    ctx->total_emitted  = 0ULL;
+    ctx->total_drafted  = 0ULL;
+    ctx->total_accepted = 0ULL;
+    ctx->mtp_drafted    = 0ULL;
+    ctx->mtp_accepted   = 0ULL;
+    ctx->pld_drafted    = 0ULL;
+    ctx->pld_accepted   = 0ULL;
+    ctx->ema_accept     = 0.6f;
+    if (ctx->cfg.max_draft_k == 0U) {
+        ctx->cur_k = 0U;
+    } else if (ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 2U) {
+        ctx->cur_k = 2U;
+    } else {
+        ctx->cur_k = ctx->cfg.max_draft_k;
+    }
+}
+
+int sc_spec_reset(
+    sc_spec_ctx_t *ctx,
+    const int32_t *prompt_tokens,
+    size_t         n_prompt,
+    uint32_t       start_pos,
+    const float   *last_h_nextn
+) {
+    if (!ctx) return -1;
+    ctx->hist_len = 0U;
+    if (prompt_tokens && n_prompt > 0U) {
+        if (hist_reserve(ctx, n_prompt) != 0) return -2;
+        memcpy(ctx->hist, prompt_tokens, n_prompt * sizeof(int32_t));
+        ctx->hist_len = n_prompt;
+    }
+    ctx->pos = start_pos;
+    if (last_h_nextn && ctx->last_h && ctx->be.h_dim > 0U) {
+        memcpy(ctx->last_h, last_h_nextn, (size_t)ctx->be.h_dim * sizeof(float));
+        ctx->has_last_h = true;
+    } else {
+        ctx->has_last_h = false;
+    }
+    sc_spec_reset_stats(ctx);
+    return 0;
+}
+
+void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
+    if (!ctx || !out_stats) return;
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->total_steps    = ctx->total_steps;
+    out_stats->total_emitted  = ctx->total_emitted;
+    out_stats->total_drafted  = ctx->total_drafted;
+    out_stats->total_accepted = ctx->total_accepted;
+    out_stats->mtp_drafted    = ctx->mtp_drafted;
+    out_stats->mtp_accepted   = ctx->mtp_accepted;
+    out_stats->pld_drafted    = ctx->pld_drafted;
+    out_stats->pld_accepted   = ctx->pld_accepted;
+    out_stats->current_k      = ctx->cur_k;
+    out_stats->ema_accept_rate = ctx->ema_accept;
+    out_stats->mtp_accept_rate = ctx->mtp_drafted
+        ? (double)ctx->mtp_accepted / (double)ctx->mtp_drafted : 0.0;
+    out_stats->pld_accept_rate = ctx->pld_drafted
+        ? (double)ctx->pld_accepted / (double)ctx->pld_drafted : 0.0;
+    out_stats->overall_accept_rate = ctx->total_drafted
+        ? (double)ctx->total_accepted / (double)ctx->total_drafted : 0.0;
+    out_stats->avg_tokens_per_step = ctx->total_steps
+        ? (double)ctx->total_emitted / (double)ctx->total_steps : 0.0;
+}
+
+uint32_t sc_spec_pos(const sc_spec_ctx_t *ctx) {
+    return ctx ? ctx->pos : 0U;
+}
+
+int32_t sc_spec_sample_logits(
+    sc_spec_ctx_t                 *ctx,
+    const float                   *logits,
+    const sc_spec_sample_params_t *sp
+) {
+    if (!ctx || !logits) return 0;
+    if (!sp || sp->temperature <= 0.0f) {
+        return argmax_logits(logits, ctx->be.vocab_size);
+    }
+    if (ensure_stochastic_bufs(ctx, false) != 0) {
+        return argmax_logits(logits, ctx->be.vocab_size);
+    }
+    if (logits_to_probs(ctx, logits, sp, ctx->target_probs) != 0) {
+        return argmax_logits(logits, ctx->be.vocab_size);
+    }
+    return sample_from_probs(ctx, ctx->target_probs);
+}
+
+uint32_t sc_spec_prompt_lookup(
+    const int32_t *history,
+    size_t         hist_len,
+    uint32_t       window,
+    uint32_t       max_k,
+    int32_t       *out_draft
+) {
+    if (!history || !out_draft || max_k == 0U || hist_len < 3U) return 0U;
+    if (max_k > SC_MTP_MAX_K) max_k = SC_MTP_MAX_K;
+
+    for (uint32_t n = 4U; n >= 2U; --n) {
+        if (hist_len < (size_t)n + 1U) continue;
+        const size_t max_start = hist_len - (size_t)n - 1U;
+        const size_t min_start = (window > 0U && hist_len > (size_t)window)
+                               ? (hist_len - (size_t)window) : 0U;
+        if (min_start > max_start) continue;
+
+        const int32_t *suf  = history + (hist_len - (size_t)n);
+        const int32_t  last = suf[n - 1U];
+
+        for (size_t s = max_start + 1U; s-- > min_start; ) {
+            if (history[s + (size_t)(n - 1U)] != last) continue;
+            bool match = true;
+            for (uint32_t j = 0U; j + 1U < n; ++j) {
+                if (history[s + (size_t)j] != suf[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                const size_t   cont  = s + (size_t)n;
+                const size_t   avail = hist_len - cont;
+                const uint32_t take  = (avail < (size_t)max_k) ? (uint32_t)avail : max_k;
+                for (uint32_t j = 0U; j < take; ++j) {
+                    out_draft[j] = history[cont + (size_t)j];
+                }
+                return take;
+            }
+        }
+    }
+    return 0U;
+}
+
+int sc_spec_step(
+    sc_spec_ctx_t                 *ctx,
+    int32_t                        cur_tok,
+    const sc_spec_sample_params_t *sp,
+    int32_t                       *out_tokens,
+    sc_spec_step_info_t           *out_info
+) {
+    if (!ctx || !out_tokens) return -1;
+
+    const bool greedy = (!sp || sp->temperature <= 0.0f);
+    const uint32_t V  = ctx->be.vocab_size;
+
+    if (!greedy && ensure_stochastic_bufs(ctx, false) != 0) return -2;
+    if (hist_push(ctx, cur_tok) != 0) return -2;
+
+    const uint32_t pre_pos = ctx->pos;
+    int32_t batch[1U + SC_MTP_MAX_K];
+    batch[0] = cur_tok;
+
+    uint32_t          k_drafted    = 0U;
+    sc_draft_source_t draft_source = SC_DRAFT_NONE;
+
+    /* Snapshot clean pre-step state before drafting/verifying whenever drafting is enabled */
+    const bool may_draft = (ctx->cfg.max_draft_k > 0U) &&
+                           (ctx->cfg.enable_prompt_lookup || (ctx->be.mtp_step != NULL));
+    if (may_draft && ctx->be.state_capture) {
+        int crc = ctx->be.state_capture(ctx->be.ctx, ctx->be.snap);
+        if (crc != 0) return crc;
+    }
+
+    /* 1. Phase 6 Prompt-Lookup N-gram draft (0 GPU cost, tries n=4,3,2) */
+    if (ctx->cfg.max_draft_k > 0U && ctx->cfg.enable_prompt_lookup) {
+        k_drafted = sc_spec_prompt_lookup(
+            ctx->hist, ctx->hist_len, ctx->cfg.pld_window,
+            ctx->cfg.max_draft_k, batch + 1U
+        );
+        if (k_drafted > 0U) {
+            draft_source = SC_DRAFT_PLD;
+        }
+    }
+
+    /* 2. Phase 5 Iterative 1-layer MTP draft fallback */
+    if (k_drafted == 0U && ctx->cur_k > 0U && ctx->be.mtp_step &&
+        (ctx->be.h_dim == 0U || ctx->has_last_h)) {
+        const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
+        int32_t d_in = cur_tok;
+        for (uint32_t j = 0U; j < ctx->cur_k; ++j) {
+            float *h_out = (ctx->be.h_dim > 0U) ? ctx->h_mtp[j & 1U] : NULL;
+            int mrc = ctx->be.mtp_step(ctx->be.ctx, d_in, h_in, ctx->draft_logits, h_out);
+            if (mrc != 0) break;
+
+            int32_t d_tok;
+            if (greedy) {
+                d_tok = argmax_logits(ctx->draft_logits, V);
+            } else {
+                float *q_buf = ctx->draft_probs + (size_t)j * (size_t)V;
+                if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf) != 0) return -3;
+                d_tok = sample_from_probs(ctx, q_buf);
+            }
+            batch[1U + j] = d_tok;
+            d_in = d_tok;
+            h_in = h_out;
+            k_drafted++;
+        }
+        if (k_drafted > 0U) {
+            draft_source = SC_DRAFT_MTP;
+        }
+    }
+
+    /* 3. Batched target verification: [cur_tok, draft_0, ..., draft_{k-1}] in ONE call */
+    const uint32_t n_batch = 1U + k_drafted;
+    int frc = ctx->be.forward_batch(
+        ctx->be.ctx, batch, n_batch,
+        ctx->logits_all,
+        (ctx->be.h_dim > 0U) ? ctx->h_all : NULL
+    );
+    if (frc != 0) return frc;
+
+    /* 4. Exact lossless verification (greedy or stochastic rejection sampling) */
+    uint32_t accepted = 0U;
+    int32_t  next_tok = 0;
+
+    if (greedy) {
+        for (uint32_t i = 0U; i < k_drafted; ++i) {
+            const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
+            int32_t t_tok = argmax_logits(t_logits, V);
+            if (t_tok == batch[1U + i]) {
+                out_tokens[accepted++] = t_tok;
+            } else {
+                next_tok = t_tok;
+                goto verify_done;
+            }
+        }
+        /* All k drafts accepted -> emit bonus token from logits_all[k] */
+        next_tok = argmax_logits(ctx->logits_all + (size_t)k_drafted * (size_t)V, V);
+    } else {
+        for (uint32_t i = 0U; i < k_drafted; ++i) {
+            const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
+            if (logits_to_probs(ctx, t_logits, sp, ctx->target_probs) != 0) return -4;
+
+            const int32_t d   = batch[1U + i];
+            const bool    d_ok = (d >= 0) && ((uint32_t)d < V);
+            const double  p_d = d_ok ? (double)ctx->target_probs[d] : 0.0;
+            const double  u   = rng_uniform01(&ctx->rng);
+
+            if (draft_source == SC_DRAFT_PLD) {
+                /* Point-mass draft Q(d)=1: accept w.p. P(d); else residual P(x)/(1-P(d)) for x!=d */
+                if (d_ok && u < p_d) {
+                    out_tokens[accepted++] = d;
+                } else {
+                    double sum_r = 0.0;
+                    for (uint32_t v = 0U; v < V; ++v) {
+                        float rv = (d_ok && v == (uint32_t)d) ? 0.0f : ctx->target_probs[v];
+                        ctx->resid_probs[v] = rv;
+                        sum_r += (double)rv;
+                    }
+                    if (sum_r > 1e-12) {
+                        const double inv_r = 1.0 / sum_r;
+                        for (uint32_t v = 0U; v < V; ++v) {
+                            ctx->resid_probs[v] = (float)((double)ctx->resid_probs[v] * inv_r);
+                        }
+                        next_tok = sample_from_probs(ctx, ctx->resid_probs);
+                    } else {
+                        next_tok = sample_from_probs(ctx, ctx->target_probs);
+                    }
+                    goto verify_done;
+                }
+            } else {
+                /* General MTP draft Q: accept w.p. min(1, P(d)/Q(d)); else norm(max(0, P - Q)) */
+                const float *q_buf = ctx->draft_probs + (size_t)i * (size_t)V;
+                const double q_d   = (double)q_buf[d];
+                if (q_d > 0.0 && (u * q_d < p_d)) {
+                    out_tokens[accepted++] = d;
+                } else {
+                    double sum_r = 0.0;
+                    for (uint32_t v = 0U; v < V; ++v) {
+                        float diff = ctx->target_probs[v] - q_buf[v];
+                        float rv   = (diff > 0.0f) ? diff : 0.0f;
+                        ctx->resid_probs[v] = rv;
+                        sum_r += (double)rv;
+                    }
+                    if (sum_r > 1e-12) {
+                        const double inv_r = 1.0 / sum_r;
+                        for (uint32_t v = 0U; v < V; ++v) {
+                            ctx->resid_probs[v] = (float)((double)ctx->resid_probs[v] * inv_r);
+                        }
+                        next_tok = sample_from_probs(ctx, ctx->resid_probs);
+                    } else {
+                        next_tok = sample_from_probs(ctx, ctx->target_probs);
+                    }
+                    goto verify_done;
+                }
+            }
+        }
+        /* All k drafts accepted -> sample bonus token from logits_all[k] */
+        if (logits_to_probs(ctx, ctx->logits_all + (size_t)k_drafted * (size_t)V, sp, ctx->target_probs) != 0) {
+            return -4;
+        }
+        next_tok = sample_from_probs(ctx, ctx->target_probs);
+    }
+
+verify_done:
+    out_tokens[accepted] = next_tok;
+    const uint32_t n_emitted = accepted + 1U;
+    const uint32_t new_pos   = pre_pos + n_emitted;
+
+    /* Save verified trunk hidden state from last accepted position BEFORE any rollback */
+    if (ctx->be.h_dim > 0U) {
+        memcpy(ctx->last_h, ctx->h_all + (size_t)accepted * (size_t)ctx->be.h_dim,
+               (size_t)ctx->be.h_dim * sizeof(float));
+        ctx->has_last_h = true;
+    }
+
+    /* 5. Exact state rollback whenever any draft was rejected (accepted < k_drafted) */
+    if (accepted < k_drafted) {
+        int trc = ctx->be.state_truncate
+                ? ctx->be.state_truncate(ctx->be.ctx, new_pos)
+                : SC_SPEC_NEED_REPLAY;
+        if (trc < 0) return trc;
+        if (trc == SC_SPEC_NEED_REPLAY) {
+            if (!ctx->be.state_restore) return -6;
+            int rrc = ctx->be.state_restore(ctx->be.ctx, ctx->be.snap);
+            if (rrc != 0) return rrc;
+            int rep_rc = ctx->be.forward_batch(ctx->be.ctx, batch, n_emitted, NULL, NULL);
+            if (rep_rc != 0) return rep_rc;
+        }
+    }
+
+    ctx->pos = new_pos;
+
+    /* Append accepted drafts to history (next_tok will be appended on the next step as cur_tok) */
+    for (uint32_t i = 0U; i < accepted; ++i) {
+        if (hist_push(ctx, out_tokens[i]) != 0) return -2;
+    }
+
+    /* 6. Update telemetry & adaptive K controller */
+    ctx->total_steps++;
+    ctx->total_emitted  += (uint64_t)n_emitted;
+    ctx->total_drafted  += (uint64_t)k_drafted;
+    ctx->total_accepted += (uint64_t)accepted;
+    if (draft_source == SC_DRAFT_MTP) {
+        ctx->mtp_drafted  += (uint64_t)k_drafted;
+        ctx->mtp_accepted += (uint64_t)accepted;
+    } else if (draft_source == SC_DRAFT_PLD) {
+        ctx->pld_drafted  += (uint64_t)k_drafted;
+        ctx->pld_accepted += (uint64_t)accepted;
+    }
+
+    if (ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 1U && k_drafted > 0U) {
+        const float rate = (float)accepted / (float)k_drafted;
+        ctx->ema_accept  = (1.0f - ctx->cfg.ema_alpha) * ctx->ema_accept + ctx->cfg.ema_alpha * rate;
+        if (ctx->ema_accept > 0.78f && ctx->cur_k < ctx->cfg.max_draft_k) {
+            ctx->cur_k++;
+        } else if (ctx->ema_accept < 0.35f && ctx->cur_k > 1U) {
+            ctx->cur_k--;
+        }
+    }
+
+    if (out_info) {
+        out_info->draft_source = draft_source;
+        out_info->k_drafted    = k_drafted;
+        out_info->k_accepted   = accepted;
+        out_info->n_emitted    = n_emitted;
+        out_info->new_pos      = new_pos;
+    }
+    return (int)n_emitted;
+}

@@ -1,0 +1,1012 @@
+#include "scoria_cpu_ref.h"
+#include "scoria_mtp.h"
+#include "scoria_quant.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_fails = 0;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "[FAIL %s:%d] ", __FILE__, __LINE__); \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n"); \
+        g_fails++; \
+    } \
+} while (0)
+
+static uint32_t g_rng = 0x9E3779B9U;
+static uint32_t rng_u32(void) {
+    uint32_t x = g_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_rng = x;
+    return x;
+}
+
+static float rng_f32(float lo, float hi) {
+    return lo + (hi - lo) * ((float)(rng_u32() & 0x00FFFFFFU) / (float)0x01000000U);
+}
+
+/* ============================================================================
+ * Test 1: Phase 6 Prompt-Lookup N-gram Standalone Tests
+ * ========================================================================== */
+static void test_prompt_lookup_unit(void) {
+    /* 1. Longest n=4 match beats earlier n=3 match; most recent match wins */
+    const int32_t hist1[] = {
+        10, 20, 30, 40, 99, 98, 97,          /* older 4-gram -> 99, 98, 97 */
+        10, 20, 30, 40, 50, 60, 70, 80,      /* newer 4-gram -> 50, 60, 70, 80 */
+        1,  2,  3,
+        10, 20, 30, 40                       /* query suffix */
+    };
+    int32_t draft[SC_MTP_MAX_K] = {0};
+    uint32_t k = sc_spec_prompt_lookup(hist1, sizeof(hist1)/sizeof(hist1[0]), 4096U, 4U, draft);
+    CHECK(k == 4U && draft[0] == 50 && draft[1] == 60 && draft[2] == 70 && draft[3] == 80,
+          "PLD recent 4-gram mismatch: k=%u [%d,%d,%d,%d]", k, draft[0], draft[1], draft[2], draft[3]);
+
+    /* 2. Overlap continuation on periodic pattern [A,B,C,D,A,B,C] -> [D,A,B] */
+    const int32_t hist2[] = { 1, 2, 3, 4, 1, 2, 3 };
+    k = sc_spec_prompt_lookup(hist2, 7U, 4096U, 3U, draft);
+    CHECK(k == 3U && draft[0] == 4 && draft[1] == 1 && draft[2] == 2,
+          "PLD periodic overlap mismatch: k=%u [%d,%d,%d]", k, draft[0], draft[1], draft[2]);
+
+    /* 3. Bigram fallback when 4-gram and 3-gram absent */
+    const int32_t hist3[] = { 7, 8, 9, 42, 43, 1, 2, 3, 8, 9 };
+    k = sc_spec_prompt_lookup(hist3, 10U, 4096U, 5U, draft);
+    CHECK(k == 5U && draft[0] == 42 && draft[1] == 43, "PLD bigram fallback failed: k=%u d0=%d", k, draft[0]);
+
+    /* 4. Window clamp skips matches outside window */
+    k = sc_spec_prompt_lookup(hist3, 10U, 6U, 5U, draft);
+    CHECK(k == 0U, "PLD window clamp should return 0, got %u", k);
+
+    /* 5. No match */
+    const int32_t hist4[] = { 1, 2, 3, 4, 5, 6 };
+    k = sc_spec_prompt_lookup(hist4, 6U, 4096U, 3U, draft);
+    CHECK(k == 0U, "PLD unique history should return 0, got %u", k);
+
+    printf("PASS: Prompt-Lookup N-gram (4/3/2 priority, recency, overlap, window)\n");
+}
+
+/* ============================================================================
+ * Test 2: Mock Stateful Recurrent (DeltaNet + Conv1D + PLE) + KV Model
+ *   - Verifies 100% lossless greedy equivalence (K=1,2,3,5, adaptive_k, PLD)
+ *   - Verifies forced rejection at EVERY position 0..K with 0.0e+00 state diff
+ *   - Verifies BOTH direct state_truncate(0) AND SC_SPEC_NEED_REPLAY paths!
+ * ========================================================================== */
+
+#define MOCK_VOCAB    32U
+#define MOCK_DIM      16U
+#define MOCK_MAX_POS  96U
+
+typedef struct {
+    uint32_t pos;
+    uint32_t mtp_pos;
+    float    kv[MOCK_MAX_POS][MOCK_DIM];
+    float    deltanet[MOCK_DIM];
+    float    conv_hist[3][MOCK_DIM];
+    int32_t  ple_prev[2];
+    float    mtp_kv[MOCK_MAX_POS][MOCK_DIM];
+} mock_state_t;
+
+typedef struct {
+    mock_state_t  st;
+    mock_state_t *ckpt;                   /* heap-allocated [MOCK_MAX_POS + 1U] */
+    bool          use_replay_mode;        /* if true, state_truncate returns SC_SPEC_NEED_REPLAY */
+    int           mtp_mode;               /* 0=normal (~70% acc), 1=perfect, 2=adversarial, 3=force_reject_at */
+    int           force_reject_idx;       /* for mtp_mode == 3 */
+    uint32_t      mtp_draft_step;
+    uint32_t      mtp_calls;
+    uint32_t      fwd_calls;
+} mock_model_t;
+
+static mock_model_t *mock_create(void) {
+    mock_model_t *m = (mock_model_t *)calloc(1U, sizeof(mock_model_t));
+    m->ckpt = (mock_state_t *)calloc(MOCK_MAX_POS + 1U, sizeof(mock_state_t));
+    return m;
+}
+
+static void mock_destroy(mock_model_t *m) {
+    if (!m) return;
+    free(m->ckpt);
+    free(m);
+}
+
+static void mock_reset(mock_model_t *m) {
+    memset(&m->st, 0, sizeof(m->st));
+    m->st.ple_prev[0] = -1;
+    m->st.ple_prev[1] = -1;
+    if (m->ckpt) m->ckpt[0] = m->st;
+    m->mtp_draft_step = 0U;
+    m->mtp_calls = 0U;
+    m->fwd_calls = 0U;
+}
+
+static void mock_step_one(mock_model_t *m, int32_t tok, float *out_logits, float *out_h) {
+    mock_state_t *s = &m->st;
+    const uint32_t p = s->pos;
+    float x[MOCK_DIM];
+    for (uint32_t d = 0; d < MOCK_DIM; ++d) {
+        float emb = sinf((float)(tok + 1) * (0.37f * (float)(d + 1)) + 0.13f * (float)(p + 1));
+        /* Mix PLE prev tokens, Conv1D ring, DeltaNet recurrent state, and KV attention */
+        float ple = 0.08f * cosf((float)(s->ple_prev[0] + 2) * (float)(d + 1) + (float)(s->ple_prev[1] + 3));
+        float conv = 0.5f * emb + 0.25f * s->conv_hist[0][d] + 0.15f * s->conv_hist[1][d] + 0.1f * s->conv_hist[2][d];
+        s->conv_hist[2][d] = s->conv_hist[1][d];
+        s->conv_hist[1][d] = s->conv_hist[0][d];
+        s->conv_hist[0][d] = emb;
+
+        /* Non-invertible nonlinear DeltaNet recurrence */
+        float decay = 0.85f + 0.1f * sinf(conv);
+        s->deltanet[d] = decay * s->deltanet[d] + (1.0f - decay) * tanhf(conv + ple);
+
+        /* KV cache append & simple attention read */
+        s->kv[p][d] = s->deltanet[d];
+        float att = 0.0f;
+        uint32_t w0 = (p > 8U) ? (p - 8U) : 0U;
+        for (uint32_t q = w0; q <= p; ++q) att += s->kv[q][d];
+        att /= (float)(p - w0 + 1U);
+        x[d] = s->deltanet[d] + 0.35f * att;
+    }
+    s->ple_prev[1] = s->ple_prev[0];
+    s->ple_prev[0] = tok;
+    s->pos = p + 1U;
+    if (m->ckpt && s->pos <= MOCK_MAX_POS) m->ckpt[s->pos] = *s;
+
+    if (out_h) memcpy(out_h, x, sizeof(x));
+    if (out_logits) {
+        for (uint32_t v = 0; v < MOCK_VOCAB; ++v) {
+            float acc = 0.0f;
+            for (uint32_t d = 0; d < MOCK_DIM; ++d) {
+                acc += x[d] * cosf((float)(v + 1) * 0.41f + (float)(d + 1) * 0.29f);
+            }
+            out_logits[v] = acc;
+        }
+    }
+}
+
+static int mock_forward_batch(void *ctx, const int32_t *tokens, uint32_t n, float *out_logits, float *out_h) {
+    mock_model_t *m = (mock_model_t *)ctx;
+    m->fwd_calls++;
+    m->mtp_draft_step = 0U;
+    for (uint32_t i = 0; i < n; ++i) {
+        mock_step_one(m, tokens[i],
+                      out_logits ? (out_logits + (size_t)i * MOCK_VOCAB) : NULL,
+                      out_h      ? (out_h      + (size_t)i * MOCK_DIM)   : NULL);
+    }
+    return 0;
+}
+
+/* Oracle peek helper used ONLY by mock_mtp_step to simulate perfect/partial/forced-reject MTP draft */
+static int32_t mock_peek_true_next(const mock_state_t *st_in, int32_t tok, mock_state_t *st_out) {
+    mock_model_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.st = *st_in;
+    float logits[MOCK_VOCAB];
+    mock_step_one(&tmp, tok, logits, NULL);
+    int32_t best = 0;
+    for (uint32_t v = 1; v < MOCK_VOCAB; ++v) {
+        if (logits[v] > logits[best]) best = (int32_t)v;
+    }
+    if (st_out) *st_out = tmp.st;
+    return best;
+}
+
+static int mock_mtp_step(void *ctx, int32_t tok, const float *h_in, float *out_logits, float *out_h_out) {
+    mock_model_t *m = (mock_model_t *)ctx;
+    m->mtp_calls++;
+    /* Mutate MTP KV cache to verify rollback also cleans MTP KV! */
+    if (m->st.mtp_pos < MOCK_MAX_POS) {
+        for (uint32_t d = 0; d < MOCK_DIM; ++d) {
+            m->st.mtp_kv[m->st.mtp_pos][d] = (h_in ? h_in[d] : 0.0f) + 0.01f * (float)tok;
+        }
+        m->st.mtp_pos++;
+    }
+
+    int32_t target = 0;
+    if (m->mtp_mode == 1 || m->mtp_mode == 3) {
+        /* Peek exact greedy chain from current state for deterministic acceptance/rejection testing */
+        static mock_state_t chain_st;
+        if (m->mtp_draft_step == 0U) chain_st = m->st;
+        target = mock_peek_true_next(&chain_st, tok, &chain_st);
+        if (m->mtp_mode == 3 && (int)m->mtp_draft_step == m->force_reject_idx) {
+            target = (target + 7) % (int32_t)MOCK_VOCAB; /* deliberately wrong at force_reject_idx! */
+        }
+    } else if (m->mtp_mode == 2) {
+        /* Adversarial wrong draft (always disagrees) */
+        target = (mock_peek_true_next(&m->st, tok, NULL) + 13) % (int32_t)MOCK_VOCAB;
+    } else {
+        /* Realistic imperfect draft: roughly correlates with h_in + tok */
+        for (uint32_t v = 0; v < MOCK_VOCAB; ++v) {
+            float acc = 0.0f;
+            for (uint32_t d = 0; d < MOCK_DIM; ++d) {
+                float hv = h_in ? h_in[d] : 0.0f;
+                acc += (hv + 0.25f * sinf((float)(tok + 1) * (float)(d + 1)))
+                     * cosf((float)(v + 1) * 0.41f + (float)(d + 1) * 0.29f);
+            }
+            out_logits[v] = acc;
+        }
+        if (out_h_out) {
+            for (uint32_t d = 0; d < MOCK_DIM; ++d) {
+                out_h_out[d] = (h_in ? 0.7f * h_in[d] : 0.0f) + 0.3f * sinf((float)(tok + 1) * (float)(d + 1));
+            }
+        }
+        m->mtp_draft_step++;
+        return 0;
+    }
+
+    for (uint32_t v = 0; v < MOCK_VOCAB; ++v) {
+        out_logits[v] = ((int32_t)v == target) ? 5.0f : -1.0f;
+    }
+    if (out_h_out && h_in) memcpy(out_h_out, h_in, MOCK_DIM * sizeof(float));
+    m->mtp_draft_step++;
+    return 0;
+}
+
+static int mock_state_capture(void *ctx, void *snap) {
+    mock_model_t *m = (mock_model_t *)ctx;
+    *(mock_state_t *)snap = m->st;
+    return 0;
+}
+
+static int mock_state_restore(void *ctx, void *snap) {
+    mock_model_t *m = (mock_model_t *)ctx;
+    m->st = *(const mock_state_t *)snap;
+    return 0;
+}
+
+static int mock_state_truncate(void *ctx, uint32_t new_pos) {
+    mock_model_t *m = (mock_model_t *)ctx;
+    if (m->use_replay_mode) return SC_SPEC_NEED_REPLAY;
+    if (new_pos > MOCK_MAX_POS) return -1;
+    m->st = m->ckpt[new_pos];
+    return 0;
+}
+
+static float state_max_diff(const mock_state_t *a, const mock_state_t *b) {
+    if (a->pos != b->pos) return 999.0f;
+    if (a->ple_prev[0] != b->ple_prev[0] || a->ple_prev[1] != b->ple_prev[1]) return 998.0f;
+    float mx = 0.0f;
+    for (uint32_t d = 0; d < MOCK_DIM; ++d) {
+        float diff = fabsf(a->deltanet[d] - b->deltanet[d]);
+        if (diff > mx) mx = diff;
+        for (int k = 0; k < 3; ++k) {
+            diff = fabsf(a->conv_hist[k][d] - b->conv_hist[k][d]);
+            if (diff > mx) mx = diff;
+        }
+        for (uint32_t p = 0; p < a->pos; ++p) {
+            diff = fabsf(a->kv[p][d] - b->kv[p][d]);
+            if (diff > mx) mx = diff;
+        }
+    }
+    return mx;
+}
+
+static void run_mock_seq(
+    mock_model_t *m,
+    uint32_t      max_k,
+    bool          adaptive,
+    bool          pld,
+    const int32_t *prompt,
+    size_t        n_prompt,
+    size_t        n_gen,
+    int32_t      *out_gen,
+    sc_spec_stats_t *out_stats
+) {
+    mock_reset(m);
+    mock_state_t snap;
+    memset(&snap, 0, sizeof(snap));
+
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.ctx            = m;
+    be.vocab_size     = MOCK_VOCAB;
+    be.h_dim          = MOCK_DIM;
+    be.snap           = &snap;
+    be.forward_batch  = mock_forward_batch;
+    be.mtp_step       = mock_mtp_step;
+    be.state_capture  = mock_state_capture;
+    be.state_restore  = mock_state_restore;
+    be.state_truncate = mock_state_truncate;
+
+    sc_spec_config_t cfg = sc_spec_default_config();
+    cfg.max_draft_k          = max_k;
+    cfg.adaptive_k           = adaptive;
+    cfg.enable_prompt_lookup = pld;
+
+    sc_spec_ctx_t *spec = NULL;
+    CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "sc_spec_create mock failed");
+
+    /* Prefill prompt */
+    float logits[MOCK_VOCAB], h_last[MOCK_DIM];
+    for (size_t i = 0; i < n_prompt; ++i) {
+        mock_step_one(m, prompt[i], (i + 1U == n_prompt) ? logits : NULL, (i + 1U == n_prompt) ? h_last : NULL);
+    }
+
+    CHECK(sc_spec_reset(spec, prompt, n_prompt, (uint32_t)n_prompt, h_last) == 0, "sc_spec_reset failed");
+    sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+
+    size_t produced = 0U;
+    int32_t cur_tok = sc_spec_sample_logits(spec, logits, &sp);
+    out_gen[produced++] = cur_tok;
+
+    while (produced < n_gen) {
+        int32_t emitted[1U + SC_MTP_MAX_K];
+        int n_em = sc_spec_step(spec, cur_tok, &sp, emitted, NULL);
+        CHECK(n_em >= 1 && n_em <= (int)(1U + SC_MTP_MAX_K), "invalid n_em=%d", n_em);
+        for (int j = 0; j < n_em && produced < n_gen; ++j) {
+            out_gen[produced++] = emitted[j];
+        }
+        cur_tok = emitted[n_em - 1];
+    }
+
+    if (out_stats) sc_spec_get_stats(spec, out_stats);
+    sc_spec_free(spec);
+}
+
+static void test_mock_greedy_and_rollback(void) {
+    const int32_t prompt[] = { 3, 7, 11, 15, 3, 7, 11, 15, 2, 9, 14, 21 };
+    const size_t  n_prompt = sizeof(prompt) / sizeof(prompt[0]);
+    const size_t  n_gen    = 40U;
+
+    int32_t base_toks[40];
+    mock_model_t *m_base = mock_create();
+    run_mock_seq(m_base, 0U, false, false, prompt, n_prompt, n_gen, base_toks, NULL);
+    mock_destroy(m_base);
+
+    /* 1. Greedy equivalence for K=1,2,3,5, adaptive_k, PLD, BOTH rollback paths */
+    const struct { uint32_t k; bool adap; bool pld; bool replay; int mode; const char *tag; } cases[] = {
+        {1U, false, false, false, 0, "K=1 direct"},
+        {2U, false, false, false, 0, "K=2 direct"},
+        {3U, false, false, false, 0, "K=3 direct"},
+        {5U, false, false, false, 0, "K=5 direct"},
+        {3U, false, false, true,  0, "K=3 replay"},
+        {5U, false, false, true,  2, "K=5 adversarial replay"},
+        {5U, true,  false, false, 1, "adaptive_k=true perfect (climbs->5)"},
+        {5U, true,  false, true,  2, "adaptive_k=true adversarial (drops->1)"},
+        {5U, false, true,  true,  0, "PLD+MTP replay"}
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        mock_model_t *m = mock_create();
+        m->use_replay_mode = cases[ci].replay;
+        m->mtp_mode        = cases[ci].mode;
+
+        int32_t got[40];
+        sc_spec_stats_t st;
+        run_mock_seq(m, cases[ci].k, cases[ci].adap, cases[ci].pld, prompt, n_prompt, n_gen, got, &st);
+        CHECK(memcmp(got, base_toks, sizeof(base_toks)) == 0, "greedy mismatch in %s!", cases[ci].tag);
+        if (cases[ci].adap && cases[ci].mode == 1) {
+            CHECK(st.current_k == 5U && st.mtp_accept_rate > 0.99,
+                  "adaptive_k perfect should reach K=5 (got K=%u rate=%.2f)", st.current_k, st.mtp_accept_rate);
+        }
+        if (cases[ci].adap && cases[ci].mode == 2) {
+            CHECK(st.current_k == 1U && st.mtp_accept_rate == 0.0,
+                  "adaptive_k adversarial should drop to K=1 (got K=%u rate=%.2f)", st.current_k, st.mtp_accept_rate);
+        }
+        mock_destroy(m);
+    }
+
+    /* 2. Forced rejection at EVERY position 0, 1, 2, 3, 4, 5 + exact 0.0e+00 state rollback check */
+    for (int replay_mode = 0; replay_mode <= 1; ++replay_mode) {
+        for (int rej = 0; rej <= (int)SC_MTP_MAX_K; ++rej) {
+            mock_model_t *m_spec = mock_create();
+            mock_model_t *m_gold = mock_create();
+            m_spec->use_replay_mode  = (replay_mode != 0);
+            m_spec->mtp_mode         = (rej == (int)SC_MTP_MAX_K) ? 1 : 3;
+            m_spec->force_reject_idx = rej;
+
+            mock_reset(m_spec);
+            mock_reset(m_gold);
+
+            float log_s[MOCK_VOCAB], h_s[MOCK_DIM], log_g[MOCK_VOCAB];
+            for (size_t i = 0; i < n_prompt; ++i) {
+                mock_step_one(m_spec, prompt[i], (i + 1U == n_prompt) ? log_s : NULL, (i + 1U == n_prompt) ? h_s : NULL);
+                mock_step_one(m_gold, prompt[i], (i + 1U == n_prompt) ? log_g : NULL, NULL);
+            }
+
+            mock_state_t snap;
+            sc_spec_backend_t be;
+            memset(&be, 0, sizeof(be));
+            be.ctx            = m_spec;
+            be.vocab_size     = MOCK_VOCAB;
+            be.h_dim          = MOCK_DIM;
+            be.snap           = &snap;
+            be.forward_batch  = mock_forward_batch;
+            be.mtp_step       = mock_mtp_step;
+            be.state_capture  = mock_state_capture;
+            be.state_restore  = mock_state_restore;
+            be.state_truncate = mock_state_truncate;
+
+            sc_spec_config_t cfg = sc_spec_default_config();
+            cfg.max_draft_k          = SC_MTP_MAX_K;
+            cfg.adaptive_k           = false;
+            cfg.enable_prompt_lookup = false;
+
+            sc_spec_ctx_t *spec = NULL;
+            CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "create rej test");
+            CHECK(sc_spec_reset(spec, prompt, n_prompt, (uint32_t)n_prompt, h_s) == 0, "reset rej test");
+
+            sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+            int32_t cur = sc_spec_sample_logits(spec, log_s, &sp);
+
+            int32_t emitted[1U + SC_MTP_MAX_K];
+            sc_spec_step_info_t info;
+            int n_em = sc_spec_step(spec, cur, &sp, emitted, &info);
+            CHECK(n_em == rej + 1, "rej=%d (replay=%d): expected n_em=%d, got %d", rej, replay_mode, rej + 1, n_em);
+            CHECK((int)info.k_accepted == rej, "rej=%d: k_accepted=%u", rej, info.k_accepted);
+
+            /* Advance golden K=0 model by the EXACT same 1 + rej accepted tokens (cur + emitted[0..rej-1]) */
+            mock_step_one(m_gold, cur, log_g, NULL);
+            int32_t g_next = sc_spec_sample_logits(spec, log_g, &sp);
+            CHECK(g_next == emitted[0], "rej=%d emitted[0] mismatch", rej);
+            for (int j = 0; j < rej; ++j) {
+                mock_step_one(m_gold, emitted[j], log_g, NULL);
+                g_next = sc_spec_sample_logits(spec, log_g, &sp);
+                CHECK(g_next == emitted[j + 1], "rej=%d emitted[%d] mismatch", rej, j + 1);
+            }
+
+            float sdiff = state_max_diff(&m_spec->st, &m_gold->st);
+            CHECK(sdiff == 0.0f, "rej=%d (replay=%d) state rollback diff=%.3e != 0.0!", rej, replay_mode, sdiff);
+            sc_spec_free(spec);
+            mock_destroy(m_spec);
+            mock_destroy(m_gold);
+        }
+    }
+
+    /* 3. Prompt-Lookup N-gram hit rate test on repetitive coding/JSON history */
+    {
+        mock_model_t *m  = mock_create();
+        mock_model_t *mb = mock_create();
+        m->use_replay_mode = true;
+        m->mtp_mode        = 0;
+
+        int32_t pld_prompt[64];
+        size_t  plen = 0U;
+        for (size_t i = 0; i < n_prompt; ++i) pld_prompt[plen++] = prompt[i];
+        int32_t pld_base[24];
+        run_mock_seq(mb, 0U, false, false, pld_prompt, plen, 24U, pld_base, NULL);
+
+        int32_t edit_prompt[64];
+        size_t elen = 0U;
+        for (size_t i = 0; i < 16U; ++i) edit_prompt[elen++] = pld_base[i];
+        for (size_t i = 0; i < n_prompt; ++i) edit_prompt[elen++] = prompt[i];
+
+        int32_t ref_edit[24], got_edit[24];
+        run_mock_seq(mb, 0U, false, false, edit_prompt, elen, 24U, ref_edit, NULL);
+
+        sc_spec_stats_t st;
+        run_mock_seq(m, 5U, false, true, edit_prompt, elen, 24U, got_edit, &st);
+        CHECK(memcmp(ref_edit, got_edit, sizeof(ref_edit)) == 0, "PLD edit-prompt greedy mismatch!");
+        CHECK(st.pld_drafted > 0ULL, "PLD should fire on repetitive edit prompt!");
+        mock_destroy(m);
+        mock_destroy(mb);
+    }
+
+    printf("PASS: Mock stateful recurrent+KV model (K=1,2,3,5, adaptive_k, PLD, rejection 0..5, rollback diff=0.0e+00)\n");
+}
+
+/* ============================================================================
+ * Test 3: Real cpu_ref Synthetic 4L+PLE+DeltaNet+QSA+MoE+MTP Lossless Test
+ * ========================================================================== */
+
+typedef struct {
+    void **ptrs;
+    size_t n;
+    size_t cap;
+} ptr_list_t;
+
+static void *t_alloc(ptr_list_t *pl, size_t nbytes) {
+    void *p = calloc(1U, nbytes);
+    if (pl->n == pl->cap) {
+        pl->cap = pl->cap ? pl->cap * 2U : 128U;
+        pl->ptrs = (void **)realloc(pl->ptrs, pl->cap * sizeof(void *));
+    }
+    pl->ptrs[pl->n++] = p;
+    return p;
+}
+
+static void t_free_all(ptr_list_t *pl) {
+    for (size_t i = 0; i < pl->n; ++i) free(pl->ptrs[i]);
+    free(pl->ptrs);
+    memset(pl, 0, sizeof(*pl));
+}
+
+static float *t_rand_f32(ptr_list_t *pl, size_t n, float amp) {
+    float *p = (float *)t_alloc(pl, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) p[i] = rng_f32(-amp, amp);
+    return p;
+}
+
+static float *t_ones_f32(ptr_list_t *pl, size_t n) {
+    float *p = (float *)t_alloc(pl, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) p[i] = 1.0f + rng_f32(-0.05f, 0.05f);
+    return p;
+}
+
+static sc_mat_t t_mat_f32(ptr_list_t *pl, uint32_t ne0, uint32_t ne1, float amp) {
+    return (sc_mat_t){ t_rand_f32(pl, (size_t)ne0 * ne1, amp), SC_TYPE_F32, ne0, ne1 };
+}
+
+static sc_mat_t t_mat_q8(ptr_list_t *pl, uint32_t ne0, uint32_t ne1, float amp) {
+    size_t rb = sc_quant_row_bytes(SC_TYPE_Q8_0, ne0);
+    uint8_t *buf = (uint8_t *)t_alloc(pl, rb * ne1);
+    float *tmp = (float *)malloc((size_t)ne0 * sizeof(float));
+    for (uint32_t r = 0; r < ne1; ++r) {
+        for (uint32_t c = 0; c < ne0; ++c) tmp[c] = rng_f32(-amp, amp);
+        sc_quantize_row_q8_0(tmp, (sc_block_q8_0_t *)(buf + (size_t)r * rb), ne0);
+    }
+    free(tmp);
+    return (sc_mat_t){ buf, SC_TYPE_Q8_0, ne0, ne1 };
+}
+
+typedef struct {
+    sc_cpu_ctx_t *cpu;
+    uint32_t      vocab_size;
+    uint32_t      h_dim;
+    int32_t       hist[256];
+    uint32_t      pos;
+    uint32_t      mtp_pos;
+} cpu_adapter_t;
+
+static int cpu_ad_forward_batch(void *ctx, const int32_t *tokens, uint32_t n, float *out_logits, float *out_h) {
+    cpu_adapter_t *a = (cpu_adapter_t *)ctx;
+    for (uint32_t i = 0; i < n; ++i) {
+        a->hist[a->pos] = tokens[i];
+        int rc = sc_cpu_forward_token(
+            a->cpu, tokens[i], a->pos,
+            out_logits != NULL,
+            out_logits ? (out_logits + (size_t)i * a->vocab_size) : NULL,
+            out_h      ? (out_h      + (size_t)i * a->h_dim)      : NULL
+        );
+        if (rc != 0) return rc;
+        a->pos++;
+    }
+    return 0;
+}
+
+static int cpu_ad_mtp_step(void *ctx, int32_t token, const float *h_in, float *out_logits, float *out_h_out) {
+    cpu_adapter_t *a = (cpu_adapter_t *)ctx;
+    int rc = sc_cpu_forward_mtp(a->cpu, token, h_in, a->mtp_pos, true, out_logits, out_h_out);
+    if (rc == 0) a->mtp_pos++;
+    return rc;
+}
+
+static int cpu_ad_state_truncate(void *ctx, uint32_t new_pos) {
+    cpu_adapter_t *a = (cpu_adapter_t *)ctx;
+    sc_cpu_reset_state(a->cpu);
+    for (uint32_t p = 0; p < new_pos; ++p) {
+        int rc = sc_cpu_forward_token(a->cpu, a->hist[p], p, false, NULL, NULL);
+        if (rc != 0) return rc;
+    }
+    a->pos     = new_pos;
+    a->mtp_pos = (new_pos > 0U) ? (new_pos - 1U) : 0U;
+    return 0;
+}
+
+static void test_real_cpu_ref_4l_mtp(void) {
+    ptr_list_t pl;
+    memset(&pl, 0, sizeof(pl));
+    g_rng = 0x51A7E202U;
+
+    sc_hparams_t hp;
+    memset(&hp, 0, sizeof(hp));
+    hp.n_layers             = 5U; /* 4 trunk + 1 MTP */
+    hp.nextn_predict_layers = 1U;
+    hp.hidden_size          = 64U;
+    hp.hc_count             = 4U;
+    hp.hc_low_rank          = 16U;
+    hp.moe_ff_dim           = 32U;
+    hp.shared_ff_dim        = 32U;
+    hp.n_experts            = 8U;
+    hp.n_experts_used       = 2U;
+    hp.n_heads_q            = 4U;
+    hp.n_heads_kv           = 2U;
+    hp.key_length           = 32U;
+    hp.value_length         = 32U;
+    hp.rope_dim             = 16U;
+    hp.rope_sections[0]     = 3; hp.rope_sections[1] = 3; hp.rope_sections[2] = 2; hp.rope_sections[3] = 0;
+    hp.rope_freq_base       = 1e7f;
+    hp.rms_eps              = 1e-6f;
+    hp.idx_head_count       = 2U;
+    hp.idx_key_length       = 16U;
+    hp.idx_top_k            = 2048U;
+    hp.ssm_conv_kernel      = 4U;
+    hp.ssm_state_size       = 16U;
+    hp.ssm_group_count      = 2U;
+    hp.ssm_time_step_rank   = 4U;
+    hp.ssm_inner_size       = 64U;
+    hp.vocab_size           = 128U;
+    hp.recurrent_layers[0] = 1; hp.recurrent_layers[1] = 1; hp.recurrent_layers[2] = 1;
+    hp.recurrent_layers[3] = 0; hp.recurrent_layers[4] = 0;
+    hp.compress_ratios[3]  = 4; hp.compress_ratios[4]  = 4;
+    hp.n_ple_layers        = 1U;
+    hp.ple_layers[0]       = 1;
+    hp.ple_ngram_size      = 3U;
+    hp.ple_heads_per_ngram = 4U;
+    hp.ple_conv_kernel     = 4U;
+    hp.ple_dim             = 8U;
+    hp.ple_eos_token_id    = 127U;
+    hp.ple_layer_multipliers[0] = 23703573157769ULL;
+    hp.ple_layer_multipliers[1] = 20109073645365ULL;
+    hp.ple_layer_multipliers[2] = 8052911324071ULL;
+    for (uint32_t h = 0; h < 8U; ++h) {
+        hp.ple_head_offsets[h]     = (uint64_t)h * 16ULL;
+        hp.ple_head_vocab_sizes[h] = 16ULL;
+    }
+
+    const uint32_t D = hp.hidden_size, HC = hp.hc_count, HCD = HC * D, LR = hp.hc_low_rank;
+    sc_mat_t tok_embd  = t_mat_q8(&pl, D, hp.vocab_size, 0.5f);
+    sc_mat_t ple_table = t_mat_f32(&pl, hp.ple_dim, 128U, 0.4f);
+    float   *out_hc_n  = t_ones_f32(&pl, HCD);
+    sc_mat_t out_hc_d  = t_mat_q8(&pl, HCD, LR, 0.1f);
+    sc_mat_t out_hc_u  = t_mat_f32(&pl, LR, HCD, 0.1f);
+    sc_mat_t out_w     = t_mat_q8(&pl, D, hp.vocab_size, 0.1f);
+
+    sc_cpu_layer_t layers[5];
+    memset(layers, 0, sizeof(layers));
+    for (uint32_t il = 0; il < 5U; ++il) {
+        sc_cpu_layer_t *L = &layers[il];
+        L->hc_attn_norm     = t_ones_f32(&pl, HCD);
+        L->hc_attn_down_inj = t_mat_q8(&pl, HCD, LR + HC, 0.1f);
+        L->hc_attn_up       = t_mat_f32(&pl, LR, HCD, 0.1f);
+        L->hc_ffn_norm      = t_ones_f32(&pl, HCD);
+        L->hc_ffn_down_inj  = t_mat_q8(&pl, HCD, LR + HC, 0.1f);
+        L->hc_ffn_up        = t_mat_f32(&pl, LR, HCD, 0.1f);
+        if (hp.recurrent_layers[il]) {
+            uint32_t conv_dim = hp.ssm_state_size * hp.ssm_group_count * 2U + hp.ssm_inner_size;
+            L->attn_qkv_gate  = t_mat_q8(&pl, D, conv_dim + hp.ssm_inner_size, 0.1f);
+            L->ssm_beta_alpha = t_mat_q8(&pl, D, hp.ssm_time_step_rank * 2U, 0.1f);
+            L->ssm_conv1d     = t_rand_f32(&pl, (size_t)conv_dim * hp.ssm_conv_kernel, 0.25f);
+            L->ssm_dt         = t_rand_f32(&pl, hp.ssm_time_step_rank, 0.2f);
+            float *a          = (float *)t_alloc(&pl, hp.ssm_time_step_rank * sizeof(float));
+            for (uint32_t h = 0; h < hp.ssm_time_step_rank; ++h) a[h] = -rng_f32(0.05f, 0.3f);
+            L->ssm_a          = a;
+            L->ssm_norm       = t_ones_f32(&pl, hp.ssm_state_size);
+            L->ssm_out        = t_mat_q8(&pl, hp.ssm_inner_size, D, 0.1f);
+        } else {
+            L->attn_q      = t_mat_q8(&pl, D, hp.n_heads_q * hp.key_length * 2U, 0.1f);
+            L->attn_k      = t_mat_q8(&pl, D, hp.n_heads_kv * hp.key_length, 0.1f);
+            L->attn_v      = t_mat_q8(&pl, D, hp.n_heads_kv * hp.key_length, 0.1f);
+            L->attn_output = t_mat_q8(&pl, hp.n_heads_q * hp.key_length, D, 0.1f);
+            L->attn_q_norm = t_ones_f32(&pl, hp.key_length);
+            L->attn_k_norm = t_ones_f32(&pl, hp.key_length);
+            L->idx_q_proj  = t_mat_f32(&pl, D, hp.idx_head_count * hp.idx_key_length, 0.15f);
+            L->idx_k_proj  = t_mat_f32(&pl, D, hp.idx_key_length, 0.15f);
+            L->idx_q_norm  = t_ones_f32(&pl, hp.idx_key_length);
+            L->idx_k_norm  = t_ones_f32(&pl, hp.idx_key_length);
+        }
+        if (il == 1U) {
+            L->has_ple        = true;
+            L->ple_key        = t_mat_q8(&pl, 8U * hp.ple_dim, HCD, 0.1f);
+            L->ple_value      = t_mat_q8(&pl, 8U * hp.ple_dim, D, 0.1f);
+            L->ple_norm_key   = t_ones_f32(&pl, HCD);
+            L->ple_norm_query = t_ones_f32(&pl, HCD);
+            L->ple_norm_conv  = t_ones_f32(&pl, HCD);
+            L->ple_conv1d     = t_rand_f32(&pl, (size_t)HCD * hp.ple_conv_kernel, 0.2f);
+        }
+        L->ffn_gate_inp       = t_mat_f32(&pl, D, hp.n_experts, 0.2f);
+        L->ffn_gate_inp_shexp = t_rand_f32(&pl, D, 0.2f);
+        L->ffn_gate_shexp     = t_mat_q8(&pl, D, hp.shared_ff_dim, 0.1f);
+        L->ffn_up_shexp       = t_mat_q8(&pl, D, hp.shared_ff_dim, 0.1f);
+        L->ffn_down_shexp     = t_mat_q8(&pl, hp.shared_ff_dim, D, 0.1f);
+        L->mem_exp_gate = (sc_mat_t *)t_alloc(&pl, hp.n_experts * sizeof(sc_mat_t));
+        L->mem_exp_up   = (sc_mat_t *)t_alloc(&pl, hp.n_experts * sizeof(sc_mat_t));
+        L->mem_exp_down = (sc_mat_t *)t_alloc(&pl, hp.n_experts * sizeof(sc_mat_t));
+        for (uint32_t e = 0; e < hp.n_experts; ++e) {
+            L->mem_exp_gate[e] = t_mat_q8(&pl, D, hp.moe_ff_dim, 0.1f);
+            L->mem_exp_up[e]   = t_mat_q8(&pl, D, hp.moe_ff_dim, 0.1f);
+            L->mem_exp_down[e] = t_mat_q8(&pl, hp.moe_ff_dim, D, 0.1f);
+        }
+    }
+
+    sc_cpu_mtp_t mtp;
+    mtp.eh_proj      = t_mat_q8(&pl, 2U * D, D, 0.1f);
+    mtp.enorm        = t_ones_f32(&pl, D);
+    mtp.hnorm        = t_ones_f32(&pl, HCD);
+    mtp.hc_head_norm = t_ones_f32(&pl, HCD);
+    mtp.hc_head_down = t_mat_q8(&pl, HCD, LR, 0.1f);
+    mtp.hc_head_up   = t_mat_f32(&pl, LR, HCD, 0.1f);
+
+    sc_cpu_ctx_t *cpu = NULL;
+    CHECK(sc_cpu_create_synthetic(&cpu, &hp, 128U, true, 1U, &tok_embd, &ple_table,
+                                  out_hc_n, &out_hc_d, &out_hc_u, &out_w, layers, &mtp) == 0,
+          "sc_cpu_create_synthetic failed");
+
+    const int32_t prompt[16] = { 5, 12, 33, 44, 127, 7, 19, 25, 88, 91, 5, 12, 33, 44, 14, 2 };
+    const size_t  n_gen      = 24U;
+    int32_t       base_gen[24];
+    float         base_final_logits[128];
+
+    /* Baseline K=0 via raw sc_cpu_forward_token */
+    sc_cpu_reset_state(cpu);
+    float logits[128], h_last[256];
+    for (uint32_t p = 0; p < 16U; ++p) {
+        CHECK(sc_cpu_forward_token(cpu, prompt[p], p, p == 15U, logits, h_last) == 0, "base prefill");
+    }
+    int32_t cur = 0;
+    for (uint32_t v = 1; v < 128U; ++v) if (logits[v] > logits[cur]) cur = (int32_t)v;
+    base_gen[0] = cur;
+    for (uint32_t g = 1; g < (uint32_t)n_gen; ++g) {
+        CHECK(sc_cpu_forward_token(cpu, cur, 16U + g - 1U, true, logits, NULL) == 0, "base gen");
+        cur = 0;
+        for (uint32_t v = 1; v < 128U; ++v) if (logits[v] > logits[cur]) cur = (int32_t)v;
+        base_gen[g] = cur;
+    }
+    CHECK(sc_cpu_forward_token(cpu, base_gen[n_gen - 1U], 16U + (uint32_t)n_gen - 1U, true, base_final_logits, NULL) == 0,
+          "base final logits");
+
+    /* Test K=1, 2, 3, 5, adaptive_k=true, enable_prompt_lookup=true against real cpu_ref */
+    const struct { uint32_t k; bool adap; bool pld; const char *tag; } cfgs[] = {
+        {1U, false, false, "K=1"},
+        {2U, false, false, "K=2"},
+        {3U, false, false, "K=3"},
+        {5U, false, false, "K=5"},
+        {5U, true,  false, "adaptive_k"},
+        {5U, true,  true,  "adaptive_k+PLD"}
+    };
+
+    for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+        cpu_adapter_t ad;
+        memset(&ad, 0, sizeof(ad));
+        ad.cpu        = cpu;
+        ad.vocab_size = hp.vocab_size;
+        ad.h_dim      = HCD;
+
+        sc_cpu_reset_state(cpu);
+        for (uint32_t p = 0; p < 16U; ++p) {
+            ad.hist[p] = prompt[p];
+            CHECK(sc_cpu_forward_token(cpu, prompt[p], p, p == 15U, logits, h_last) == 0, "ad prefill");
+            if (p + 1U < 16U) {
+                CHECK(sc_cpu_forward_mtp(cpu, prompt[p + 1U], h_last, p, false, NULL, NULL) == 0, "ad mtp prefill");
+            }
+        }
+        ad.pos     = 16U;
+        ad.mtp_pos = 15U;
+
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx            = &ad;
+        be.vocab_size     = hp.vocab_size;
+        be.h_dim          = HCD;
+        be.forward_batch  = cpu_ad_forward_batch;
+        be.mtp_step       = cpu_ad_mtp_step;
+        be.state_truncate = cpu_ad_state_truncate;
+
+        sc_spec_config_t scfg = sc_spec_default_config();
+        scfg.max_draft_k          = cfgs[ci].k;
+        scfg.adaptive_k           = cfgs[ci].adap;
+        scfg.enable_prompt_lookup = cfgs[ci].pld;
+
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &scfg) == 0, "create cpu_ref spec");
+        CHECK(sc_spec_reset(spec, prompt, 16U, 16U, h_last) == 0, "reset cpu_ref spec");
+
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t gen[24];
+        size_t prod = 0U;
+        int32_t ctok = sc_spec_sample_logits(spec, logits, &sp);
+        gen[prod++] = ctok;
+
+        while (prod < n_gen) {
+            int32_t em[1U + SC_MTP_MAX_K];
+            int n_em = sc_spec_step(spec, ctok, &sp, em, NULL);
+            CHECK(n_em >= 1, "cpu_ref step failed %d", n_em);
+            for (int j = 0; j < n_em && prod < n_gen; ++j) gen[prod++] = em[j];
+            ctok = em[n_em - 1];
+        }
+
+        CHECK(memcmp(gen, base_gen, sizeof(base_gen)) == 0,
+              "cpu_ref 4L+MTP greedy mismatch in %s!", cfgs[ci].tag);
+
+        /* Verify exact post-rollback state bit-identity at final position */
+        CHECK(cpu_ad_state_truncate(&ad, 16U + (uint32_t)n_gen - 1U) == 0, "trunc check");
+        float got_final_logits[128];
+        CHECK(sc_cpu_forward_token(cpu, gen[n_gen - 1U], 16U + (uint32_t)n_gen - 1U, true, got_final_logits, NULL) == 0,
+              "got final logits");
+        float mx = 0.0f;
+        for (uint32_t v = 0; v < 128U; ++v) {
+            float d = fabsf(got_final_logits[v] - base_final_logits[v]);
+            if (d > mx) mx = d;
+        }
+        CHECK(mx == 0.0f, "cpu_ref final logits diff=%.3e in %s!", mx, cfgs[ci].tag);
+        sc_spec_free(spec);
+    }
+
+    sc_cpu_free(cpu);
+    t_free_all(&pl);
+    printf("PASS: Real cpu_ref 4L+PLE+DeltaNet+QSA+MoE+MTP (K=1,2,3,5, adaptive_k, PLD: 100%% bit-identical, diff=0.0e+00)\n");
+}
+
+/* ============================================================================
+ * Test 4: Stochastic Rejection Sampling Statistical Exactness (Chi-Squared / TVD)
+ * ========================================================================== */
+
+#define STOCH_V 8U
+
+typedef struct {
+    float p_logits[STOCH_V];
+    float q_logits[STOCH_V];
+} stoch_be_t;
+
+static int stoch_fwd(void *ctx, const int32_t *tokens, uint32_t n, float *out_logits, float *out_h) {
+    (void)tokens; (void)out_h;
+    const stoch_be_t *b = (const stoch_be_t *)ctx;
+    if (out_logits) {
+        for (uint32_t i = 0; i < n; ++i) {
+            memcpy(out_logits + (size_t)i * STOCH_V, b->p_logits, sizeof(b->p_logits));
+        }
+    }
+    return 0;
+}
+
+static int stoch_mtp(void *ctx, int32_t tok, const float *h_in, float *out_logits, float *out_h) {
+    (void)tok; (void)h_in; (void)out_h;
+    const stoch_be_t *b = (const stoch_be_t *)ctx;
+    memcpy(out_logits, b->q_logits, sizeof(b->q_logits));
+    return 0;
+}
+
+static int stoch_noop_trunc(void *ctx, uint32_t new_pos) { (void)ctx; (void)new_pos; return 0; }
+
+static void compute_exact_probs(const float logits[STOCH_V], float temp, int top_k, float top_p, double out_p[STOCH_V]) {
+    double max_z = -1e300;
+    for (uint32_t i = 0; i < STOCH_V; ++i) {
+        double z = (double)logits[i] / (double)temp;
+        if (z > max_z) max_z = z;
+    }
+    double sum = 0.0;
+    for (uint32_t i = 0; i < STOCH_V; ++i) {
+        out_p[i] = exp((double)logits[i] / (double)temp - max_z);
+        sum += out_p[i];
+    }
+    for (uint32_t i = 0; i < STOCH_V; ++i) out_p[i] /= sum;
+
+    /* Sort indices descending */
+    uint32_t ord[STOCH_V];
+    for (uint32_t i = 0; i < STOCH_V; ++i) ord[i] = i;
+    for (uint32_t i = 0; i < STOCH_V; ++i) {
+        for (uint32_t j = i + 1U; j < STOCH_V; ++j) {
+            if (out_p[ord[j]] > out_p[ord[i]]) {
+                uint32_t t = ord[i]; ord[i] = ord[j]; ord[j] = t;
+            }
+        }
+    }
+    uint32_t keep = (top_k > 0 && (uint32_t)top_k < STOCH_V) ? (uint32_t)top_k : STOCH_V;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double cum = 0.0;
+        uint32_t kp = 0U;
+        for (uint32_t i = 0; i < keep; ++i) {
+            cum += out_p[ord[i]];
+            kp = i + 1U;
+            if (cum >= (double)top_p) break;
+        }
+        keep = kp;
+    }
+    double mask[STOCH_V] = {0};
+    double ks = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) {
+        mask[ord[i]] = out_p[ord[i]];
+        ks += mask[ord[i]];
+    }
+    for (uint32_t i = 0; i < STOCH_V; ++i) out_p[i] = mask[i] / ks;
+}
+
+static void test_stochastic_distribution(void) {
+    /* Deliberately strongly mismatched Q vs P to stress rejection & residual norm(max(0, P-Q))! */
+    stoch_be_t sbe = {
+        .p_logits = { 2.1f, 1.4f, 0.9f, 0.4f, 0.1f, -0.3f, -1.2f, -2.5f },
+        .q_logits = { 0.2f, 2.3f, -0.8f, 1.5f, 0.9f, 0.7f, 0.0f, -0.5f }
+    };
+
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.ctx            = &sbe;
+    be.vocab_size     = STOCH_V;
+    be.h_dim          = 0U;
+    be.forward_batch  = stoch_fwd;
+    be.mtp_step       = stoch_mtp;
+    be.state_truncate = stoch_noop_trunc;
+
+    const uint64_t N_TRIALS = 200000ULL;
+
+    /* Subtest A: General MTP draft Q != P with temp=0.85, top_k=6, top_p=0.92 */
+    {
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k          = 1U;
+        cfg.adaptive_k           = false;
+        cfg.enable_prompt_lookup = false;
+        cfg.rng_seed             = 0xABCDEF123456ULL;
+
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "stoch A create");
+        sc_spec_sample_params_t sp = { 0.85f, 6, 0.92f };
+        double p_exact[STOCH_V];
+        compute_exact_probs(sbe.p_logits, sp.temperature, sp.top_k, sp.top_p, p_exact);
+
+        uint64_t counts[STOCH_V] = {0};
+        for (uint64_t t = 0; t < N_TRIALS; ++t) {
+            int32_t out[1U + SC_MTP_MAX_K];
+            int n_em = sc_spec_step(spec, 0, &sp, out, NULL);
+            CHECK(n_em >= 1, "stoch A step");
+            counts[out[0]]++; /* out[0] is the verified sample at position 0 (accepted draft OR residual!) */
+            if ((t & 2047ULL) == 2047ULL) sc_spec_reset(spec, NULL, 0U, 0U, NULL);
+        }
+
+        double tvd = 0.0, chi2 = 0.0;
+        for (uint32_t v = 0; v < STOCH_V; ++v) {
+            double emp = (double)counts[v] / (double)N_TRIALS;
+            tvd += 0.5 * fabs(emp - p_exact[v]);
+            if (p_exact[v] > 0.0) {
+                double exp_c = p_exact[v] * (double)N_TRIALS;
+                double diff  = (double)counts[v] - exp_c;
+                chi2 += (diff * diff) / exp_c;
+            } else {
+                CHECK(counts[v] == 0ULL, "stoch A sampled masked token %u (%llu times)!", v, (unsigned long long)counts[v]);
+            }
+        }
+        printf("PASS: Stochastic MTP rejection sampling (N=%llu, temp=0.85, top_k=6, top_p=0.92): TVD=%.5f, chi2=%.2f\n",
+               (unsigned long long)N_TRIALS, tvd, chi2);
+        CHECK(tvd < 0.005, "stoch A TVD=%.5f too large!", tvd);
+        CHECK(chi2 < 30.0, "stoch A chi2=%.2f too large!", chi2);
+        sc_spec_free(spec);
+    }
+
+    /* Subtest B: Prompt-Lookup point-mass draft Q(d)=1 under stochastic temp=0.9 */
+    {
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k          = 1U;
+        cfg.adaptive_k           = false;
+        cfg.enable_prompt_lookup = true;
+        cfg.rng_seed             = 0x777788889999ULL;
+
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "stoch B create");
+        sc_spec_sample_params_t sp = { 0.9f, 0, 1.0f };
+        double p_exact[STOCH_V];
+        compute_exact_probs(sbe.p_logits, sp.temperature, 0, 1.0f, p_exact);
+
+        const int32_t seed_hist[4] = { 1, 2, 3, 1 }; /* + cur_tok=2 -> matches bigram (1,2) -> proposes d=3! */
+        uint64_t counts[STOCH_V] = {0};
+        uint64_t pld_hits = 0ULL;
+        for (uint64_t t = 0; t < N_TRIALS; ++t) {
+            sc_spec_reset(spec, seed_hist, 4U, 4U, NULL);
+            int32_t out[1U + SC_MTP_MAX_K];
+            sc_spec_step_info_t info;
+            int n_em = sc_spec_step(spec, 2, &sp, out, &info);
+            CHECK(n_em >= 1 && info.draft_source == SC_DRAFT_PLD, "stoch B expected PLD");
+            if (info.draft_source == SC_DRAFT_PLD) pld_hits++;
+            counts[out[0]]++;
+        }
+
+        double tvd = 0.0, chi2 = 0.0;
+        for (uint32_t v = 0; v < STOCH_V; ++v) {
+            double emp = (double)counts[v] / (double)N_TRIALS;
+            tvd += 0.5 * fabs(emp - p_exact[v]);
+            double exp_c = p_exact[v] * (double)N_TRIALS;
+            double diff  = (double)counts[v] - exp_c;
+            chi2 += (diff * diff) / exp_c;
+        }
+        printf("PASS: Stochastic PLD point-mass rejection (N=%llu, pld=%llu, temp=0.90): TVD=%.5f, chi2=%.2f\n",
+               (unsigned long long)N_TRIALS, (unsigned long long)pld_hits, tvd, chi2);
+        CHECK(tvd < 0.005, "stoch B TVD=%.5f too large!", tvd);
+        CHECK(chi2 < 30.0, "stoch B chi2=%.2f too large!", chi2);
+        sc_spec_free(spec);
+    }
+}
+
+int main(void) {
+    printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
+    test_prompt_lookup_unit();
+    test_mock_greedy_and_rollback();
+    test_real_cpu_ref_4l_mtp();
+    test_stochastic_distribution();
+
+    if (g_fails != 0) {
+        fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);
+        return 1;
+    }
+    printf("ALL MTP & PROMPT-LOOKUP TESTS PASSED (0 failures)\n");
+    return 0;
+}
