@@ -3,10 +3,17 @@
 #include "common_bda.glsl"
 
 /* Tiled M = 1..16 Q4_K x Q8_1 GEMM for Prefill Phase A (4x fewer backbone DRAM reads!).
- * 1 subgroup (Wave32) per output row, 4 rows/WG; loads each weight subblock ONCE per 16 tokens.
- * Bit-exact with matvec_q4_k.glsl. Dispatch: gx = ceil(N / 4), gy = 1, gz = 1.
+ * 1 subgroup (Wave32/64) per output row, 1 lane per nibble-pair (2x32 elems); loads weights ONCE per M tokens.
+ * Bit-exact with matvec_q4_k.glsl. Dispatch: gx = ceil(N / (128 / subgroup_size)), gy = 1, gz = 1.
  */
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+int sc_dot_u4_q8(uvec4 r0, uvec4 r1, BlockQ8_1 x) {
+    return dotPacked4x8EXT(int(r0.x), int(x.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x.qs[1]))
+         + dotPacked4x8EXT(int(r0.z), int(x.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x.qs[3]))
+         + dotPacked4x8EXT(int(r1.x), int(x.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x.qs[5]))
+         + dotPacked4x8EXT(int(r1.z), int(x.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x.qs[7]));
+}
 
 layout(push_constant) uniform Push {
     uint64_t w_bda; /* BlockQ4_K [N, K/256] */
@@ -39,28 +46,35 @@ void main() {
     float acc[16];
     for (uint m = 0u; m < 16u; ++m) acc[m] = 0.0;
 
-    for (uint sb = lane; sb < n_sb; sb += sg_sz) {
-        uint blk = w_row0 + (sb >> 3u);
-        uint is  = sb & 7u;
+    uint n_pairs = n_sb >> 1u;
+    for (uint pair = lane; pair < n_pairs; pair += sg_sz) {
+        uint blk = w_row0 + (pair >> 2u);
+        uint is0 = (pair & 3u) << 1u;
+        uint is1 = is0 | 1u;
+        uint sb0 = pair << 1u;
+        uint sb1 = sb0 | 1u;
         float dw   = float(W.b[blk].d);
         float dmin = float(W.b[blk].dmin);
-        uint sc, mn;
-        sc_get_scale_min_k4(is, W.b[blk].scales, sc, mn);
-        float ds = dw * float(sc);
-        float ms = dmin * float(mn);
-        uint sh     = (is & 1u) * 4u;
-        uint q4_idx = blk * 9u + 1u + (is & 6u);
+        uint sc0, mn0, sc1, mn1;
+        sc_get_scale_min_k4(is0, W.b[blk].scales, sc0, mn0);
+        sc_get_scale_min_k4(is1, W.b[blk].scales, sc1, mn1);
+        float ds0 = dw * float(sc0), ms0 = dmin * float(mn0);
+        float ds1 = dw * float(sc1), ms1 = dmin * float(mn1);
+        uint q4_idx = blk * 9u + 1u + is0;
 
-        uvec4 r0 = (W4.d[q4_idx]      >> sh) & uvec4(0x0F0F0F0Fu);
-        uvec4 r1 = (W4.d[q4_idx + 1u] >> sh) & uvec4(0x0F0F0F0Fu);
+        /* Single 2x128-bit load serves BOTH low-nibble (is0) and high-nibble (is1) subblocks */
+        uvec4 raw0 = W4.d[q4_idx];
+        uvec4 raw1 = W4.d[q4_idx + 1u];
+        uvec4 lo0  = raw0 & uvec4(0x0F0F0F0Fu);
+        uvec4 lo1  = raw1 & uvec4(0x0F0F0F0Fu);
+        uvec4 hi0  = (raw0 >> 4u) & uvec4(0x0F0F0F0Fu);
+        uvec4 hi1  = (raw1 >> 4u) & uvec4(0x0F0F0F0Fu);
 
         for (uint m = 0u; m < M; ++m) {
-            BlockQ8_1 xm = X.b[m * n_sb + sb];
-            int dm = dotPacked4x8EXT(int(r0.x), int(xm.qs[0])) + dotPacked4x8EXT(int(r0.y), int(xm.qs[1]))
-                   + dotPacked4x8EXT(int(r0.z), int(xm.qs[2])) + dotPacked4x8EXT(int(r0.w), int(xm.qs[3]))
-                   + dotPacked4x8EXT(int(r1.x), int(xm.qs[4])) + dotPacked4x8EXT(int(r1.y), int(xm.qs[5]))
-                   + dotPacked4x8EXT(int(r1.z), int(xm.qs[6])) + dotPacked4x8EXT(int(r1.w), int(xm.qs[7]));
-            acc[m] += ds * float(xm.d) * float(dm) - ms * float(xm.s);
+            BlockQ8_1 xl = X.b[m * n_sb + sb0];
+            BlockQ8_1 xh = X.b[m * n_sb + sb1];
+            acc[m] += (ds0 * float(xl.d) * float(sc_dot_u4_q8(lo0, lo1, xl)) - ms0 * float(xl.s))
+                    + (ds1 * float(xh.d) * float(sc_dot_u4_q8(hi0, hi1, xh)) - ms1 * float(xh.s));
         }
     }
 

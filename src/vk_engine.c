@@ -506,8 +506,10 @@ struct sc_engine {
     /* Pipelines */
     sc_vk_pipeline_t   p_quant_q8_1;
     sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_iq4_xs;
-    sc_vk_pipeline_t   p_mv_q8_0[3], p_mv_q4_k[3], p_mv_q5_k[3]; /* MAX_M = 1, 2, 4 */
-    sc_vk_pipeline_t   p_gemm_q4_k, p_gemm_q8_0;                 /* M = 1..16 prefill GEMM */
+    sc_vk_pipeline_t   p_mv_q8_0[3], p_mv_q4_k[3], p_mv_q5_k[3]; /* MAX_M = 1, 2, 4 (Wave32) */
+    sc_vk_pipeline_t   p_mv_q8_0_w64[3], p_mv_q4_k_w64[3], p_mv_q5_k_w64[3]; /* Wave64 (K >= 2048) */
+    sc_vk_pipeline_t   p_gemm_q4_k, p_gemm_q8_0;                 /* M = 1..16 prefill GEMM (Wave32) */
+    sc_vk_pipeline_t   p_gemm_q4_k_w64, p_gemm_q8_0_w64;         /* M = 1..16 prefill GEMM (Wave64, K >= 2048) */
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
     sc_vk_pipeline_t   p_hc_up_mix[3];                           /* MAX_M = 1, 2, 4 */
@@ -1259,14 +1261,15 @@ static inline int shexp_fused_ec(const sc_gpu_layer_t *L) {
     return -1;
 }
 
-static const sc_vk_pipeline_t *matvec_pipe(const sc_engine_t *eng, uint32_t type, uint32_t M) {
+static const sc_vk_pipeline_t *matvec_pipe(const sc_engine_t *eng, uint32_t type, uint32_t M, uint32_t K) {
     uint32_t ms = m_spec_idx(M);
+    bool w64 = (K >= 2048U) && (eng->vk.max_subgroup_size >= 64U);
     switch (type) {
         case SC_TYPE_F32:    return &eng->p_mv_f32;
         case SC_TYPE_F16:    return &eng->p_mv_f16;
-        case SC_TYPE_Q8_0:   return &eng->p_mv_q8_0[ms];
-        case SC_TYPE_Q4_K:   return &eng->p_mv_q4_k[ms];
-        case SC_TYPE_Q5_K:   return &eng->p_mv_q5_k[ms];
+        case SC_TYPE_Q8_0:   return w64 ? &eng->p_mv_q8_0_w64[ms] : &eng->p_mv_q8_0[ms];
+        case SC_TYPE_Q4_K:   return w64 ? &eng->p_mv_q4_k_w64[ms] : &eng->p_mv_q4_k[ms];
+        case SC_TYPE_Q5_K:   return w64 ? &eng->p_mv_q5_k_w64[ms] : &eng->p_mv_q5_k[ms];
         case SC_TYPE_IQ4_XS: return &eng->p_mv_iq4_xs;
         default:             return NULL;
     }
@@ -1301,7 +1304,10 @@ static void cmd_matvec_rows(
     }
     if (M > SC_MAX_BATCH_GPU) {
         if ((mat->type == SC_TYPE_Q4_K || mat->type == SC_TYPE_Q8_0) && M <= SC_PF_SUB) {
-            const sc_vk_pipeline_t *pg = (mat->type == SC_TYPE_Q4_K) ? &eng->p_gemm_q4_k : &eng->p_gemm_q8_0;
+            bool w64 = (mat->ne0 >= 2048U) && (eng->vk.max_subgroup_size >= 64U);
+            const sc_vk_pipeline_t *pg = (mat->type == SC_TYPE_Q4_K)
+                ? (w64 ? &eng->p_gemm_q4_k_w64 : &eng->p_gemm_q4_k)
+                : (w64 ? &eng->p_gemm_q8_0_w64 : &eng->p_gemm_q8_0);
             uint32_t q8_nb = mat->ne0 >> 5U;
             pc_matvec_t pc = {
                 .w_bda = mat->is_q8_soa
@@ -1335,7 +1341,7 @@ static void cmd_matvec_rows(
         }
         return;
     }
-    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type, M);
+    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type, M, mat->ne0);
     uint32_t q8_nb = mat->ne0 >> 5U;
     pc_matvec_t pc = {
         .w_bda = mat->is_q8_soa
@@ -2383,6 +2389,8 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     } \
 } while (0)
 
+    const bool build_w64 = (eng->vk.max_subgroup_size >= 64U);
+
     static const uint32_t k_max_m[3] = { 1U, 2U, 4U };
     LOAD_PIPE(eng->p_quant_q8_1,  "quantize_q8_1.spv",  sizeof(pc_quant_q8_1_t),   32U, NULL);
     LOAD_PIPE(eng->p_mv_f32,      "matvec_f32.spv",     sizeof(pc_matvec_t),       32U, NULL);
@@ -2394,11 +2402,20 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         LOAD_PIPE(eng->p_mv_q8_0[ms],   "matvec_q8_0.spv", sizeof(pc_matvec_t),    32U, &sim);
         LOAD_PIPE(eng->p_mv_q4_k[ms],   "matvec_q4_k.spv", sizeof(pc_matvec_t),    32U, &sim);
         LOAD_PIPE(eng->p_mv_q5_k[ms],   "matvec_q5_k.spv", sizeof(pc_matvec_t),    32U, &sim);
+        if (build_w64) {
+            LOAD_PIPE(eng->p_mv_q8_0_w64[ms], "matvec_q8_0.spv", sizeof(pc_matvec_t), 64U, &sim);
+            LOAD_PIPE(eng->p_mv_q4_k_w64[ms], "matvec_q4_k.spv", sizeof(pc_matvec_t), 64U, &sim);
+            LOAD_PIPE(eng->p_mv_q5_k_w64[ms], "matvec_q5_k.spv", sizeof(pc_matvec_t), 64U, &sim);
+        }
         LOAD_PIPE(eng->p_hc_up_mix[ms], "hc_up_mix.spv",   sizeof(pc_hc_up_mix_t), 32U, &sim);
     }
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q4_k,   "gemm_q4_k.spv",      sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q8_0,   "gemm_q8_0.spv",      sizeof(pc_matvec_t),       32U, NULL);
+    if (build_w64) {
+        LOAD_PIPE(eng->p_gemm_q4_k_w64, "gemm_q4_k.spv", sizeof(pc_matvec_t),      64U, NULL);
+        LOAD_PIPE(eng->p_gemm_q8_0_w64, "gemm_q8_0.spv", sizeof(pc_matvec_t),      64U, NULL);
+    }
     LOAD_PIPE(eng->p_rmsnorm_rope,"rmsnorm_rope.spv",   sizeof(pc_rmsnorm_rope_t), 32U, NULL);
     LOAD_PIPE(eng->p_hc,              "hc_mix_combine.spv",  sizeof(pc_hc_t),              32U, NULL);
     LOAD_PIPE(eng->p_hc_combine_norm, "hc_combine_norm.spv", sizeof(pc_hc_combine_norm_t), 32U, NULL);
@@ -3535,11 +3552,16 @@ void sc_engine_destroy(sc_engine_t *eng) {
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0_w64[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_w64[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
     }
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_combine_norm);

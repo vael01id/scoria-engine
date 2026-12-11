@@ -2,9 +2,16 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common_bda.glsl"
 
-/* Wave32/64 Q5_K x Q8_1 GEMV (M = 1..4). 1 subgroup per output row, 1 lane per 32-elem subblock. */
+/* Wave32/64 Q5_K x Q8_1 GEMV (M = 1..4). 1 subgroup per output row, 1 lane per nibble-pair (2x32 elems). */
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 2) const uint MAX_M = 4u;
+
+int sc_dot_u4_q8(uvec4 r0, uvec4 r1, BlockQ8_1 x) {
+    return dotPacked4x8EXT(int(r0.x), int(x.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x.qs[1]))
+         + dotPacked4x8EXT(int(r0.z), int(x.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x.qs[3]))
+         + dotPacked4x8EXT(int(r1.x), int(x.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x.qs[5]))
+         + dotPacked4x8EXT(int(r1.z), int(x.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x.qs[7]));
+}
 
 layout(push_constant) uniform Push {
     uint64_t w_bda; /* BlockQ5_K [N, K/256] */
@@ -34,53 +41,55 @@ void main() {
     uint sg_sz  = gl_SubgroupSize;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    for (uint sb = lane; sb < n_sb; sb += sg_sz) {
-        uint blk = w_row0 + (sb >> 3u);
-        uint is  = sb & 7u;
+    uint n_pairs = n_sb >> 1u;
+    for (uint pair = lane; pair < n_pairs; pair += sg_sz) {
+        uint blk = w_row0 + (pair >> 2u);
+        uint is0 = (pair & 3u) << 1u;
+        uint is1 = is0 | 1u;
+        uint sb0 = pair << 1u;
+        uint sb1 = sb0 | 1u;
         float dw   = float(W.b[blk].d);
         float dmin = float(W.b[blk].dmin);
-        uint sc, mn;
-        sc_get_scale_min_k4(is, W.b[blk].scales, sc, mn);
-        float ds = dw * float(sc);
-        float ms = dmin * float(mn);
-        uint nsh    = (is & 1u) * 4u;
+        uint sc0, mn0, sc1, mn1;
+        sc_get_scale_min_k4(is0, W.b[blk].scales, sc0, mn0);
+        sc_get_scale_min_k4(is1, W.b[blk].scales, sc1, mn1);
+        float ds0 = dw * float(sc0), ms0 = dmin * float(mn0);
+        float ds1 = dw * float(sc1), ms1 = dmin * float(mn1);
         uint h4_idx = blk * 11u + 1u;
-        uint q4_idx = blk * 11u + 3u + (is & 6u);
+        uint q4_idx = blk * 11u + 3u + is0;
 
-        /* 4x 128-bit uvec4 loads (BlockQ5_K = 176 B = 11 x 16 B, qh at +16 B, qs at +48 B) */
-        uvec4 r0 = ((W4.d[q4_idx]      >> nsh) & uvec4(0x0F0F0F0Fu)) | (((W4.d[h4_idx]      >> is) & uvec4(0x01010101u)) << 4u);
-        uvec4 r1 = ((W4.d[q4_idx + 1u] >> nsh) & uvec4(0x0F0F0F0Fu)) | (((W4.d[h4_idx + 1u] >> is) & uvec4(0x01010101u)) << 4u);
+        /* Single 4x128-bit load serves BOTH low-nibble (is0) and high-nibble (is1) subblocks */
+        uvec4 qh0 = W4.d[h4_idx];
+        uvec4 qh1 = W4.d[h4_idx + 1u];
+        uvec4 qs0 = W4.d[q4_idx];
+        uvec4 qs1 = W4.d[q4_idx + 1u];
+        uvec4 lo0 = (qs0 & uvec4(0x0F0F0F0Fu)) | (((qh0 >> is0) & uvec4(0x01010101u)) << 4u);
+        uvec4 lo1 = (qs1 & uvec4(0x0F0F0F0Fu)) | (((qh1 >> is0) & uvec4(0x01010101u)) << 4u);
+        uvec4 hi0 = ((qs0 >> 4u) & uvec4(0x0F0F0F0Fu)) | (((qh0 >> is1) & uvec4(0x01010101u)) << 4u);
+        uvec4 hi1 = ((qs1 >> 4u) & uvec4(0x0F0F0F0Fu)) | (((qh1 >> is1) & uvec4(0x01010101u)) << 4u);
 
-        BlockQ8_1 x0 = X.b[sb];
-        int d0 = dotPacked4x8EXT(int(r0.x), int(x0.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x0.qs[1]))
-               + dotPacked4x8EXT(int(r0.z), int(x0.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x0.qs[3]))
-               + dotPacked4x8EXT(int(r1.x), int(x0.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x0.qs[5]))
-               + dotPacked4x8EXT(int(r1.z), int(x0.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x0.qs[7]));
-        acc0 += ds * float(x0.d) * float(d0) - ms * float(x0.s);
+        BlockQ8_1 xl0 = X.b[sb0];
+        BlockQ8_1 xh0 = X.b[sb1];
+        acc0 += (ds0 * float(xl0.d) * float(sc_dot_u4_q8(lo0, lo1, xl0)) - ms0 * float(xl0.s))
+              + (ds1 * float(xh0.d) * float(sc_dot_u4_q8(hi0, hi1, xh0)) - ms1 * float(xh0.s));
 
         if (MAX_M > 1u && pc.M > 1u) {
-            BlockQ8_1 x1 = X.b[n_sb + sb];
-            int d1 = dotPacked4x8EXT(int(r0.x), int(x1.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x1.qs[1]))
-                   + dotPacked4x8EXT(int(r0.z), int(x1.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x1.qs[3]))
-                   + dotPacked4x8EXT(int(r1.x), int(x1.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x1.qs[5]))
-                   + dotPacked4x8EXT(int(r1.z), int(x1.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x1.qs[7]));
-            acc1 += ds * float(x1.d) * float(d1) - ms * float(x1.s);
+            BlockQ8_1 xl1 = X.b[n_sb + sb0];
+            BlockQ8_1 xh1 = X.b[n_sb + sb1];
+            acc1 += (ds0 * float(xl1.d) * float(sc_dot_u4_q8(lo0, lo1, xl1)) - ms0 * float(xl1.s))
+                  + (ds1 * float(xh1.d) * float(sc_dot_u4_q8(hi0, hi1, xh1)) - ms1 * float(xh1.s));
         }
         if (MAX_M > 2u && pc.M > 2u) {
-            BlockQ8_1 x2 = X.b[2u * n_sb + sb];
-            int d2 = dotPacked4x8EXT(int(r0.x), int(x2.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x2.qs[1]))
-                   + dotPacked4x8EXT(int(r0.z), int(x2.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x2.qs[3]))
-                   + dotPacked4x8EXT(int(r1.x), int(x2.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x2.qs[5]))
-                   + dotPacked4x8EXT(int(r1.z), int(x2.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x2.qs[7]));
-            acc2 += ds * float(x2.d) * float(d2) - ms * float(x2.s);
+            BlockQ8_1 xl2 = X.b[2u * n_sb + sb0];
+            BlockQ8_1 xh2 = X.b[2u * n_sb + sb1];
+            acc2 += (ds0 * float(xl2.d) * float(sc_dot_u4_q8(lo0, lo1, xl2)) - ms0 * float(xl2.s))
+                  + (ds1 * float(xh2.d) * float(sc_dot_u4_q8(hi0, hi1, xh2)) - ms1 * float(xh2.s));
         }
         if (MAX_M > 3u && pc.M > 3u) {
-            BlockQ8_1 x3 = X.b[3u * n_sb + sb];
-            int d3 = dotPacked4x8EXT(int(r0.x), int(x3.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x3.qs[1]))
-                   + dotPacked4x8EXT(int(r0.z), int(x3.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x3.qs[3]))
-                   + dotPacked4x8EXT(int(r1.x), int(x3.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x3.qs[5]))
-                   + dotPacked4x8EXT(int(r1.z), int(x3.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x3.qs[7]));
-            acc3 += ds * float(x3.d) * float(d3) - ms * float(x3.s);
+            BlockQ8_1 xl3 = X.b[3u * n_sb + sb0];
+            BlockQ8_1 xh3 = X.b[3u * n_sb + sb1];
+            acc3 += (ds0 * float(xl3.d) * float(sc_dot_u4_q8(lo0, lo1, xl3)) - ms0 * float(xl3.s))
+                  + (ds1 * float(xh3.d) * float(sc_dot_u4_q8(hi0, hi1, xh3)) - ms1 * float(xh3.s));
         }
     }
 
