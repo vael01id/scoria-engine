@@ -108,26 +108,41 @@ static int run_generation(
     if (n_prompt > 1U) {
         const size_t snap_len = n_prompt - 1U;
         if (snap_len > prefix_hit_len) {
-            if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len,
-                                  (uint32_t)(snap_len - prefix_hit_len), NULL, NULL) != 0) {
-                return -3;
+            size_t done = 0U;
+            const size_t todo = snap_len - prefix_hit_len;
+            bool aborted = false;
+            while (done < todo) {
+                if (g_stop_flag || (emit && !emit(emit_ctx, -1, NULL, 0))) {
+                    aborted = true;
+                    break;
+                }
+                size_t chunk = todo - done;
+                if (chunk > 128U) chunk = 128U;
+                if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len + done,
+                                      (uint32_t)chunk, NULL, NULL) != 0) {
+                    return -3;
+                }
+                done += chunk;
             }
-            /* Cache prefix state at n_prompt - 1 so exact-repeat turns replay only the final token */
-            if (out_new_snap && out_new_prefix_len) {
+            /* Cache prefix state (even partial progress on abort so next turn reuses it) */
+            if (done > 0U && out_new_snap && out_new_prefix_len) {
                 sc_engine_state_snap_t *ns = sc_engine_state_snap_create(app->eng);
                 if (ns && sc_engine_state_snap_capture(app->eng, ns) == 0) {
                     *out_new_snap       = ns;
-                    *out_new_prefix_len = snap_len;
+                    *out_new_prefix_len = prefix_hit_len + done;
                 } else {
                     sc_engine_state_snap_free(ns);
                 }
             }
+            if (aborted) return 0;
         }
+        if (g_stop_flag || (emit && !emit(emit_ctx, -1, NULL, 0))) return 0;
         if (sc_engine_prefill(app->eng, &prompt_tokens[n_prompt - 1U], 1U,
                               app->logits_buf, app->h_buf) != 0) {
             return -3;
         }
     } else {
+        if (g_stop_flag || (emit && !emit(emit_ctx, -1, NULL, 0))) return 0;
         if (sc_engine_prefill(app->eng, prompt_tokens, 1U, app->logits_buf, app->h_buf) != 0) {
             return -3;
         }

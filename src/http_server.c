@@ -1070,6 +1070,26 @@ static bool send_all(SOCKET sock, const char *buf, size_t len) {
     return true;
 }
 
+static bool socket_is_disconnected(SOCKET sock) {
+    if (sock == INVALID_SOCKET) return true;
+    fd_set rfds, efds;
+    FD_ZERO(&rfds);
+    FD_ZERO(&efds);
+    FD_SET(sock, &rfds);
+    FD_SET(sock, &efds);
+    struct timeval tv = { 0, 0 };
+    int rc = select(0, &rfds, NULL, &efds, &tv);
+    if (rc <= 0) return false;
+    if (FD_ISSET(sock, &efds)) return true;
+    if (FD_ISSET(sock, &rfds)) {
+        char b = 0;
+        int r = recv(sock, &b, 1, MSG_PEEK);
+        if (r == 0) return true; /* peer closed (FIN) */
+        if (r == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) return true; /* RST / error */
+    }
+    return false;
+}
+
 static bool send_http_chunk(SOCKET sock, const char *data, size_t len) {
     if (len == 0) return true;
     char hdr[32];
@@ -1567,6 +1587,13 @@ static bool server_token_emit(void *vctx, int32_t token_id,
                               const char *piece, size_t piece_len) {
     gen_ctx_t *gc = (gen_ctx_t *)vctx;
     if (gc->client_err || gc->hit_eos || gc->hit_stop || gc->hit_length) return false;
+    if (InterlockedCompareExchange((volatile LONG *)&gc->srv->stop_flag, 0, 0) != 0 ||
+        (gc->srv->external_stop_flag && *gc->srv->external_stop_flag != 0) ||
+        socket_is_disconnected(gc->sock)) {
+        gc->client_err = true;
+        return false;
+    }
+    if (token_id < 0) return true; /* cancel-poll sentinel during chunked prefill */
 
     if (gc->srv->eos_token_id > 0 && token_id == gc->srv->eos_token_id) {
         gc->hit_eos = true;
@@ -1729,6 +1756,12 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
     for (uint32_t i = 0; i < req.params.n_stop; ++i) {
         size_t sl = strlen(req.params.stop[i]);
         if (sl > gc.max_stop_len) gc.max_stop_len = sl;
+    }
+
+    if (socket_is_disconnected(sock)) {
+        free(prompt_ids);
+        chat_req_free(&req);
+        return;
     }
 
     if (req.params.stream) sse_start_if_needed(&gc);
