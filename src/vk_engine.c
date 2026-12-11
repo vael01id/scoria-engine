@@ -3750,15 +3750,11 @@ static int run_gpu_layer(
                 sc_cache_pin(eng->cache, cl, a->eid);
                 a->is_hit_gpu = true;
             } else {
-                /* Tier-2 Host RAM hit: 0.03 ms DDR5 memcpy directly into zero-copy staging slot */
-                uint32_t slot_bytes = eng->pool_slot_bytes[a->cslot.pool];
+                /* Tier-2 Host RAM hit: defer AVX2 sc_stream_copy into staging to overlap with Wave A GPU compute */
                 uint32_t s = alloc_staging_slot(eng, st_used);
                 if (s == UINT32_MAX) return -14;
                 st_used[s] = true;
                 a->st_slot = s;
-                if (a->cslot.host_ptr) {
-                    memcpy(staging_slot_ptr(eng, s), a->cslot.host_ptr, slot_bytes);
-                }
                 a->is_hit_t2 = true;
             }
         } else {
@@ -3799,13 +3795,28 @@ static int run_gpu_layer(
         eng->gguf->expert_loc[il][0][SC_EXP_GATE].ggml_type,
         eng->gguf->expert_loc[il][0][SC_EXP_DOWN].ggml_type);
 
-    /* ---- Wave A: Batched Zero-Inter-Expert-Barrier Shared + All Ready Experts IN PARALLEL with NVMe ---- */
+    /* ---- Wave A: Batched Zero-Inter-Expert-Barrier Shared + All GPU-Ready Experts IN PARALLEL with T2 Copy & NVMe ---- */
     uint32_t wave_a_list[SC_MAX_ACTIVE_EXPS], n_wave_a = 0U;
+    uint32_t t2_list[SC_MAX_ACTIVE_EXPS],     n_t2     = 0U;
     for (uint32_t u = 0; u < n_act; ++u) {
         const sc_active_exp_t *a = &act[u];
-        if (a->is_hit_gpu || a->is_hit_t2 || (a->is_miss_io && a->io_done)) {
+        if (a->is_hit_gpu || (a->is_miss_io && a->io_done)) {
             wave_a_list[n_wave_a++] = u;
+        } else if (a->is_hit_t2) {
+            t2_list[n_t2++] = u;
         }
+    }
+    if (n_wave_a == 0U && L->ffn_gate_shexp.bda == 0ULL && n_t2 > 0U) {
+        for (uint32_t ti = 0U; ti < n_t2; ++ti) {
+            const sc_active_exp_t *a = &act[t2_list[ti]];
+            if (a->cslot.host_ptr) {
+                sc_stream_copy(staging_slot_ptr(eng, a->st_slot),
+                               a->cslot.host_ptr,
+                               eng->pool_slot_bytes[a->cslot.pool]);
+            }
+            wave_a_list[n_wave_a++] = t2_list[ti];
+        }
+        n_t2 = 0U;
     }
 
     cmd = comp_begin(eng);
@@ -3816,14 +3827,63 @@ static int run_gpu_layer(
                               true, L, shexp_is_q8, shexp_g);
 
     uint64_t comp_tail = 0ULL;
-    if (n_miss_io > 0U) {
-        /* Submit Wave A now so GPU computes hits+shexp WHILE NVMe streams misses! */
+    if (n_t2 > 0U || n_miss_io > 0U) {
+        /* Submit Wave A now so GPU computes hits+shexp WHILE CPU streams T2->staging & NVMe streams misses! */
         cmd_ts_mark(eng, cmd, 1U);
         comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         cmd = VK_NULL_HANDLE;
 
-        /* ---- Wave B: Poll IoRing CQ & Dispatch Misses in Overlapped Batched Passes ---- */
         uint32_t remain_io = n_miss_io;
+        if (n_t2 > 0U) {
+            for (uint32_t ti = 0U; ti < n_t2; ++ti) {
+                const sc_active_exp_t *a = &act[t2_list[ti]];
+                if (a->cslot.host_ptr) {
+                    sc_stream_copy(staging_slot_ptr(eng, a->st_slot),
+                                   a->cslot.host_ptr,
+                                   eng->pool_slot_bytes[a->cslot.pool]);
+                }
+            }
+            comp_wait(eng, comp_tail);
+            if (eng->cfg.enable_profile) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
+
+            uint32_t ready_list[SC_MAX_ACTIVE_EXPS], n_ready = 0U;
+            for (uint32_t ti = 0U; ti < n_t2; ++ti) ready_list[n_ready++] = t2_list[ti];
+            if (remain_io > 0U) {
+                uint64_t done_tags[40];
+                int32_t  done_st[40];
+                int got2 = sc_io_poll_completions_ex(eng->io, done_tags, done_st, 40U, 0U, 0U);
+                for (int g = 0; g < got2; ++g) {
+                    if (done_st[g] != SC_IO_OK) return -13;
+                    bool matched = false;
+                    for (uint32_t u = 0; u < n_act; ++u) {
+                        if (act[u].is_miss_io && !act[u].io_done && act[u].io_tag == done_tags[g]) {
+                            act[u].io_done = true;
+#ifdef SCORIA_HAS_REQUANT
+                            if (is_mtp_q4k) requant_mtp_expert_in_staging(eng, &act[u]);
+#endif
+                            ready_list[n_ready++] = u;
+                            remain_io--;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) handle_bg_io_tag(eng, done_tags[g]);
+                }
+            }
+            cmd = comp_begin(eng);
+            cmd_ts_reset_begin(eng, cmd, 16U);
+            cmd_ts_mark(eng, cmd, 0U);
+            cmd_barrier_host_to_gpu(cmd);
+            cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                                      false, L, shexp_is_q8, shexp_g);
+            if (remain_io > 0U) {
+                cmd_ts_mark(eng, cmd, 1U);
+                comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                cmd = VK_NULL_HANDLE;
+            }
+        }
+
+        /* ---- Wave B: Poll IoRing CQ & Dispatch Remaining Misses in Overlapped Batched Passes ---- */
         while (remain_io > 0U) {
             double io_t0 = now_ms(eng);
             uint64_t done_tags[40];
