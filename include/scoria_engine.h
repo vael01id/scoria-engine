@@ -28,6 +28,7 @@ typedef struct {
     bool        prefetch_markov;    /* Phase 6 opt-in: online Markov top-2 cross-layer prefetch (lossless) */
     double      max_cache_mib;      /* 0.0 = full auto <=10.0 GB budget; >0 = cap for tests */
     uint32_t    n_threads;          /* 0 -> auto CPU threads for startup requant */
+    const char *warm_cache_path;    /* optional ~42 KB hot-expert frequency file to pre-warm at startup */
 } sc_engine_config_t;
 
 typedef struct {
@@ -142,6 +143,9 @@ void                    sc_engine_state_snap_free(sc_engine_state_snap_t *snap);
 void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out);
 void sc_engine_reset_telemetry(sc_engine_t *eng);
 void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp);
+
+/* Persist (merge) observed expert routing frequencies (~42 KB) for sequential startup pre-warm */
+int  sc_engine_save_hot_cache(const sc_engine_t *eng, const char *path);
 
 #ifdef __cplusplus
 }

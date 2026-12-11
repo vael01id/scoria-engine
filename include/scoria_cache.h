@@ -53,6 +53,7 @@ typedef struct {
     double   hard_ceiling_mb;         /* decimal MB cap (0 -> default 10,000 MB = 10.0 GB) */
     uint32_t explicit_slots[SC_TIER_COUNT][SC_POOL_COUNT]; /* optional exact override */
     uint32_t pool_slot_bytes_override[SC_POOL_COUNT];      /* optional slot byte override (0 = default) */
+    bool     prefer_free_slot_on_evict;                    /* true -> place new/evicted into freed tier (0 cascade demotes) */
     bool     alloc_tier2_host_ram;    /* true -> VirtualAlloc real pinned RAM for Tier-2 */
     bool     enable_embd_cache;       /* true -> allocate 4,096-entry hot token_embd cache */
     uint32_t embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (4096) */

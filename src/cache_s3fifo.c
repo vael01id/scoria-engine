@@ -104,6 +104,7 @@ struct sc_cache {
     uint32_t          gseq[N_KEYS];
     sc_cache_stats_t  st;
     sc_embd_cache_t  *embd;
+    bool              prefer_free_slot_on_evict;
 };
 
 /* Exact preset slot splits [tier][pool]: MiB totals match the plan to the KiB. */
@@ -202,6 +203,7 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     *out = NULL;
     sc_cache_t *c = (sc_cache_t *)calloc(1, sizeof(sc_cache_t));
     if (!c) return -1;
+    c->prefer_free_slot_on_evict = cfg->prefer_free_slot_on_evict;
     compute_sizing(cfg, &c->sz);
     memset(c->lookup, 0xFF, sizeof(c->lookup));
 
@@ -243,8 +245,13 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
                 x->host_owned = true;
                 for (uint32_t sl = 0; sl < x->slabs; ++sl) {
                     uint32_t ns = x->n - sl * x->sps < x->sps ? x->n - sl * x->sps : x->sps;
-                    x->host[sl] = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)ns * x->slot_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    SIZE_T sz_b = (SIZE_T)ns * x->slot_bytes;
+                    x->host[sl] = (uint8_t *)VirtualAlloc(NULL, sz_b, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                     if (!x->host[sl]) { sc_cache_destroy(c); return -3; }
+                    /* Pre-fault 4 KB pages once at startup to eliminate ~0.75 ms/expert runtime zero-page faults */
+                    if (c->prefer_free_slot_on_evict) {
+                        for (SIZE_T off = 0; off < sz_b; off += 4096U) x->host[sl][off] = 0U;
+                    }
                 }
             }
         }
@@ -381,10 +388,12 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     int32_t ex = c->lookup[layer][expert];
     if (ex >= 0) { pl->target_slot = slot_desc(c, c->ents[ex].tier, p, c->ents[ex].slot, &c->ents[ex]); return 0; }
     if (!c->sz.pool_slots[p]) return -1;
+    int evicted_tier = -1;
     if (!c->ent_free_n[p]) {
         int32_t v = s3_evict(&c->s3[p], c->ents, &c->st.promotions);
         if (v < 0) return -2;
         ent_t *e = &c->ents[v];
+        evicted_tier = (int)e->tier;
         tp_t  *x = &c->tp[e->tier][p];
         x->owner[e->slot] = -1;
         x->free[x->free_n++] = e->slot;
@@ -395,8 +404,26 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
         pl->evicted_layer = (uint8_t)(e->key >> 8);
         pl->evicted_expert = (uint8_t)(e->key & 0xFFU);
     }
+    bool gh = ghost_take(&c->s3[p], key);
     int t0 = next_tier(c, p, -1);
+    if (c->prefer_free_slot_on_evict) {
+        if (evicted_tier >= 0) {
+            if (gh && evicted_tier == SC_TIER_2 && c->tp[SC_TIER_1B][p].n > 0U) {
+                t0 = SC_TIER_1B;
+            } else {
+                t0 = evicted_tier;
+            }
+        } else {
+            for (int cand = 0; cand < SC_TIER_COUNT; ++cand) {
+                if (c->tp[cand][p].free_n > 0U) { t0 = cand; break; }
+            }
+        }
+    }
     int32_t s = take_slot(c, p, t0, pl);
+    if (s < 0 && c->prefer_free_slot_on_evict && evicted_tier >= 0 && t0 != evicted_tier) {
+        t0 = evicted_tier;
+        s = take_slot(c, p, t0, pl);
+    }
     if (s < 0) return -2;
     uint32_t ei = c->ent_free[p][--c->ent_free_n[p]];
     ent_t   *e  = &c->ents[ei];
@@ -404,7 +431,6 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     e->key = key;
     e->tier = (uint8_t)t0;
     e->slot = (uint32_t)s;
-    bool gh = ghost_take(&c->s3[p], key);
     s3_admit(&c->s3[p], c->ents, ei, gh);
     c->tp[t0][p].owner[s] = (int32_t)ei;
     c->lookup[layer][expert] = (int32_t)ei;

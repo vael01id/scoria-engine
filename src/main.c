@@ -242,6 +242,9 @@ static void print_usage(void) {
         "  --force-io-fallback      Use OVERLAPPED+IOCP instead of Win11 IoRing\n"
         "  --max-cache-mib <f>      Optional expert cache cap in MiB (0 = auto <=10 GB)\n"
         "  --threads <n>            CPU threads for startup requant\n"
+        "  --warm-cache <path>      Pre-warm cache sequentially from ~42 KB hot-expert file\n"
+        "  --save-hot-cache <path>  Merge & save observed expert frequencies on exit\n"
+        "  --hot-cache <path>       Shorthand: both --warm-cache and --save-hot-cache\n"
     );
 }
 
@@ -255,6 +258,7 @@ int main(int argc, char **argv) {
     const char *model_dir = "C:\\models\\qwen4-35b-a3b";
     const char *prompt    = NULL;
     const char *bind_host = "127.0.0.1";
+    const char *save_hot_path = NULL;
     int32_t     max_tok   = 256;
     uint16_t    serve_port = 0;
     size_t      prefix_slots = SC_HTTP_DEFAULT_CACHE_SLOTS;
@@ -325,6 +329,14 @@ int main(int argc, char **argv) {
             ecfg.max_cache_mib = atof(argv[++i]);
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             ecfg.n_threads = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--warm-cache") == 0 && i + 1 < argc) {
+            ecfg.warm_cache_path = argv[++i];
+        } else if (strcmp(argv[i], "--save-hot-cache") == 0 && i + 1 < argc) {
+            save_hot_path = argv[++i];
+        } else if (strcmp(argv[i], "--hot-cache") == 0 && i + 1 < argc) {
+            const char *hp_arg = argv[++i];
+            ecfg.warm_cache_path = hp_arg;
+            save_hot_path        = hp_arg;
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
@@ -464,6 +476,9 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    if (save_hot_path && app.eng) {
+        sc_engine_save_hot_cache(app.eng, save_hot_path);
+    }
     sc_spec_free(app.spec);
     free(app.logits_buf);
     free(app.h_buf);
