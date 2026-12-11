@@ -130,9 +130,40 @@ static uint32_t reap(sc_io_t *io, DWORD timeout_ms) {
     return n;
 }
 
-/* Block (bounded) until at least one more CQE may be available. */
-static void wait_some(sc_io_t *io, DWORD ms) {
+/* Minimum number of sub-SQE completions required to finish at least `need_ops` active ops. */
+static uint32_t min_subs_for_ops(const sc_io_t *io, uint32_t need_ops) {
+    if (need_ops == 0 || io->active_ops == 0 || io->inflight_subs == 0) return 0;
+    if (need_ops >= io->active_ops) return io->inflight_subs;
+    /* Collect remaining counts of active ops (MAX_OPS is small: 128) */
+    uint32_t rem[MAX_OPS], n = 0;
+    for (uint32_t i = 0; i < MAX_OPS; ++i) {
+        if (io->ops[i].remaining > 0) rem[n++] = io->ops[i].remaining;
+    }
+    if (n == 0) return 0;
+    if (need_ops >= n) return io->inflight_subs;
+    /* Partial selection sort for the `need_ops` smallest counts */
+    uint32_t sum = 0;
+    for (uint32_t k = 0; k < need_ops; ++k) {
+        uint32_t best = k;
+        for (uint32_t j = k + 1; j < n; ++j) {
+            if (rem[j] < rem[best]) best = j;
+        }
+        uint32_t tmp = rem[k]; rem[k] = rem[best]; rem[best] = tmp;
+        sum += rem[k];
+    }
+    return sum > io->inflight_subs ? io->inflight_subs : sum;
+}
+
+/* Block (bounded) until at least `wait_subs` more CQEs are available. */
+static void wait_some(sc_io_t *io, DWORD ms, uint32_t wait_subs) {
     if (io->backend != SC_IO_BACKEND_IORING) return; /* IOCP waits inside reap() */
+    if (wait_subs < 1U) wait_subs = 1U;
+    if (wait_subs > io->inflight_subs && io->inflight_subs > 0) wait_subs = io->inflight_subs;
+    if (io->ver >= IORING_VERSION_2 && wait_subs > 0) {
+        /* Kernel waits directly for `wait_subs` CQEs in 1 syscall (avoids 3x per-sub-read event wakeups) */
+        HRESULT hr = SubmitIoRing(io->ring, wait_subs, ms, NULL);
+        if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) return;
+    }
     if (io->cq_event) {
         /* IORING_VERSION_1 may miss the event edge: cap the wait at 1 ms */
         WaitForSingleObject(io->cq_event, io->ver < IORING_VERSION_2 && ms > 1 ? 1 : ms);
@@ -191,7 +222,7 @@ static int begin_op(sc_io_t *io, uint32_t n, uint64_t tag, uint32_t *out_op) {
     if (io->n_pend + n > io->sq_size && sc_io_flush(io) != SC_IO_OK) return SC_IO_ESYS;
     while (io->inflight_subs + n > io->sub_cap) {
         if (sc_io_flush(io) != SC_IO_OK) return SC_IO_ESYS;
-        if (!reap(io, 1)) wait_some(io, 1);
+        if (!reap(io, 1)) wait_some(io, 1, 1U);
     }
     uint32_t op = io->op_free[--io->op_free_n];
     io->ops[op] = (sc_op_t){ tag, n, SC_IO_OK };
@@ -295,8 +326,12 @@ int sc_io_poll_completions_ex(sc_io_t *io, uint64_t *out_tags, int32_t *out_stat
         ULONGLONG el = GetTickCount64() - t0;
         if (timeout_ms != INFINITE && el >= timeout_ms) break;
         DWORD left = timeout_ms == INFINITE ? 100 : (DWORD)(timeout_ms - el);
-        if (io->backend == SC_IO_BACKEND_IORING) wait_some(io, left);
-        else reap(io, left);
+        if (io->backend == SC_IO_BACKEND_IORING) {
+            uint32_t need_ops = (wait_min > io->done_n) ? (wait_min - io->done_n) : 1U;
+            wait_some(io, left, min_subs_for_ops(io, need_ops));
+        } else {
+            reap(io, left);
+        }
     }
     uint32_t n = io->done_n < max_tags ? io->done_n : max_tags;
     for (uint32_t i = 0; i < n; ++i) {
@@ -423,7 +458,7 @@ void sc_io_close(sc_io_t *io) {
     if (!io) return;
     sc_io_flush(io);
     for (int i = 0; i < 10000 && io->active_ops; ++i) {
-        if (!reap(io, 1)) wait_some(io, 1);
+        if (!reap(io, 1)) wait_some(io, 1, 1U);
     }
     if (io->ring)     CloseIoRing(io->ring);
     if (io->cq_event) CloseHandle(io->cq_event);

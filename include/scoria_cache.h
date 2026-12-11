@@ -52,6 +52,7 @@ typedef struct {
     double   non_cache_mib;           /* resident backbone + KV + scratch + runtime MiB */
     double   hard_ceiling_mb;         /* decimal MB cap (0 -> default 10,000 MB = 10.0 GB) */
     uint32_t explicit_slots[SC_TIER_COUNT][SC_POOL_COUNT]; /* optional exact override */
+    uint32_t pool_slot_bytes_override[SC_POOL_COUNT];      /* optional slot byte override (0 = default) */
     bool     alloc_tier2_host_ram;    /* true -> VirtualAlloc real pinned RAM for Tier-2 */
     bool     enable_embd_cache;       /* true -> allocate 4,096-entry hot token_embd cache */
     uint32_t embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (4096) */
@@ -124,6 +125,7 @@ typedef struct {
     uint32_t slots[SC_TIER_COUNT][SC_POOL_COUNT];
     uint32_t total_slots;
     uint32_t pool_slots[SC_POOL_COUNT];
+    uint32_t pool_slot_bytes[SC_POOL_COUNT];
     uint32_t pool_small_cap[SC_POOL_COUNT];
     uint32_t pool_main_cap[SC_POOL_COUNT];
     uint32_t pool_ghost_cap[SC_POOL_COUNT];
@@ -174,6 +176,13 @@ bool sc_cache_lookup(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_c
  * Populates out_plan with any Tier-1A->1B->2 demotion transfers and final target_slot.
  */
 int sc_cache_insert(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_cache_plan_t *out_plan);
+
+/*
+ * Directly admit a pre-warmed hot expert into Main FIFO (freq=1) in a free slot
+ * at preferred_tier (falling back to lower tiers if full) without counting as a miss.
+ * Returns 0 on success, 1 if already present, -2 if pool full.
+ */
+int sc_cache_prewarm_slot(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_tier_t preferred_tier, sc_cache_slot_t *out_slot);
 
 /*
  * Re-promote a Tier-2 (or Tier-1B) cached expert up to target_tier (Tier-1A or Tier-1B),

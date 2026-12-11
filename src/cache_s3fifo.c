@@ -113,6 +113,21 @@ static const uint32_t PRESET_SLOTS[2][SC_TIER_COUNT][SC_POOL_COUNT] = {
 };
 static const double PRESET_NON_CACHE_MIB[2] = { 3155.47, 2289.86 };
 
+static uint32_t eff_slot_bytes(const sc_cache_config_t *cfg, uint32_t p) {
+    if (cfg && cfg->pool_slot_bytes_override[p] > 0U) return cfg->pool_slot_bytes_override[p];
+    return sc_cache_pool_slot_bytes((sc_pool_id_t)p);
+}
+
+static double slot_mib_sz(const uint32_t sb[SC_POOL_COUNT], uint32_t p) { return sb[p] / 1048576.0; }
+
+static double slots_mib_sz(const uint32_t s[SC_TIER_COUNT][SC_POOL_COUNT], const uint32_t sb[SC_POOL_COUNT], int tier) {
+    double m = 0;
+    for (int t = 0; t < SC_TIER_COUNT; ++t)
+        for (uint32_t p = 0; p < SC_POOL_COUNT; ++p)
+            if (tier < 0 || tier == t) m += s[t][p] * slot_mib_sz(sb, p);
+    return m;
+}
+
 static double slot_mib(uint32_t p) { return sc_cache_pool_slot_bytes((sc_pool_id_t)p) / 1048576.0; }
 
 static double slots_mib(const uint32_t s[SC_TIER_COUNT][SC_POOL_COUNT], int tier) {
@@ -149,6 +164,7 @@ sc_cache_config_t sc_cache_config_budgets(double t1a, double t1b, double t2, dou
 
 static void compute_sizing(const sc_cache_config_t *cfg, sc_cache_sizing_t *z) {
     memset(z, 0, sizeof(*z));
+    for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) z->pool_slot_bytes[p] = eff_slot_bytes(cfg, p);
     bool expl = false;
     for (int t = 0; t < SC_TIER_COUNT; ++t)
         for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) expl |= cfg->explicit_slots[t][p] != 0;
@@ -156,11 +172,11 @@ static void compute_sizing(const sc_cache_config_t *cfg, sc_cache_sizing_t *z) {
         double ref = slots_mib(PRESET_SLOTS[0], t); /* pool byte-share per tier from exact preset */
         for (uint32_t p = 0; p < SC_POOL_COUNT; ++p)
             z->slots[t][p] = expl ? cfg->explicit_slots[t][p]
-                : (uint32_t)floor(cfg->tier_mib[t] * (PRESET_SLOTS[0][t][p] * slot_mib(p) / ref) / slot_mib(p) + 1e-6);
+                : (uint32_t)floor(cfg->tier_mib[t] * (PRESET_SLOTS[0][t][p] * slot_mib(p) / ref) / slot_mib_sz(z->pool_slot_bytes, p) + 1e-6);
     }
     double ceil_mb = cfg->hard_ceiling_mb > 0 ? cfg->hard_ceiling_mb : SC_CACHE_HARD_CEILING_MB;
     double avail   = ceil_mb * 1e6 / 1048576.0 - cfg->non_cache_mib;
-    while (slots_mib(z->slots, -1) > avail + 1e-9) { /* shed Tier-2 first, then 1B, then 1A */
+    while (slots_mib_sz(z->slots, z->pool_slot_bytes, -1) > avail + 1e-9) { /* shed Tier-2 first, then 1B, then 1A */
         int t = SC_TIER_COUNT - 1;
         while (t >= 0 && !(z->slots[t][0] | z->slots[t][1] | z->slots[t][2])) --t;
         if (t < 0) break;
@@ -176,8 +192,8 @@ static void compute_sizing(const sc_cache_config_t *cfg, sc_cache_sizing_t *z) {
         z->pool_ghost_cap[p] = z->pool_main_cap[p] ? z->pool_main_cap[p] : z->pool_slots[p];
         z->total_slots += z->pool_slots[p];
     }
-    for (int t = 0; t < SC_TIER_COUNT; ++t) z->tier_mib[t] = slots_mib(z->slots, t);
-    z->total_cache_mib = slots_mib(z->slots, -1);
+    for (int t = 0; t < SC_TIER_COUNT; ++t) z->tier_mib[t] = slots_mib_sz(z->slots, z->pool_slot_bytes, t);
+    z->total_cache_mib = slots_mib_sz(z->slots, z->pool_slot_bytes, -1);
     z->total_engine_gb = (z->total_cache_mib + cfg->non_cache_mib) * 1048576.0 / 1e9;
 }
 
@@ -215,7 +231,7 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
         for (int t = 0; t < SC_TIER_COUNT; ++t) {
             tp_t *x = &c->tp[t][p];
             x->n = c->sz.slots[t][p];
-            x->slot_bytes = sc_cache_pool_slot_bytes((sc_pool_id_t)p);
+            x->slot_bytes = c->sz.pool_slot_bytes[p];
             x->sps   = (uint32_t)(SC_CACHE_MAX_SLAB_BYTES / x->slot_bytes);
             x->slabs = (x->n + x->sps - 1U) / x->sps;
             x->owner = (int32_t *)cur; cur += x->n;
@@ -393,13 +409,50 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     c->tp[t0][p].owner[s] = (int32_t)ei;
     c->lookup[layer][expert] = (int32_t)ei;
     c->st.nvme_misses++;
-    c->st.bytes_read_nvme += sc_cache_pool_slot_bytes((sc_pool_id_t)p);
+    c->st.bytes_read_nvme += c->sz.pool_slot_bytes[p];
     c->st.ghost_hits += gh;
     pl->was_ghost_hit = gh;
     pl->target_slot = slot_desc(c, (uint32_t)t0, p, (uint32_t)s, e);
     sc_cache_slot_t none;
     memset(&none, 0, sizeof(none));
-    add_xfer(pl, pl->n_xfers, SC_XFER_LOAD_NVME, e, sc_cache_pool_slot_bytes((sc_pool_id_t)p), none, pl->target_slot);
+    add_xfer(pl, pl->n_xfers, SC_XFER_LOAD_NVME, e, c->sz.pool_slot_bytes[p], none, pl->target_slot);
+    return 0;
+}
+
+int sc_cache_prewarm_slot(
+    sc_cache_t      *c,
+    uint32_t         layer,
+    uint32_t         expert,
+    sc_tier_t        preferred_tier,
+    sc_cache_slot_t *out_slot
+) {
+    if (!c || !key_ok(layer, expert) || preferred_tier >= SC_TIER_COUNT) return -1;
+    uint32_t p = sc_cache_pool_for_layer(layer), key = (layer << 8) | expert;
+    if (c->lookup[layer][expert] >= 0) return 1; /* already present */
+    if (!c->ent_free_n[p]) return -2;            /* pool full */
+    int t = (int)preferred_tier;
+    if (c->tp[t][p].free_n == 0U) {
+        t = -1;
+        for (int cand = (int)preferred_tier; cand < SC_TIER_COUNT; ++cand) {
+            if (c->tp[cand][p].free_n > 0U) { t = cand; break; }
+        }
+        if (t < 0) return -2;
+    }
+    tp_t *x = &c->tp[t][p];
+    uint32_t s  = x->free[--x->free_n];
+    uint32_t ei = c->ent_free[p][--c->ent_free_n[p]];
+    ent_t   *e  = &c->ents[ei];
+    memset(e, 0, sizeof(*e));
+    e->key     = key;
+    e->tier    = (uint8_t)t;
+    e->slot    = s;
+    e->freq    = 1U; /* scan-resistant: survives 1 clock hand pass */
+    e->in_main = 1U;
+    e->ref     = 1U;
+    q_push(&c->s3[p].main, ei);
+    x->owner[s] = (int32_t)ei;
+    c->lookup[layer][expert] = (int32_t)ei;
+    if (out_slot) *out_slot = slot_desc(c, (uint32_t)t, p, s, e);
     return 0;
 }
 

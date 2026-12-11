@@ -2,13 +2,14 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common_bda.glsl"
 
-/* Routed expert SwiGLU shader supporting all 3 AD-IQ4_XS expert classes, M = 1..4,
+/* Routed expert SwiGLU shader supporting all AD-IQ4_XS + Q4_K MTP expert classes, M = 1..4,
  * load-once weight amortization across M, 2-rows/Wave32 Stage 1 (100% lane util for ff_dim=512),
  * and multi-expert batched dispatch (pc.accum == 2u: pc.gate_bda = ExpDescBuf, gy = n_batch).
  *
  *   EXP_CLASS = 0: Class A (L3..32)        gate=IQ4_XS, up=IQ4_XS, down=Q4_K
  *   EXP_CLASS = 1: Class B (L0..2, L33..39) gate=Q5_K,  up=Q5_K,   down=Q5_K
  *   EXP_CLASS = 2: Class C (L40 MTP)        gate=Q8_0,  up=Q8_0,   down=Q8_0
+ *   EXP_CLASS = 3: Class C-Q4K (L40 MTP)    gate=Q4_K,  up=Q4_K,   down=Q4_K
  */
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -54,6 +55,47 @@ layout(push_constant) uniform Push {
 /* LDS for STAGE == 2 */
 shared float     s_h[4][512];
 shared BlockQ8_1 s_hq[4][16];
+
+void dot_q4k_m4(
+    uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
+    BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
+    inout float a0, inout float a1, inout float a2, inout float a3
+) {
+    BlockQ4_KBuf W = BlockQ4_KBuf(w_bda);
+    uint blk = row * n_blk + (sb >> 3u);
+    uint is  = sb & 7u;
+    float dw   = float(W.b[blk].d);
+    float dmin = float(W.b[blk].dmin);
+    uint sc, mn;
+    sc_get_scale_min_k4(is, W.b[blk].scales, sc, mn);
+    float ds = dw * float(sc);
+    float ms = dmin * float(mn);
+    uint qbase = (is >> 1u) * 8u;
+    uint nsh   = (is & 1u) * 4u;
+
+    uint wq[8];
+    for (uint u = 0u; u < 8u; ++u) {
+        wq[u] = (W.b[blk].qs[qbase + u] >> nsh) & 0x0F0F0F0Fu;
+    }
+    int d0 = 0;
+    for (uint u = 0u; u < 8u; ++u) d0 += dotPacked4x8EXT(int(wq[u]), int(x0.qs[u]));
+    a0 += ds * float(x0.d) * float(d0) - ms * float(x0.s);
+    if (M > 1u) {
+        int d1 = 0;
+        for (uint u = 0u; u < 8u; ++u) d1 += dotPacked4x8EXT(int(wq[u]), int(x1.qs[u]));
+        a1 += ds * float(x1.d) * float(d1) - ms * float(x1.s);
+    }
+    if (M > 2u) {
+        int d2 = 0;
+        for (uint u = 0u; u < 8u; ++u) d2 += dotPacked4x8EXT(int(wq[u]), int(x2.qs[u]));
+        a2 += ds * float(x2.d) * float(d2) - ms * float(x2.s);
+    }
+    if (M > 3u) {
+        int d3 = 0;
+        for (uint u = 0u; u < 8u; ++u) d3 += dotPacked4x8EXT(int(wq[u]), int(x3.qs[u]));
+        a3 += ds * float(x3.d) * float(d3) - ms * float(x3.s);
+    }
+}
 
 void dot_gate_up_m4(
     uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
@@ -153,6 +195,8 @@ void dot_gate_up_m4(
             for (uint u = 0u; u < 8u; ++u) d3 += dotPacked4x8EXT(int(wq[u]), int(x3.qs[u]));
             a3 += ds * float(x3.d) * float(d3) - ms * float(x3.s);
         }
+    } else if (EXP_CLASS == 3u) {
+        dot_q4k_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
     } else {
         uint nb32 = n_blk << 3u;
         BlockQ8_0 w = BlockQ8_0Buf(w_bda).b[row * nb32 + sb];
@@ -187,41 +231,8 @@ void dot_down_m4(
     BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
     inout float a0, inout float a1, inout float a2, inout float a3
 ) {
-    if (EXP_CLASS == 0u) {
-        BlockQ4_KBuf W = BlockQ4_KBuf(w_bda);
-        uint blk = row * n_blk + (sb >> 3u);
-        uint is  = sb & 7u;
-        float dw   = float(W.b[blk].d);
-        float dmin = float(W.b[blk].dmin);
-        uint sc, mn;
-        sc_get_scale_min_k4(is, W.b[blk].scales, sc, mn);
-        float ds = dw * float(sc);
-        float ms = dmin * float(mn);
-        uint qbase = (is >> 1u) * 8u;
-        uint nsh   = (is & 1u) * 4u;
-
-        uint wq[8];
-        for (uint u = 0u; u < 8u; ++u) {
-            wq[u] = (W.b[blk].qs[qbase + u] >> nsh) & 0x0F0F0F0Fu;
-        }
-        int d0 = 0;
-        for (uint u = 0u; u < 8u; ++u) d0 += dotPacked4x8EXT(int(wq[u]), int(x0.qs[u]));
-        a0 += ds * float(x0.d) * float(d0) - ms * float(x0.s);
-        if (M > 1u) {
-            int d1 = 0;
-            for (uint u = 0u; u < 8u; ++u) d1 += dotPacked4x8EXT(int(wq[u]), int(x1.qs[u]));
-            a1 += ds * float(x1.d) * float(d1) - ms * float(x1.s);
-        }
-        if (M > 2u) {
-            int d2 = 0;
-            for (uint u = 0u; u < 8u; ++u) d2 += dotPacked4x8EXT(int(wq[u]), int(x2.qs[u]));
-            a2 += ds * float(x2.d) * float(d2) - ms * float(x2.s);
-        }
-        if (M > 3u) {
-            int d3 = 0;
-            for (uint u = 0u; u < 8u; ++u) d3 += dotPacked4x8EXT(int(wq[u]), int(x3.qs[u]));
-            a3 += ds * float(x3.d) * float(d3) - ms * float(x3.s);
-        }
+    if (EXP_CLASS == 0u || EXP_CLASS == 3u) {
+        dot_q4k_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
     } else {
         /* EXP_CLASS 1 (Q5_K) and 2 (Q8_0) share the exact same format as gate/up */
         dot_gate_up_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
