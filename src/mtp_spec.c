@@ -29,6 +29,7 @@ struct sc_spec_ctx {
     float    *h_all;       /* [(1 + SC_MTP_MAX_K) * h_dim] */
     float    *h_mtp[2];    /* ping-pong buffers [h_dim] for iterative MTP */
     bool      has_last_h;
+    uint32_t  last_h_slot; /* GPU-resident h_nextn slot index for zero-copy greedy MTP */
 
     /* Logit & probability scratch buffers */
     float          *logits_all;    /* [(1 + SC_MTP_MAX_K) * vocab_size] */
@@ -357,7 +358,8 @@ int sc_spec_reset(
         memcpy(ctx->hist, prompt_tokens, n_prompt * sizeof(int32_t));
         ctx->hist_len = n_prompt;
     }
-    ctx->pos = start_pos;
+    ctx->pos         = start_pos;
+    ctx->last_h_slot = 0U;
     if (last_h_nextn && ctx->last_h && ctx->be.h_dim > 0U) {
         memcpy(ctx->last_h, last_h_nextn, (size_t)ctx->be.h_dim * sizeof(float));
         ctx->has_last_h = true;
@@ -498,26 +500,33 @@ int sc_spec_step(
     }
 
     /* 2. Phase 5 Iterative 1-layer MTP draft fallback */
-    if (k_drafted == 0U && ctx->cur_k > 0U && ctx->be.mtp_step &&
+    const bool use_gpu_greedy = greedy && (ctx->be.forward_batch_greedy != NULL);
+    if (k_drafted == 0U && ctx->cur_k > 0U &&
+        (use_gpu_greedy ? (ctx->be.mtp_step_greedy != NULL) : (ctx->be.mtp_step != NULL)) &&
         (ctx->be.h_dim == 0U || ctx->has_last_h)) {
         const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
         int32_t d_in = cur_tok;
         for (uint32_t j = 0U; j < ctx->cur_k; ++j) {
-            float *h_out = (ctx->be.h_dim > 0U) ? ctx->h_mtp[j & 1U] : NULL;
-            int mrc = ctx->be.mtp_step(ctx->be.ctx, d_in, h_in, ctx->draft_logits, h_out);
-            if (mrc != 0) break;
-
-            int32_t d_tok;
-            if (greedy) {
-                d_tok = argmax_logits(ctx->draft_logits, V);
+            int32_t d_tok = 0;
+            if (use_gpu_greedy) {
+                int mrc = ctx->be.mtp_step_greedy(ctx->be.ctx, d_in, j, ctx->last_h_slot, &d_tok);
+                if (mrc != 0) break;
             } else {
-                float *q_buf = ctx->draft_probs + (size_t)j * (size_t)V;
-                if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf) != 0) return -3;
-                d_tok = sample_from_probs(ctx, q_buf);
+                float *h_out = (ctx->be.h_dim > 0U) ? ctx->h_mtp[j & 1U] : NULL;
+                int mrc = ctx->be.mtp_step(ctx->be.ctx, d_in, h_in, ctx->draft_logits, h_out);
+                if (mrc != 0) break;
+
+                if (greedy) {
+                    d_tok = argmax_logits(ctx->draft_logits, V);
+                } else {
+                    float *q_buf = ctx->draft_probs + (size_t)j * (size_t)V;
+                    if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf) != 0) return -3;
+                    d_tok = sample_from_probs(ctx, q_buf);
+                }
+                h_in = h_out;
             }
             batch[1U + j] = d_tok;
             d_in = d_tok;
-            h_in = h_out;
             k_drafted++;
         }
         if (k_drafted > 0U) {
@@ -527,12 +536,18 @@ int sc_spec_step(
 
     /* 3. Batched target verification: [cur_tok, draft_0, ..., draft_{k-1}] in ONE call */
     const uint32_t n_batch = 1U + k_drafted;
-    int frc = ctx->be.forward_batch(
-        ctx->be.ctx, batch, n_batch,
-        ctx->logits_all,
-        (ctx->be.h_dim > 0U) ? ctx->h_all : NULL
-    );
-    if (frc != 0) return frc;
+    int32_t greedy_ids[1U + SC_MTP_MAX_K];
+    if (use_gpu_greedy) {
+        int frc = ctx->be.forward_batch_greedy(ctx->be.ctx, batch, n_batch, greedy_ids);
+        if (frc != 0) return frc;
+    } else {
+        int frc = ctx->be.forward_batch(
+            ctx->be.ctx, batch, n_batch,
+            ctx->logits_all,
+            (ctx->be.h_dim > 0U) ? ctx->h_all : NULL
+        );
+        if (frc != 0) return frc;
+    }
 
     /* 4. Exact lossless verification (greedy or stochastic rejection sampling) */
     uint32_t accepted = 0U;
@@ -540,8 +555,9 @@ int sc_spec_step(
 
     if (greedy) {
         for (uint32_t i = 0U; i < k_drafted; ++i) {
-            const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
-            int32_t t_tok = argmax_logits(t_logits, V);
+            int32_t t_tok = use_gpu_greedy
+                          ? greedy_ids[i]
+                          : argmax_logits(ctx->logits_all + (size_t)i * (size_t)V, V);
             if (t_tok == batch[1U + i]) {
                 out_tokens[accepted++] = t_tok;
             } else {
@@ -550,7 +566,9 @@ int sc_spec_step(
             }
         }
         /* All k drafts accepted -> emit bonus token from logits_all[k] */
-        next_tok = argmax_logits(ctx->logits_all + (size_t)k_drafted * (size_t)V, V);
+        next_tok = use_gpu_greedy
+                 ? greedy_ids[k_drafted]
+                 : argmax_logits(ctx->logits_all + (size_t)k_drafted * (size_t)V, V);
     } else {
         for (uint32_t i = 0U; i < k_drafted; ++i) {
             const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
@@ -624,8 +642,11 @@ verify_done:
 
     /* Save verified trunk hidden state from last accepted position BEFORE any rollback */
     if (ctx->be.h_dim > 0U) {
-        memcpy(ctx->last_h, ctx->h_all + (size_t)accepted * (size_t)ctx->be.h_dim,
-               (size_t)ctx->be.h_dim * sizeof(float));
+        ctx->last_h_slot = accepted;
+        if (!use_gpu_greedy) {
+            memcpy(ctx->last_h, ctx->h_all + (size_t)accepted * (size_t)ctx->be.h_dim,
+                   (size_t)ctx->be.h_dim * sizeof(float));
+        }
         ctx->has_last_h = true;
     }
 

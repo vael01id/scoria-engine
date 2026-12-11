@@ -131,6 +131,22 @@ int sc_engine_mtp_step(
     float       *out_h_nextn_next
 );
 
+/* Zero-copy GPU greedy forward + GPU-resident h_nextn MTP draft (G6) */
+int sc_engine_forward_greedy(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    int32_t       *out_argmax_ids
+);
+
+int sc_engine_mtp_step_greedy(
+    sc_engine_t *eng,
+    int32_t      token,
+    uint32_t     step_idx,
+    uint32_t     h_select_idx,
+    int32_t     *out_argmax_id
+);
+
 /* State snapshot & rollback (DeltaNet 60 MiB + Conv1D 3.2 MiB + PLE hist + KV/indexer pos) */
 sc_engine_state_snap_t *sc_engine_state_snap_create(const sc_engine_t *eng);
 int                     sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap);

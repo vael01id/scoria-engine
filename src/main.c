@@ -42,6 +42,14 @@ static int vk_mtp(void *ctx, int32_t tok, const float *h_in, float *out_logits, 
     return sc_engine_mtp_step((sc_engine_t *)ctx, tok, h_in, out_logits, out_h);
 }
 
+static int vk_fb_greedy(void *ctx, const int32_t *toks, uint32_t n, int32_t *out_ids) {
+    return sc_engine_forward_greedy((sc_engine_t *)ctx, toks, n, out_ids);
+}
+
+static int vk_mtp_greedy(void *ctx, int32_t tok, uint32_t step_idx, uint32_t h_sel, int32_t *out_id) {
+    return sc_engine_mtp_step_greedy((sc_engine_t *)ctx, tok, step_idx, h_sel, out_id);
+}
+
 static int vk_trunc(void *ctx, uint32_t new_pos) {
     sc_engine_t *eng = (sc_engine_t *)ctx;
     if (sc_engine_has_checkpoint(eng, new_pos)) {
@@ -388,15 +396,17 @@ int main(int argc, char **argv) {
     app.h_buf      = (float *)malloc((size_t)hp->hc_count * hp->hidden_size * sizeof(float));
 
     sc_spec_backend_t sb = {
-        .ctx            = app.eng,
-        .vocab_size     = hp->vocab_size,
-        .h_dim          = hp->hc_count * hp->hidden_size,
-        .snap           = NULL,
-        .forward_batch  = vk_fb,
-        .mtp_step       = sc_engine_has_mtp(app.eng) ? vk_mtp : NULL,
-        .state_capture  = NULL,
-        .state_restore  = NULL,
-        .state_truncate = vk_trunc
+        .ctx                  = app.eng,
+        .vocab_size           = hp->vocab_size,
+        .h_dim                = hp->hc_count * hp->hidden_size,
+        .snap                 = NULL,
+        .forward_batch        = vk_fb,
+        .mtp_step             = sc_engine_has_mtp(app.eng) ? vk_mtp : NULL,
+        .state_capture        = NULL,
+        .state_restore        = NULL,
+        .state_truncate       = vk_trunc,
+        .forward_batch_greedy = vk_fb_greedy,
+        .mtp_step_greedy      = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");

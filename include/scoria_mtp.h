@@ -58,6 +58,10 @@ typedef struct sc_spec_backend {
     int (*state_capture)(void *ctx, void *snap);
     int (*state_restore)(void *ctx, void *snap);
     int (*state_truncate)(void *ctx, uint32_t new_pos);
+
+    /* Optional zero-copy GPU greedy callbacks (NULL = fallback to CPU logits/argmax) */
+    int (*forward_batch_greedy)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_argmax_ids);
+    int (*mtp_step_greedy)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t *out_argmax_id);
 } sc_spec_backend_t;
 
 typedef struct {
