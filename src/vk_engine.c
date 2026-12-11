@@ -349,6 +349,7 @@ typedef struct {
     uint32_t        ne1;  /* N */
     uint64_t        row_bytes;
     bool            is_q8_soa;
+    bool            is_q4k_soa;
 } sc_gpu_mat_t;
 
 typedef struct {
@@ -508,8 +509,10 @@ struct sc_engine {
     sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_iq4_xs;
     sc_vk_pipeline_t   p_mv_q8_0[3], p_mv_q4_k[3], p_mv_q5_k[3]; /* MAX_M = 1, 2, 4 (Wave32) */
     sc_vk_pipeline_t   p_mv_q8_0_w64[3], p_mv_q4_k_w64[3], p_mv_q5_k_w64[3]; /* Wave64 (K >= 2048) */
+    sc_vk_pipeline_t   p_mv_q4_k_soa[3], p_mv_q4_k_soa_w64[3];               /* Q4_K 64B-aligned SOA */
     sc_vk_pipeline_t   p_gemm_q4_k, p_gemm_q8_0;                 /* M = 1..16 prefill GEMM (Wave32) */
     sc_vk_pipeline_t   p_gemm_q4_k_w64, p_gemm_q8_0_w64;         /* M = 1..16 prefill GEMM (Wave64, K >= 2048) */
+    sc_vk_pipeline_t   p_gemm_q4_k_soa, p_gemm_q4_k_soa_w64;     /* M = 1..16 Q4_K SOA GEMM */
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
     sc_vk_pipeline_t   p_hc_up_mix[3];                           /* MAX_M = 1, 2, 4 */
@@ -1261,14 +1264,16 @@ static inline int shexp_fused_ec(const sc_gpu_layer_t *L) {
     return -1;
 }
 
-static const sc_vk_pipeline_t *matvec_pipe(const sc_engine_t *eng, uint32_t type, uint32_t M, uint32_t K) {
+static const sc_vk_pipeline_t *matvec_pipe(const sc_engine_t *eng, uint32_t type, bool is_q4k_soa, uint32_t M, uint32_t K) {
     uint32_t ms = m_spec_idx(M);
     bool w64 = (K >= 2048U) && (eng->vk.max_subgroup_size >= 64U);
     switch (type) {
         case SC_TYPE_F32:    return &eng->p_mv_f32;
         case SC_TYPE_F16:    return &eng->p_mv_f16;
         case SC_TYPE_Q8_0:   return w64 ? &eng->p_mv_q8_0_w64[ms] : &eng->p_mv_q8_0[ms];
-        case SC_TYPE_Q4_K:   return w64 ? &eng->p_mv_q4_k_w64[ms] : &eng->p_mv_q4_k[ms];
+        case SC_TYPE_Q4_K:
+            if (is_q4k_soa) return w64 ? &eng->p_mv_q4_k_soa_w64[ms] : &eng->p_mv_q4_k_soa[ms];
+            return w64 ? &eng->p_mv_q4_k_w64[ms] : &eng->p_mv_q4_k[ms];
         case SC_TYPE_Q5_K:   return w64 ? &eng->p_mv_q5_k_w64[ms] : &eng->p_mv_q5_k[ms];
         case SC_TYPE_IQ4_XS: return &eng->p_mv_iq4_xs;
         default:             return NULL;
@@ -1302,17 +1307,29 @@ static void cmd_matvec_rows(
             x_use = x_q8;
         }
     }
+    uint64_t w_bda;
+    uint32_t pad = 0U;
+    if (mat->is_q8_soa) {
+        uint32_t q8_nb = mat->ne0 >> 5U;
+        w_bda = mat->bda + (uint64_t)row_start * (uint64_t)q8_nb * 32ULL;
+        pad   = mat->ne1 * 16U - row_start * 15U;
+    } else if (mat->is_q4k_soa) {
+        uint32_t q4_nb = mat->ne0 >> 8U;
+        w_bda = mat->bda + (uint64_t)row_start * (uint64_t)q4_nb * 128ULL;
+        pad   = mat->ne1 * 8U - row_start * 7U;
+    } else {
+        w_bda = mat->bda + (uint64_t)row_start * mat->row_bytes;
+    }
     if (M > SC_MAX_BATCH_GPU) {
         if ((mat->type == SC_TYPE_Q4_K || mat->type == SC_TYPE_Q8_0) && M <= SC_PF_SUB) {
             bool w64 = (mat->ne0 >= 2048U) && (eng->vk.max_subgroup_size >= 64U);
             const sc_vk_pipeline_t *pg = (mat->type == SC_TYPE_Q4_K)
-                ? (w64 ? &eng->p_gemm_q4_k_w64 : &eng->p_gemm_q4_k)
+                ? (mat->is_q4k_soa
+                    ? (w64 ? &eng->p_gemm_q4_k_soa_w64 : &eng->p_gemm_q4_k_soa)
+                    : (w64 ? &eng->p_gemm_q4_k_w64     : &eng->p_gemm_q4_k))
                 : (w64 ? &eng->p_gemm_q8_0_w64 : &eng->p_gemm_q8_0);
-            uint32_t q8_nb = mat->ne0 >> 5U;
             pc_matvec_t pc = {
-                .w_bda = mat->is_q8_soa
-                       ? (mat->bda + (uint64_t)row_start * (uint64_t)q8_nb * 32ULL)
-                       : (mat->bda + (uint64_t)row_start * mat->row_bytes),
+                .w_bda = w_bda,
                 .x_bda = x_use,
                 .y_bda = y_f32,
                 .N     = row_count,
@@ -1320,7 +1337,7 @@ static void cmd_matvec_rows(
                 .M     = M,
                 .accum = accum,
                 .scale = scale,
-                .pad   = mat->is_q8_soa ? (mat->ne1 * 16U - row_start * 15U) : 0U
+                .pad   = pad
             };
             uint32_t rows_per_wg = 128U / (pg->subgroup_size ? pg->subgroup_size : 32U);
             uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
@@ -1341,12 +1358,9 @@ static void cmd_matvec_rows(
         }
         return;
     }
-    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type, M, mat->ne0);
-    uint32_t q8_nb = mat->ne0 >> 5U;
+    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type, mat->is_q4k_soa, M, mat->ne0);
     pc_matvec_t pc = {
-        .w_bda = mat->is_q8_soa
-               ? (mat->bda + (uint64_t)row_start * (uint64_t)q8_nb * 32ULL)
-               : (mat->bda + (uint64_t)row_start * mat->row_bytes),
+        .w_bda = w_bda,
         .x_bda = x_use,
         .y_bda = y_f32,
         .N     = row_count,
@@ -1354,7 +1368,7 @@ static void cmd_matvec_rows(
         .M     = M,
         .accum = accum,
         .scale = scale,
-        .pad   = mat->is_q8_soa ? (mat->ne1 * 16U - row_start * 15U) : 0U
+        .pad   = pad
     };
     uint32_t rows_per_wg = 128U / (p->subgroup_size ? p->subgroup_size : 32U);
     uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
@@ -1985,6 +1999,7 @@ typedef struct {
     uint64_t        slab_off;
     VkDeviceAddress bda;
     bool            is_q8_soa;
+    bool            is_q4k_soa;
 } sc_res_loc_t;
 
 static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap) {
@@ -2032,7 +2047,7 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
 #endif
         }
 
-        uint64_t aligned = (slab_sizes[cur_slab] + 63ULL) & ~63ULL;
+        uint64_t aligned = (slab_sizes[cur_slab] + 127ULL) & ~127ULL;
         if (aligned + db > SC_RES_SLAB_LIMIT) {
             if (cur_slab + 1U >= SC_MAX_RES_SLABS) {
                 free(locs);
@@ -2106,6 +2121,11 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
                               t->dims[0] >= 256ULL &&
                               (t->dims[0] & 255ULL) == 0ULL &&
                               !strstr(t->name, "_shexp"));
+            bool do_q4k_soa = (locs[i].src_type == SC_TYPE_Q4_K &&
+                               t->n_dims >= 2U &&
+                               t->dims[0] >= 256ULL &&
+                               (t->dims[0] & 255ULL) == 0ULL &&
+                               !strstr(t->name, "_shexp"));
             if (do_q8_soa) {
                 /* Tensor-level 64B-aligned SOA repack (0 extra bytes: [N*nb*32B qs | N*nb*2B f16 d]) */
                 uint64_t nb = t->dims[0] >> 5U;
@@ -2149,6 +2169,45 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
                     r_done += rc;
                 }
                 locs[i].is_q8_soa = true;
+            } else if (do_q4k_soa) {
+                /* Tensor-level 128B-aligned Q4_K SOA repack (0 extra bytes: [N*nb*128B qs | N*nb*16B hdr]) */
+                uint64_t nb = t->dims[0] >> 8U;
+                uint64_t rb = nb * 144ULL;
+                uint64_t n_rows = t->nbytes / rb;
+                uint64_t total_qs_bytes = n_rows * nb * 128ULL;
+                uint64_t rows_per_chunk = SC_UPLOAD_CHUNK_BYTES / rb;
+                if (rows_per_chunk == 0ULL) rows_per_chunk = 1ULL;
+                uint64_t r_done = 0ULL;
+                while (r_done < n_rows) {
+                    uint64_t rc = n_rows - r_done;
+                    if (rc > rows_per_chunk) rc = rows_per_chunk;
+                    uint64_t cbytes    = rc * rb;
+                    uint64_t qs_bytes  = rc * nb * 128ULL;
+                    uint64_t hdr_bytes = rc * nb * 16ULL;
+                    if (fread(io_tmp, 1U, (size_t)cbytes, fp1) != (size_t)cbytes) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        set_err(err_buf, err_cap, "read failed for %s", t->name);
+                        return -8;
+                    }
+                    uint8_t *dst_qs  = (uint8_t *)eng->staging_slab.mapped;
+                    uint8_t *dst_hdr = dst_qs + qs_bytes;
+                    uint64_t n_blks  = rc * nb;
+                    for (uint64_t b = 0ULL; b < n_blks; ++b) {
+                        const uint8_t *sb = io_tmp + b * 144ULL;
+                        memcpy(dst_hdr + b * 16ULL, sb, 16U);
+                        memcpy(dst_qs + b * 128ULL, sb + 16ULL, 128U);
+                    }
+                    if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                                dst_slab->buffer, locs[i].slab_off + r_done * nb * 128ULL, qs_bytes) ||
+                        !sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, qs_bytes,
+                                                dst_slab->buffer, locs[i].slab_off + total_qs_bytes + r_done * nb * 16ULL, hdr_bytes)) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        set_err(err_buf, err_cap, "vk copy failed for %s", t->name);
+                        return -9;
+                    }
+                    r_done += rc;
+                }
+                locs[i].is_q4k_soa = true;
             } else {
                 /* Direct chunked copy via staging_slab (128 MiB -> 64 MiB chunks) */
                 uint64_t done = 0;
@@ -2237,6 +2296,13 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
             uint64_t dst_rb    = (uint64_t)sc_quant_row_bytes(locs[i].dst_type, (size_t)row_elems);
             uint64_t rows_per_chunk = SC_UPLOAD_CHUNK_BYTES / src_rb;
             if (rows_per_chunk == 0) rows_per_chunk = 1;
+            bool do_q4k_soa = (locs[i].dst_type == SC_TYPE_Q4_K &&
+                               t->n_dims >= 2U &&
+                               row_elems >= 256ULL &&
+                               (row_elems & 255ULL) == 0ULL &&
+                               !strstr(t->name, "_shexp"));
+            uint64_t nb = row_elems >> 8U;
+            uint64_t total_qs_bytes = n_rows * nb * 128ULL;
             uint64_t r_done = 0;
             while (r_done < n_rows) {
                 uint64_t rc = n_rows - r_done;
@@ -2248,22 +2314,44 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
                     return -15;
                 }
                 double t0 = now_ms(eng);
-                int rrc = sc_requant_q8_0_to_qk_mt(
-                    io_tmp, eng->staging_slab.mapped, (sc_ggml_type_t)locs[i].dst_type,
-                    rc, row_elems, eng->cfg.n_threads);
+                int rrc;
+                if (do_q4k_soa) {
+                    uint64_t qs_bytes = rc * nb * 128ULL;
+                    uint8_t *dst_qs   = (uint8_t *)eng->staging_slab.mapped;
+                    uint8_t *dst_hdr  = dst_qs + qs_bytes;
+                    rrc = sc_requant_q8_0_to_q4_k_soa_mt(
+                        io_tmp, dst_qs, dst_hdr, rc, row_elems, eng->cfg.n_threads);
+                } else {
+                    rrc = sc_requant_q8_0_to_qk_mt(
+                        io_tmp, eng->staging_slab.mapped, (sc_ggml_type_t)locs[i].dst_type,
+                        rc, row_elems, eng->cfg.n_threads);
+                }
                 rq_ms += now_ms(eng) - t0;
                 if (rrc != 0) {
                     VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
                     set_err(err_buf, err_cap, "requant failed for %s (rc=%d)", t->name, rrc);
                     return -16;
                 }
-                if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
-                                            dst_slab->buffer, locs[i].slab_off + r_done * dst_rb, dbytes)) {
-                    VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
-                    return -17;
+                if (do_q4k_soa) {
+                    uint64_t qs_bytes  = rc * nb * 128ULL;
+                    uint64_t hdr_bytes = rc * nb * 16ULL;
+                    if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                                dst_slab->buffer, locs[i].slab_off + r_done * nb * 128ULL, qs_bytes) ||
+                        !sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, qs_bytes,
+                                                dst_slab->buffer, locs[i].slab_off + total_qs_bytes + r_done * nb * 16ULL, hdr_bytes)) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        return -17;
+                    }
+                } else {
+                    if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                                dst_slab->buffer, locs[i].slab_off + r_done * dst_rb, dbytes)) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        return -17;
+                    }
                 }
                 r_done += rc;
             }
+            if (do_q4k_soa) locs[i].is_q4k_soa = true;
         }
 #endif
     }
@@ -2284,7 +2372,8 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
             (out_m).ne0       = (uint32_t)_ti->dims[0]; \
             (out_m).ne1       = (_ti->n_dims >= 2U) ? (uint32_t)_ti->dims[1] : 1U; \
             (out_m).row_bytes = (uint64_t)sc_quant_row_bytes(locs[_k].dst_type, (size_t)_ti->dims[0]); \
-            (out_m).is_q8_soa = locs[_k].is_q8_soa; \
+            (out_m).is_q8_soa  = locs[_k].is_q8_soa; \
+            (out_m).is_q4k_soa = locs[_k].is_q4k_soa; \
         } \
     } \
 } while (0)
@@ -2399,19 +2488,36 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         uint32_t mm = k_max_m[ms];
         VkSpecializationMapEntry em = { 2, 0, sizeof(uint32_t) };
         VkSpecializationInfo sim = { 1, &em, sizeof(uint32_t), &mm };
-        LOAD_PIPE(eng->p_mv_q8_0[ms],   "matvec_q8_0.spv", sizeof(pc_matvec_t),    32U, &sim);
-        LOAD_PIPE(eng->p_mv_q4_k[ms],   "matvec_q4_k.spv", sizeof(pc_matvec_t),    32U, &sim);
-        LOAD_PIPE(eng->p_mv_q5_k[ms],   "matvec_q5_k.spv", sizeof(pc_matvec_t),    32U, &sim);
+        uint32_t sv_soa[2] = { mm, 1U };
+        VkSpecializationMapEntry em_soa[2] = {
+            { 2, 0, sizeof(uint32_t) },
+            { 3, sizeof(uint32_t), sizeof(uint32_t) }
+        };
+        VkSpecializationInfo sim_soa = { 2, em_soa, sizeof(sv_soa), sv_soa };
+        LOAD_PIPE(eng->p_mv_q8_0[ms],     "matvec_q8_0.spv", sizeof(pc_matvec_t),  32U, &sim);
+        LOAD_PIPE(eng->p_mv_q4_k[ms],     "matvec_q4_k.spv", sizeof(pc_matvec_t),  32U, &sim);
+        LOAD_PIPE(eng->p_mv_q4_k_soa[ms], "matvec_q4_k.spv", sizeof(pc_matvec_t),  32U, &sim_soa);
+        LOAD_PIPE(eng->p_mv_q5_k[ms],     "matvec_q5_k.spv", sizeof(pc_matvec_t),  32U, &sim);
         if (build_w64) {
-            LOAD_PIPE(eng->p_mv_q8_0_w64[ms], "matvec_q8_0.spv", sizeof(pc_matvec_t), 64U, &sim);
-            LOAD_PIPE(eng->p_mv_q4_k_w64[ms], "matvec_q4_k.spv", sizeof(pc_matvec_t), 64U, &sim);
-            LOAD_PIPE(eng->p_mv_q5_k_w64[ms], "matvec_q5_k.spv", sizeof(pc_matvec_t), 64U, &sim);
+            LOAD_PIPE(eng->p_mv_q8_0_w64[ms],     "matvec_q8_0.spv", sizeof(pc_matvec_t), 64U, &sim);
+            LOAD_PIPE(eng->p_mv_q4_k_w64[ms],     "matvec_q4_k.spv", sizeof(pc_matvec_t), 64U, &sim);
+            LOAD_PIPE(eng->p_mv_q4_k_soa_w64[ms], "matvec_q4_k.spv", sizeof(pc_matvec_t), 64U, &sim_soa);
+            LOAD_PIPE(eng->p_mv_q5_k_w64[ms],     "matvec_q5_k.spv", sizeof(pc_matvec_t), 64U, &sim);
         }
         LOAD_PIPE(eng->p_hc_up_mix[ms], "hc_up_mix.spv",   sizeof(pc_hc_up_mix_t), 32U, &sim);
     }
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q4_k,   "gemm_q4_k.spv",      sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q8_0,   "gemm_q8_0.spv",      sizeof(pc_matvec_t),       32U, NULL);
+    {
+        uint32_t soa1 = 1U;
+        VkSpecializationMapEntry e_soa = { 3, 0, sizeof(uint32_t) };
+        VkSpecializationInfo si_soa = { 1, &e_soa, sizeof(uint32_t), &soa1 };
+        LOAD_PIPE(eng->p_gemm_q4_k_soa, "gemm_q4_k.spv", sizeof(pc_matvec_t),      32U, &si_soa);
+        if (build_w64) {
+            LOAD_PIPE(eng->p_gemm_q4_k_soa_w64, "gemm_q4_k.spv", sizeof(pc_matvec_t), 64U, &si_soa);
+        }
+    }
     if (build_w64) {
         LOAD_PIPE(eng->p_gemm_q4_k_w64, "gemm_q4_k.spv", sizeof(pc_matvec_t),      64U, NULL);
         LOAD_PIPE(eng->p_gemm_q8_0_w64, "gemm_q8_0.spv", sizeof(pc_matvec_t),      64U, NULL);
@@ -3551,16 +3657,20 @@ void sc_engine_destroy(sc_engine_t *eng) {
     for (uint32_t ms = 0; ms < 3U; ++ms) {
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_soa[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_w64[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_soa_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
     }
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc);

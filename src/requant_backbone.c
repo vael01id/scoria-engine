@@ -412,9 +412,17 @@ static void quant32_to_u8_avx2(
 
 /* ---- Super-block converters (8 x Q8_0 -> 1 x Q4_K / Q5_K in L1 cache) ---- */
 
-static void requant_range_q4_k(
+typedef struct {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t  scales[12];
+} sc_block_q4_k_hdr_t;
+
+static void requant_range_q4_k_impl(
     const sc_block_q8_0_t *src,
-    sc_block_q4_k_t       *dst,
+    sc_block_q4_k_t       *dst_aos,
+    uint8_t               *dst_qs,
+    sc_block_q4_k_hdr_t   *dst_hdr,
     uint64_t               sb_begin,
     uint64_t               sb_end
 ) {
@@ -428,7 +436,23 @@ static void requant_range_q4_k(
 
     for (uint64_t sb = sb_begin; sb < sb_end; ++sb) {
         const sc_block_q8_0_t *sb_src = src + sb * 8ULL;
-        sc_block_q4_k_t       *y      = dst + sb;
+        uint16_t *p_d;
+        uint16_t *p_dmin;
+        uint8_t  *p_scales;
+        uint8_t  *q;
+        if (dst_hdr) {
+            sc_block_q4_k_hdr_t *h = dst_hdr + sb;
+            p_d      = &h->d;
+            p_dmin   = &h->dmin;
+            p_scales = h->scales;
+            q        = dst_qs + sb * 128ULL;
+        } else {
+            sc_block_q4_k_t *y = dst_aos + sb;
+            p_d      = &y->d;
+            p_dmin   = &y->dmin;
+            p_scales = y->scales;
+            q        = y->qs;
+        }
 
         float max_scale = 0.0f;
         float max_min   = 0.0f;
@@ -438,15 +462,14 @@ static void requant_range_q4_k(
             if (mins[j]   > max_min)   max_min   = mins[j];
         }
 
-        req_pack_scales_k4(scales, mins, max_scale, max_min, y->scales, &y->d, &y->dmin);
-        const float d_f  = sc_fp16_to_fp32(y->d);
-        const float dm_f = sc_fp16_to_fp32(y->dmin);
+        req_pack_scales_k4(scales, mins, max_scale, max_min, p_scales, p_d, p_dmin);
+        const float d_f  = sc_fp16_to_fp32(*p_d);
+        const float dm_f = sc_fp16_to_fp32(*p_dmin);
 
-        uint8_t *q = y->qs;
         for (int jg = 0; jg < 4; ++jg) {
             uint8_t sc0, m0, sc1, m1;
-            req_get_scale_min_k4(2 * jg + 0, y->scales, &sc0, &m0);
-            req_get_scale_min_k4(2 * jg + 1, y->scales, &sc1, &m1);
+            req_get_scale_min_k4(2 * jg + 0, p_scales, &sc0, &m0);
+            req_get_scale_min_k4(2 * jg + 1, p_scales, &sc1, &m1);
 #if SC_REQ_AVX2
             __m256i v0 = quant32_to_v256_avx2(xf + jg * 64 +  0, d_f * (float)sc0, dm_f * (float)m0, 15);
             __m256i v1 = quant32_to_v256_avx2(xf + jg * 64 + 32, d_f * (float)sc1, dm_f * (float)m1, 15);
@@ -552,6 +575,7 @@ static void requant_range_q5_k(
 typedef struct {
     const sc_block_q8_0_t *src;
     void                  *dst;
+    void                  *dst_hdr;
     sc_ggml_type_t         dst_type;
     uint64_t               sb_begin;
     uint64_t               sb_end;
@@ -559,7 +583,13 @@ typedef struct {
 
 static void req_run_chunk(const req_worker_arg_t *a) {
     if (a->dst_type == SC_TYPE_Q4_K) {
-        requant_range_q4_k(a->src, (sc_block_q4_k_t *)a->dst, a->sb_begin, a->sb_end);
+        if (a->dst_hdr) {
+            requant_range_q4_k_impl(a->src, NULL, (uint8_t *)a->dst,
+                                    (sc_block_q4_k_hdr_t *)a->dst_hdr, a->sb_begin, a->sb_end);
+        } else {
+            requant_range_q4_k_impl(a->src, (sc_block_q4_k_t *)a->dst, NULL, NULL,
+                                    a->sb_begin, a->sb_end);
+        }
     } else {
         requant_range_q5_k(a->src, (sc_block_q5_k_t *)a->dst, a->sb_begin, a->sb_end);
     }
@@ -596,9 +626,10 @@ static uint32_t req_detect_threads(void) {
 }
 #endif
 
-int sc_requant_q8_0_to_qk_mt(
+static int requant_q8_0_to_qk_dispatch(
     const void    *src_q8_0,
     void          *dst_qk,
+    void          *dst_hdr,
     sc_ggml_type_t dst_type,
     uint64_t       n_rows,
     uint64_t       row_elems,
@@ -619,6 +650,7 @@ int sc_requant_q8_0_to_qk_mt(
     for (uint32_t t = 0U; t < nt; ++t) {
         args[t].src      = (const sc_block_q8_0_t *)src_q8_0;
         args[t].dst      = dst_qk;
+        args[t].dst_hdr  = dst_hdr;
         args[t].dst_type = dst_type;
         args[t].sb_begin = (total_sb * (uint64_t)t) / (uint64_t)nt;
         args[t].sb_end   = (total_sb * (uint64_t)(t + 1U)) / (uint64_t)nt;
@@ -663,6 +695,29 @@ int sc_requant_q8_0_to_qk_mt(
     }
 #endif
     return 0;
+}
+
+int sc_requant_q8_0_to_qk_mt(
+    const void    *src_q8_0,
+    void          *dst_qk,
+    sc_ggml_type_t dst_type,
+    uint64_t       n_rows,
+    uint64_t       row_elems,
+    uint32_t       n_threads
+) {
+    return requant_q8_0_to_qk_dispatch(src_q8_0, dst_qk, NULL, dst_type, n_rows, row_elems, n_threads);
+}
+
+int sc_requant_q8_0_to_q4_k_soa_mt(
+    const void *src_q8_0,
+    void       *dst_qs,
+    void       *dst_hdr,
+    uint64_t    n_rows,
+    uint64_t    row_elems,
+    uint32_t    n_threads
+) {
+    if (!dst_hdr) return -1;
+    return requant_q8_0_to_qk_dispatch(src_q8_0, dst_qs, dst_hdr, SC_TYPE_Q4_K, n_rows, row_elems, n_threads);
 }
 
 int sc_requant_backbone_tensor(

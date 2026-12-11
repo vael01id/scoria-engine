@@ -67,6 +67,12 @@ struct BlockQ4_K {
     uint      qs[32]; /* 128 B = 256 x 4-bit weights */
 };                    /* 144 bytes */
 
+struct BlockQ4_KHdr {
+    float16_t d;
+    float16_t dmin;
+    uint8_t   scales[12];
+};                    /* 16 bytes (SOA header region) */
+
 struct BlockQ5_K {
     float16_t d;
     float16_t dmin;
@@ -96,6 +102,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BlockQ4_1Buf
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BlockQ4_KBuf {
     BlockQ4_K b[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer BlockQ4_KHdrBuf {
+    BlockQ4_KHdr b[];
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BlockQ5_KBuf {

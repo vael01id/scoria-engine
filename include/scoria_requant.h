@@ -47,6 +47,20 @@ int sc_requant_q8_0_to_qk_mt(
     uint32_t       n_threads
 );
 
+/*
+ * Multi-threaded on-the-fly Q8_0 -> 64B-aligned tensor-split Q4_K SOA requantizer.
+ * Writes [total_sb * 128 B qs] to dst_qs and [total_sb * 16 B hdr{d, dmin, scales[12]}] to dst_hdr.
+ * Requires row_elems % 256 == 0. Returns 0 on success, negative on error.
+ */
+int sc_requant_q8_0_to_q4_k_soa_mt(
+    const void *src_q8_0,
+    void       *dst_qs,
+    void       *dst_hdr,
+    uint64_t    n_rows,
+    uint64_t    row_elems,
+    uint32_t    n_threads
+);
+
 /* AVX2/F16C-accelerated BF16 -> IEEE 754 F16 conversion (exact RTE). */
 void sc_bf16_to_f16_buf(const uint16_t *src_bf16, uint16_t *dst_f16, size_t n);
 
