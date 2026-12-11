@@ -40,9 +40,10 @@
 #define SC_MARKOV_SLOTS         8U
 #define SC_PF_MAX_SLOTS         8U
 #define SC_PF_PER_LAYER         3U
-#define SC_COMP_CMDS            4U
+#define SC_COMP_CMDS            8U
 #define SC_XFER_CMDS            2U
-#define SC_TS_CAP               32U
+#define SC_TS_CAP               64U
+#define SC_MOE_TS_MAX_PAIRS     24U
 #define SC_MTP_MAX_CKPTS        5U
 #define SC_MAX_ACTIVE_EXPS      40U
 
@@ -557,6 +558,7 @@ struct sc_engine {
     uint64_t           comp_val;
     VkCommandBuffer    open_cmd;             /* fused cross-layer command buffer (NULL when closed) */
     bool               open_cmd_has_moe_ts;  /* ts 0->1 inside open_cmd holds prev layer MoE_GPU */
+    uint32_t           open_moe_ts_pairs;    /* intermediate Wave A/B ts pairs at 16 + 2*k */
     bool               open_promo_slots[SC_STAGING_EXP_SLOTS]; /* staging slots read by open_cmd copies */
     sc_deferred_t1a_t2_t deferred_t1a_t2[SC_DEFER_T1A_T2_MAX];
     uint32_t           n_deferred_t1a_t2;
@@ -1214,9 +1216,13 @@ static void cmd_barrier_host_to_gpu(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-static void cmd_ts_reset_begin(const sc_engine_t *eng, VkCommandBuffer cmd, uint32_t count) {
+static void cmd_ts_reset_range(const sc_engine_t *eng, VkCommandBuffer cmd, uint32_t first, uint32_t count) {
     if (!eng->cfg.enable_profile || !eng->ts_pool) return;
-    vkCmdResetQueryPool(cmd, eng->ts_pool, 0, count);
+    vkCmdResetQueryPool(cmd, eng->ts_pool, first, count);
+}
+
+static void cmd_ts_reset_begin(const sc_engine_t *eng, VkCommandBuffer cmd, uint32_t count) {
+    cmd_ts_reset_range(eng, cmd, 0U, count);
 }
 
 static void cmd_ts_mark(const sc_engine_t *eng, VkCommandBuffer cmd, uint32_t idx) {
@@ -1229,6 +1235,16 @@ static double ts_delta_ms(sc_engine_t *eng, uint32_t a, uint32_t b) {
     double ns = 0.0;
     if (!sc_vk_ts_elapsed_ns(&eng->vk, eng->ts_pool, a, b, &ns)) return 0.0;
     return ns * 1e-6;
+}
+
+static void collect_prev_moe_ts(sc_engine_t *eng, bool has_main_ts, uint32_t n_pairs) {
+    if (!eng->cfg.enable_profile || !eng->ts_pool) return;
+    for (uint32_t p = 0U; p < n_pairs; ++p) {
+        eng->prof_moe_gpu_ms += ts_delta_ms(eng, 16U + 2U * p, 16U + 2U * p + 1U);
+    }
+    if (has_main_ts) {
+        eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
+    }
 }
 
 static void finish_open_promo_gpu(sc_engine_t *eng) {
@@ -1249,12 +1265,13 @@ static void flush_open_cmd(sc_engine_t *eng) {
     if (eng->open_cmd != VK_NULL_HANDLE) {
         VkCommandBuffer cmd = eng->open_cmd;
         eng->open_cmd = VK_NULL_HANDLE;
+        bool has_ts = eng->open_cmd_has_moe_ts;
+        uint32_t n_pairs = eng->open_moe_ts_pairs;
+        eng->open_cmd_has_moe_ts = false;
+        eng->open_moe_ts_pairs   = 0U;
         uint64_t v = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, v);
-        if (eng->cfg.enable_profile && eng->open_cmd_has_moe_ts) {
-            eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
-        }
-        eng->open_cmd_has_moe_ts = false;
+        collect_prev_moe_ts(eng, has_ts, n_pairs);
         finish_open_promo_gpu(eng);
     }
 }
@@ -3862,8 +3879,8 @@ static void cmd_dispatch_expert_batch(
     uint32_t gx0  = (F + rpw0 - 1U) / rpw0;
     uint32_t gx1  = (H + rpw1 - 1U) / rpw1;
 
-    /* Populate batched ExpDesc table in a rotating 4-slot ring inside bar_ctrl (zero same-offset reuse!) */
-    const uint64_t desc_off = 4608ULL + (uint64_t)(eng->comp_cur & 3U) * 4096ULL;
+    /* Populate batched ExpDesc table in a rotating 8-slot ring inside bar_ctrl (zero same-offset reuse!) */
+    const uint64_t desc_off = 4608ULL + (uint64_t)(eng->comp_cur & 7U) * 4096ULL;
     sc_moe_desc_t *descs = (sc_moe_desc_t *)(eng->bar_ctrl_ptr + desc_off);
     const VkDeviceAddress desc_bda = eng->bar_ctrl_bda + desc_off;
     for (uint32_t i = 0; i < n_list; ++i) {
@@ -4020,9 +4037,8 @@ static bool record_promotions_inline(
                 n_t1a_t2_want++;
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
-                /* Guard if ANY other promo GPU-writes (demote/load/promote) this exact T1B slot */
-                for (uint32_t pi = 0; pi < n_promos; ++pi) {
-                    if (pi == i) continue;
+                /* Guard only if an EARLIER promo (pi < i) GPU-writes this exact T1B slot (Step A CPU read runs before Step B GPU writes) */
+                for (uint32_t pi = 0; pi < i; ++pi) {
                     const sc_cache_plan_t *ppl = &promos[pi].plan;
                     for (uint32_t pj = 0; pj < ppl->n_xfers; ++pj) {
                         const sc_cache_xfer_t *pxf = &ppl->xfers[pj];
@@ -4318,10 +4334,13 @@ static int run_gpu_layer(
     /* ---- Phase A: [PLE] + HC Attn Mix + (DeltaNet OR QSA w/ GPU KV Store) + HC Combine + HC FFN Mix + MoE Router ---- */
     VkCommandBuffer cmd = eng->open_cmd;
     bool has_prev_moe_ts = false;
+    uint32_t prev_moe_ts_pairs = 0U;
     if (cmd != VK_NULL_HANDLE) {
         eng->open_cmd = VK_NULL_HANDLE;
-        has_prev_moe_ts = eng->open_cmd_has_moe_ts;
+        has_prev_moe_ts   = eng->open_cmd_has_moe_ts;
+        prev_moe_ts_pairs = eng->open_moe_ts_pairs;
         eng->open_cmd_has_moe_ts = false;
+        eng->open_moe_ts_pairs   = 0U;
     } else {
         cmd = comp_begin(eng);
         cmd_ts_reset_begin(eng, cmd, 16U);
@@ -4659,7 +4678,7 @@ static int run_gpu_layer(
     comp_wait(eng, vr);
     finish_open_promo_gpu(eng);
     if (eng->cfg.enable_profile) {
-        if (has_prev_moe_ts) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
+        collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
         if (L->has_ple && has_ple_pending) eng->prof_ple_ms += ts_delta_ms(eng, 2U, 3U);
         eng->prof_hc_ms += ts_delta_ms(eng, 3U, 4U);
         if (is_recr) eng->prof_deltanet_ms += ts_delta_ms(eng, 4U, 5U);
@@ -4879,19 +4898,35 @@ static int run_gpu_layer(
         n_t2 = 0U;
     }
 
-    cmd = comp_begin(eng);
-    cmd_ts_reset_begin(eng, cmd, 16U);
-    cmd_ts_mark(eng, cmd, 0U);
-    cmd_barrier_host_to_gpu(cmd);
-    cmd_dispatch_expert_batch(eng, cmd, exp_class, act, wave_a_list, n_wave_a, M,
-                              true, L, shexp_is_q8, shexp_g);
+    const bool has_wave_a   = (n_wave_a > 0U) || (L->ffn_gate_shexp.bda != 0ULL);
+    const bool has_followup = (n_t2 > 0U) || (n_miss_io > 0U);
+    uint32_t   moe_ts_pairs = 0U;
+    cmd = VK_NULL_HANDLE;
 
-    uint64_t comp_tail = 0ULL;
-    if (n_t2 > 0U || n_miss_io > 0U) {
-        /* Submit Wave A now so GPU computes hits+shexp WHILE CPU streams T2->staging & NVMe streams misses! */
-        cmd_ts_mark(eng, cmd, 1U);
-        comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
-        cmd = VK_NULL_HANDLE;
+    if (!has_followup) {
+        cmd = comp_begin(eng);
+        cmd_ts_reset_begin(eng, cmd, 16U);
+        cmd_ts_mark(eng, cmd, 0U);
+        cmd_barrier_host_to_gpu(cmd);
+        if (has_wave_a) {
+            cmd_dispatch_expert_batch(eng, cmd, exp_class, act, wave_a_list, n_wave_a, M,
+                                      true, L, shexp_is_q8, shexp_g);
+        }
+    } else {
+        if (has_wave_a) {
+            /* Submit Wave A now (ZERO CPU wait!) so GPU computes hits+shexp WHILE CPU streams T2->staging & NVMe streams misses! */
+            cmd = comp_begin(eng);
+            uint32_t q0 = 16U + 2U * moe_ts_pairs;
+            cmd_ts_reset_range(eng, cmd, q0, 2U);
+            cmd_ts_mark(eng, cmd, q0);
+            cmd_barrier_host_to_gpu(cmd);
+            cmd_dispatch_expert_batch(eng, cmd, exp_class, act, wave_a_list, n_wave_a, M,
+                                      true, L, shexp_is_q8, shexp_g);
+            cmd_ts_mark(eng, cmd, q0 + 1U);
+            (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+            moe_ts_pairs++;
+            cmd = VK_NULL_HANDLE;
+        }
 
         uint32_t remain_io = n_miss_io;
         if (n_t2 > 0U) {
@@ -4904,8 +4939,6 @@ static int run_gpu_layer(
                                          eng->pool_slot_bytes[a->cslot.pool]);
                 }
             }
-            comp_wait(eng, comp_tail);
-            if (eng->cfg.enable_profile) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
 
             uint32_t ready_list[SC_MAX_ACTIVE_EXPS], n_ready = 0U;
             for (uint32_t ti = 0U; ti < n_t2; ++ti) ready_list[n_ready++] = t2_list[ti];
@@ -4929,20 +4962,28 @@ static int run_gpu_layer(
                 }
             }
             cmd = comp_begin(eng);
-            cmd_ts_reset_begin(eng, cmd, 16U);
-            cmd_ts_mark(eng, cmd, 0U);
-            cmd_barrier_host_to_gpu(cmd);
-            if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-            cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
-                                      false, L, shexp_is_q8, shexp_g);
             if (remain_io > 0U) {
-                cmd_ts_mark(eng, cmd, 1U);
-                comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                bool use_ts = (moe_ts_pairs < SC_MOE_TS_MAX_PAIRS);
+                uint32_t q0 = 16U + 2U * moe_ts_pairs;
+                if (use_ts) { cmd_ts_reset_range(eng, cmd, q0, 2U); cmd_ts_mark(eng, cmd, q0); }
+                cmd_barrier_host_to_gpu(cmd);
+                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
+                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                                          false, L, shexp_is_q8, shexp_g);
+                if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
+                (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
                 cmd = VK_NULL_HANDLE;
+            } else {
+                cmd_ts_reset_begin(eng, cmd, 16U);
+                cmd_ts_mark(eng, cmd, 0U);
+                cmd_barrier_host_to_gpu(cmd);
+                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
+                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                                          false, L, shexp_is_q8, shexp_g);
             }
         }
 
-        /* ---- Wave B: Poll IoRing CQ & Dispatch Remaining Misses in Overlapped Batched Passes ---- */
+        /* ---- Wave B: Poll IoRing CQ & Queue Remaining Misses in Zero-Wait Overlapped Passes ---- */
         while (remain_io > 0U) {
             double io_t0 = now_ms(eng);
             uint64_t done_tags[40];
@@ -4969,38 +5010,25 @@ static int run_gpu_layer(
             }
             if (n_ready == 0U) continue;
 
-            comp_wait(eng, comp_tail);
-            if (eng->cfg.enable_profile) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
-
-            if (remain_io > 0U) {
-                int got2 = sc_io_poll_completions_ex(eng->io, done_tags, done_st, 40U, 0U, 0U);
-                for (int g = 0; g < got2; ++g) {
-                    if (done_st[g] != SC_IO_OK) return -13;
-                    bool matched = false;
-                    for (uint32_t u = 0; u < n_act; ++u) {
-                        if (act[u].is_miss_io && !act[u].io_done && act[u].io_tag == done_tags[g]) {
-                            act[u].io_done = true;
-                            ready_list[n_ready++] = u;
-                            remain_io--;
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched) handle_bg_io_tag(eng, done_tags[g]);
-                }
-            }
-
             cmd = comp_begin(eng);
-            cmd_ts_reset_begin(eng, cmd, 16U);
-            cmd_ts_mark(eng, cmd, 0U);
-            cmd_barrier_host_to_gpu(cmd);
-            if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-            cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
-                                      false, L, shexp_is_q8, shexp_g);
             if (remain_io > 0U) {
-                cmd_ts_mark(eng, cmd, 1U);
-                comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                bool use_ts = (moe_ts_pairs < SC_MOE_TS_MAX_PAIRS);
+                uint32_t q0 = 16U + 2U * moe_ts_pairs;
+                if (use_ts) { cmd_ts_reset_range(eng, cmd, q0, 2U); cmd_ts_mark(eng, cmd, q0); }
+                cmd_barrier_host_to_gpu(cmd);
+                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
+                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                                          false, L, shexp_is_q8, shexp_g);
+                if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
+                (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
                 cmd = VK_NULL_HANDLE;
+            } else {
+                cmd_ts_reset_begin(eng, cmd, 16U);
+                cmd_ts_mark(eng, cmd, 0U);
+                cmd_barrier_host_to_gpu(cmd);
+                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
+                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                                          false, L, shexp_is_q8, shexp_g);
             }
         }
     }
@@ -5030,10 +5058,10 @@ static int run_gpu_layer(
     cmd_ts_mark(eng, cmd, 1U);
     sc_vk_cmd_barrier_compute(cmd);
     eng->open_cmd_has_moe_ts = true;
+    eng->open_moe_ts_pairs   = moe_ts_pairs;
     markov_drain_layer(eng, il, false);
 
     /* ---- Phase C: Plan S3-FIFO Promotions WHILE Hits Still Pinned (Zero Eviction of Active Slots!), Then Unpin ---- */
-    if (eng->xfer_val > 0ULL) xfer_wait(eng, eng->xfer_val);
     sc_pending_promo_t promos[SC_MAX_BATCH_GPU * 16U];
     uint32_t n_promos = 0;
 
@@ -5207,6 +5235,7 @@ static int forward_chunk_gpu(
     sc_vk_cmd_barrier_transfer_to_compute(cmd);
     eng->open_cmd            = cmd;
     eng->open_cmd_has_moe_ts = false;
+    eng->open_moe_ts_pairs   = 0U;
 
     /* 3. Execute all trunk layers (blk.0 .. n_trunk - 1) */
     uint32_t prev_top0 = SC_N_EXPERTS;
@@ -5223,11 +5252,14 @@ static int forward_chunk_gpu(
     bool save_gpu_h  = eng->has_mtp && (gpu_h_slot_base != UINT32_MAX);
     if (need_h || save_gpu_h || need_logits) {
         bool has_prev_moe_ts = false;
+        uint32_t prev_moe_ts_pairs = 0U;
         if (eng->open_cmd != VK_NULL_HANDLE) {
             cmd = eng->open_cmd;
             eng->open_cmd = VK_NULL_HANDLE;
-            has_prev_moe_ts = eng->open_cmd_has_moe_ts;
+            has_prev_moe_ts   = eng->open_cmd_has_moe_ts;
+            prev_moe_ts_pairs = eng->open_moe_ts_pairs;
             eng->open_cmd_has_moe_ts = false;
+            eng->open_moe_ts_pairs   = 0U;
         } else {
             cmd = comp_begin(eng);
             cmd_ts_reset_begin(eng, cmd, 16U);
@@ -5285,7 +5317,7 @@ static int forward_chunk_gpu(
         comp_wait(eng, vh);
         finish_open_promo_gpu(eng);
         if (eng->cfg.enable_profile) {
-            if (has_prev_moe_ts) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
+            collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
             eng->prof_lm_head_ms += ts_delta_ms(eng, 2U, 3U);
         }
 
@@ -5607,6 +5639,7 @@ static int forward_prefill_chunk_gpu(
     if (eng->pos + P > eng->max_ctx) return -2;
     double t_psync0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
     flush_open_cmd(eng);
+    if (eng->xfer_val > 0ULL) xfer_wait(eng, eng->xfer_val);
     promo_pool_wait_all(&eng->promo_pool);
     markov_drain_unused(eng);
     eng->pending_ffn_combine = false;
@@ -6594,6 +6627,7 @@ int sc_engine_mtp_step(
     sc_vk_cmd_barrier_compute(cmd);
     eng->open_cmd            = cmd;
     eng->open_cmd_has_moe_ts = false;
+    eng->open_moe_ts_pairs   = 0U;
 
     /* 3. Run blk.40 (MTP QSA + MoE Class C) */
     int rc = run_gpu_layer(eng, il, eng->mtp_pos, 1U, false, 0ULL, NULL, NULL, false, 0U, 0U);
@@ -6602,11 +6636,14 @@ int sc_engine_mtp_step(
     /* 4. Optional h_nextn_next + MTP head mix + shared output.weight (fused onto blk.40 open_cmd!) */
     if (out_h_nextn_next || out_logits) {
         bool has_prev_moe_ts = false;
+        uint32_t prev_moe_ts_pairs = 0U;
         if (eng->open_cmd != VK_NULL_HANDLE) {
             cmd = eng->open_cmd;
             eng->open_cmd = VK_NULL_HANDLE;
-            has_prev_moe_ts = eng->open_cmd_has_moe_ts;
+            has_prev_moe_ts   = eng->open_cmd_has_moe_ts;
+            prev_moe_ts_pairs = eng->open_moe_ts_pairs;
             eng->open_cmd_has_moe_ts = false;
+            eng->open_moe_ts_pairs   = 0U;
         } else {
             cmd = comp_begin(eng);
             cmd_ts_reset_begin(eng, cmd, 16U);
@@ -6640,9 +6677,7 @@ int sc_engine_mtp_step(
         uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vh);
         finish_open_promo_gpu(eng);
-        if (eng->cfg.enable_profile && has_prev_moe_ts) {
-            eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
-        }
+        collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
 
         if (out_h_nextn_next) memcpy(out_h_nextn_next, eng->rb_h_nextn, (size_t)hc_dim * sizeof(float));
         if (out_logits) {
@@ -6712,6 +6747,7 @@ int sc_engine_mtp_step_greedy(
     sc_vk_cmd_barrier_compute(cmd);
     eng->open_cmd            = cmd;
     eng->open_cmd_has_moe_ts = false;
+    eng->open_moe_ts_pairs   = 0U;
 
     /* 2. Run blk.40 (MTP QSA + MoE Class C) */
     int rc = run_gpu_layer(eng, il, eng->mtp_pos, 1U, false, 0ULL, NULL, NULL, false, 0U, 0U);
@@ -6719,11 +6755,14 @@ int sc_engine_mtp_step_greedy(
 
     /* 3. Save h_nextn_next on GPU + MTP head mix + pruned/full output.weight + GPU argmax (4 B readback!) */
     bool has_prev_moe_ts = false;
+    uint32_t prev_moe_ts_pairs = 0U;
     if (eng->open_cmd != VK_NULL_HANDLE) {
         cmd = eng->open_cmd;
         eng->open_cmd = VK_NULL_HANDLE;
-        has_prev_moe_ts = eng->open_cmd_has_moe_ts;
+        has_prev_moe_ts   = eng->open_cmd_has_moe_ts;
+        prev_moe_ts_pairs = eng->open_moe_ts_pairs;
         eng->open_cmd_has_moe_ts = false;
+        eng->open_moe_ts_pairs   = 0U;
     } else {
         cmd = comp_begin(eng);
         cmd_ts_reset_begin(eng, cmd, 16U);
@@ -6779,9 +6818,7 @@ int sc_engine_mtp_step_greedy(
     uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
     comp_wait(eng, vh);
     finish_open_promo_gpu(eng);
-    if (eng->cfg.enable_profile && has_prev_moe_ts) {
-        eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
-    }
+    collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
 
     *out_argmax_id = eng->rb_argmax[0];
     eng->mtp_pos++;
