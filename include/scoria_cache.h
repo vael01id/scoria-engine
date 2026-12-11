@@ -191,6 +191,9 @@ int sc_cache_prewarm_slot(sc_cache_t *cache, uint32_t layer, uint32_t expert_id,
  */
 int sc_cache_repromote(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_tier_t target_tier, sc_cache_plan_t *out_plan);
 
+/* Hysteresis-guarded repromotion: returns 0 on promote, 1 if no victim with freq <= min(cand.freq-1, max_victim_freq). */
+int sc_cache_repromote_if_hotter(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_tier_t target_tier, uint8_t max_victim_freq, sc_cache_plan_t *out_plan);
+
 /* Pin/unpin an active expert so it cannot be evicted or demoted while in flight on GPU. */
 int sc_cache_pin(sc_cache_t *cache, uint32_t layer, uint32_t expert_id);
 int sc_cache_unpin(sc_cache_t *cache, uint32_t layer, uint32_t expert_id);

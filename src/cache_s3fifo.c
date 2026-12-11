@@ -515,6 +515,45 @@ int sc_cache_repromote(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_tier_t
     return 0;
 }
 
+int sc_cache_repromote_if_hotter(
+    sc_cache_t      *c,
+    uint32_t         layer,
+    uint32_t         expert,
+    sc_tier_t        target,
+    uint8_t          max_victim_freq,
+    sc_cache_plan_t *pl
+) {
+    if (!c || !key_ok(layer, expert) || target >= SC_TIER_COUNT) return -1;
+    int32_t ei = c->lookup[layer][expert];
+    if (ei < 0) return -1;
+    ent_t *e = &c->ents[ei];
+    uint32_t p = sc_cache_pool_for_layer(layer), ot = e->tier;
+    if ((uint32_t)target >= ot || !c->tp[target][p].n) return 1;
+    tp_t *tx = &c->tp[target][p];
+    if (tx->free_n == 0U) {
+        if (e->freq == 0U) return 1;
+        uint8_t lim = (uint8_t)(e->freq - 1U);
+        if (max_victim_freq < lim) lim = max_victim_freq;
+        int32_t best = -1, fallback = -1;
+        for (uint32_t i = 0; i < tx->n; ++i) {
+            uint32_t s = (tx->hand + i) % tx->n;
+            int32_t oe = tx->owner[s];
+            if (oe < 0 || c->ents[oe].pinned) continue;
+            if (c->ents[oe].freq <= lim) {
+                if (!c->ents[oe].ref) { best = (int32_t)s; break; }
+                if (fallback < 0) fallback = (int32_t)s;
+            }
+        }
+        int32_t v = (best >= 0) ? best : fallback;
+        if (v < 0) return 1;
+        tx->hand = (uint32_t)v;
+        c->ents[tx->owner[v]].ref = 0U;
+    }
+    int rc = sc_cache_repromote(c, layer, expert, target, pl);
+    if (rc == 0 && ot == SC_TIER_2 && target == SC_TIER_1B && e->freq > 2U) e->freq = 2U;
+    return rc;
+}
+
 int sc_cache_pin(sc_cache_t *c, uint32_t layer, uint32_t expert) {
     if (!c || !key_ok(layer, expert) || c->lookup[layer][expert] < 0) return -1;
     ent_t *e = &c->ents[c->lookup[layer][expert]];

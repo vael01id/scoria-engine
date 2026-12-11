@@ -2069,7 +2069,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     uint32_t h1 = (mt1 >= 0) ? eng->vk.mem_props.memoryTypes[mt1].heapIndex : 1U;
 
     const double MiB = 1048576.0;
-    const double safety_mib = 96.0;
+    const double safety_mib = 32.0;
     double h0_free_mib = (ms.heap_limit[h0] > ms.heap_allocated[h0])
                        ? (double)(ms.heap_limit[h0] - ms.heap_allocated[h0]) / MiB - safety_mib : 0.0;
     double h1_used = (double)ms.heap_allocated[h1] + (double)eng->vk.ext_host_allocated;
@@ -2085,7 +2085,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     double t1a_mib = h0_free_mib;
     double t1b_mib = h1_free_mib;
     double t2_mib  = 1382.75;
-    if (t1a_mib > 3200.0) t1a_mib = 3200.0;
+    if (t1a_mib > 4100.0) t1a_mib = 4100.0;
     if (t1b_mib > 2350.0) t1b_mib = 2350.0;
 
     /* On Windows WDDM unified-memory iGPUs (Radeon 680M), heap[0]+heap[1] share one combined
@@ -2098,8 +2098,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     if (gpu_cache_room_mib < 0.0) gpu_cache_room_mib = 0.0;
     if (t1a_mib + t1b_mib > gpu_cache_room_mib) {
         double excess = (t1a_mib + t1b_mib) - gpu_cache_room_mib;
-        /* Keep at least 900 MiB in T1B (59.1 GB/s on Radeon 680M) so Pool C (MTP blk.40) is never starved! */
-        double t1b_floor = (gpu_cache_room_mib > 1200.0) ? 900.0 : (gpu_cache_room_mib * 0.45);
+        /* Keep 320 MiB floor in T1B so Pool C (64 x Q8_0 = 204 MiB) + Pool A/B buffer fit while maximizing unsnooped T1A. */
+        double t1b_floor = (gpu_cache_room_mib > 640.0) ? 320.0 : (gpu_cache_room_mib * 0.45);
         double t1b_cuttable = (t1b_mib > t1b_floor) ? (t1b_mib - t1b_floor) : 0.0;
         double cut1b = (excess <= t1b_cuttable) ? excess : t1b_cuttable;
         t1b_mib -= cut1b;
@@ -2173,7 +2173,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             const double sb_b = (double)sc_cache_pool_slot_bytes(SC_POOL_B) / MiB;
             const double sb_c = (double)(eng->mtp_pool_c_q4k ? (3U * 589824U) : sc_cache_pool_slot_bytes(SC_POOL_C)) / MiB;
             uint32_t c1b = eng->mtp_pool_c_q4k ? 128U : 64U;
-            if ((double)c1b * sb_c > t1b_mib * 0.35) c1b = (uint32_t)((t1b_mib * 0.35) / sb_c);
+            if ((double)c1b * sb_c > t1b_mib * 0.68) c1b = (uint32_t)((t1b_mib * 0.68) / sb_c);
             double r1b = t1b_mib - (double)c1b * sb_c;
             if (r1b < 0.0) r1b = 0.0;
             uint32_t c2 = (t2_mib >= 200.0) ? (eng->mtp_pool_c_q4k ? 64U : 32U) : (uint32_t)((t2_mib * 0.20) / sb_c);
@@ -2250,7 +2250,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             }
             /* Probe failed -> roll back cmd_val so next attempt won't wait on failed submit */
             eng->comp_cmd_val[pidx] = 0;
-            failed_tier = (t1b_mib >= 256.0) ? 1 : 0;
+            failed_tier = (t1b_mib >= 576.0) ? 1 : 0;
             fail_bytes  = eng->vk.total_allocated_bytes;
         }
 
@@ -2646,7 +2646,7 @@ int sc_engine_create(
         .enable_validation    = cfg->enable_validation,
         .prefer_integrated    = true,
         .global_ceiling_bytes = SC_VK_GLOBAL_CEILING_BYTES,
-        .heap_budget_pct      = 90U
+        .heap_budget_pct      = 95U
     };
     if (!sc_vk_init(&eng->vk, &vcfg)) {
         set_err(err_buf, err_cap, "sc_vk_init failed");
@@ -3922,7 +3922,7 @@ static int run_gpu_layer(
     sc_pending_promo_t promos[SC_MAX_BATCH_GPU * 16U];
     uint32_t n_promos = 0;
 
-    uint32_t n_t1b_promos = 0U;
+    uint32_t n_t1b_promos = 0U, n_t2_promos = 0U;
     for (uint32_t u = 0; u < n_act; ++u) {
         const sc_active_exp_t *a = &act[u];
         if (a->is_miss_io) {
@@ -3942,15 +3942,16 @@ static int run_gpu_layer(
                 memcpy(pr->data_off, a->data_off, sizeof(pr->data_off));
                 n_promos++;
             }
-        } else if (a->is_hit_gpu && a->cslot.tier == SC_TIER_1B && a->cslot.freq >= 2U && n_t1b_promos < 2U) {
-            /* GPU-only T1B <-> T1A swap for repeat-hot T1B experts (0 CPU T1B->T2 reads!) */
+        } else if (a->is_hit_gpu && a->cslot.tier == SC_TIER_1B && a->cslot.freq >= 3U &&
+                   eng->exp_freq[cl][a->eid] >= 4U && n_t1b_promos < 1U) {
+            /* GPU-only T1B <-> T1A swap with hysteresis: only evict colder T1A victim (freq <= 1) */
             sc_pool_id_t pool = sc_cache_pool_for_layer(cl);
             if (pool != SC_POOL_C) {
                 uint32_t s = alloc_staging_slot(eng, st_used);
                 if (s != UINT32_MAX) {
                     sc_pending_promo_t *pr = &promos[n_promos];
                     memset(pr, 0, sizeof(*pr));
-                    if (sc_cache_repromote(eng->cache, cl, a->eid, SC_TIER_1A, &pr->plan) == 0 &&
+                    if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1A, 1U, &pr->plan) == 0 &&
                         pr->plan.n_xfers > 0U) {
                         st_used[s]             = true;
                         pr->st_slot            = s;
@@ -3963,18 +3964,20 @@ static int run_gpu_layer(
                     }
                 }
             }
-        } else if (a->is_hit_t2 && a->cslot.freq >= 2U) {
-            /* Promote repeat-hot T2 experts back into fast T1A (or T1B for Pool C), skipping 1-hit T2 thrash */
-            sc_pool_id_t pool = sc_cache_pool_for_layer(cl);
-            sc_tier_t tgt = (pool == SC_POOL_C) ? SC_TIER_1B : SC_TIER_1A;
+        } else if (a->is_hit_t2 && a->cslot.freq >= 3U &&
+                   eng->exp_freq[cl][a->eid] >= 4U && n_t2_promos < 1U) {
+            /* Promote repeat-hot T2 experts into T1B first with hysteresis (avoids T1A<->T1B<->T2 cascade) */
+            uint8_t mv = (eng->exp_freq[cl][a->eid] >= 6U) ? 1U : 0U;
             sc_pending_promo_t *pr = &promos[n_promos];
             memset(pr, 0, sizeof(*pr));
-            if (sc_cache_repromote(eng->cache, cl, a->eid, tgt, &pr->plan) == 0 && pr->plan.n_xfers > 0U) {
+            if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1B, mv, &pr->plan) == 0 &&
+                pr->plan.n_xfers > 0U) {
                 pr->st_slot      = a->st_slot;
                 pr->is_repromote = true;
                 pr->cache_layer  = cl;
                 pr->eid          = a->eid;
                 n_promos++;
+                n_t2_promos++;
             }
         }
     }
