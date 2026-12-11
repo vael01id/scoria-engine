@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <immintrin.h>
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL sc_vk_debug_cb(
     VkDebugUtilsMessageSeverityFlagBitsEXT      severity,
@@ -823,13 +824,40 @@ bool sc_vk_timeline_create(sc_vk_ctx_t *ctx, uint64_t initial_val, VkSemaphore *
 
 bool sc_vk_timeline_wait(sc_vk_ctx_t *ctx, VkSemaphore sem, uint64_t value, uint64_t timeout_ns) {
     if (!ctx || !sem) return false;
+    uint64_t cur = 0ULL;
+    if (vkGetSemaphoreCounterValue(ctx->device, sem, &cur) == VK_SUCCESS && cur >= value) {
+        return true;
+    }
+    uint64_t rem_ns = timeout_ns;
+    if (timeout_ns > 0ULL) {
+        static int64_t qpc_freq = 0;
+        if (qpc_freq == 0) {
+            LARGE_INTEGER f;
+            QueryPerformanceFrequency(&f);
+            qpc_freq = f.QuadPart > 0 ? f.QuadPart : 10000000LL;
+        }
+        const uint64_t max_spin_ns = (timeout_ns < 2000000ULL) ? timeout_ns : 2000000ULL;
+        const int64_t  spin_ticks  = (int64_t)(((int64_t)max_spin_ns * qpc_freq) / 1000000000LL);
+        LARGE_INTEGER t0, now;
+        QueryPerformanceCounter(&t0);
+        for (;;) {
+            for (int p = 0; p < 16; ++p) _mm_pause();
+            if (vkGetSemaphoreCounterValue(ctx->device, sem, &cur) != VK_SUCCESS) break;
+            if (cur >= value) return true;
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart - t0.QuadPart >= spin_ticks) break;
+        }
+        if (timeout_ns != UINT64_MAX) {
+            rem_ns = (timeout_ns > max_spin_ns) ? (timeout_ns - max_spin_ns) : 0ULL;
+        }
+    }
     VkSemaphoreWaitInfo wi = {
         .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
         .semaphoreCount = 1,
         .pSemaphores    = &sem,
         .pValues        = &value
     };
-    return vkWaitSemaphores(ctx->device, &wi, timeout_ns) == VK_SUCCESS;
+    return vkWaitSemaphores(ctx->device, &wi, rem_ns) == VK_SUCCESS;
 }
 
 bool sc_vk_timeline_value(sc_vk_ctx_t *ctx, VkSemaphore sem, uint64_t *out_val) {
