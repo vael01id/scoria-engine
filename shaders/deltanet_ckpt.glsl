@@ -54,20 +54,17 @@ void main() {
         F32Buf     CSTATE  = F32Buf(pc.state_bda);
         F32Vec4Buf CW4     = F32Vec4Buf(pc.w_conv_or_z);
 
-        float seq[7];
-        seq[0] = CSTATE.d[0u * CONV_CH + c];
-        seq[1] = CSTATE.d[1u * CONV_CH + c];
-        seq[2] = CSTATE.d[2u * CONV_CH + c];
-        for (uint m = 0u; m < pc.M; ++m) {
-            seq[3u + m] = QKV_IN.d[m * IN_STRIDE + c];
-        }
+        float s0 = CSTATE.d[0u * CONV_CH + c];
+        float s1 = CSTATE.d[1u * CONV_CH + c];
+        float s2 = CSTATE.d[2u * CONV_CH + c];
 
         vec4 cw    = CW4.d[c];
         bool is_qk = (head < 2u * pc.n_k_heads);
         uint sg0   = local_h * 4u;
 
         for (uint m = 0u; m < pc.M; ++m) {
-            float cv  = cw.x * seq[m] + cw.y * seq[m + 1u] + cw.z * seq[m + 2u] + cw.w * seq[m + 3u];
+            float s3  = QKV_IN.d[m * IN_STRIDE + c];
+            float cv  = cw.x * s0 + cw.y * s1 + cw.z * s2 + cw.w * s3;
             float val = sc_silu(cv);
             if (is_qk) {
                 uint  sb    = m & 1u;
@@ -80,15 +77,16 @@ void main() {
             QKV_OUT.d[m * CONV_CH + c] = val;
             if (m < pc.n_save) {
                 F32Buf CKC = F32Buf(pc.ckpt_bda + uint64_t(m) * pc.ckpt_stride);
-                CKC.d[0u * CONV_CH + c] = seq[m + 1u];
-                CKC.d[1u * CONV_CH + c] = seq[m + 2u];
-                CKC.d[2u * CONV_CH + c] = seq[m + 3u];
+                CKC.d[0u * CONV_CH + c] = s1;
+                CKC.d[1u * CONV_CH + c] = s2;
+                CKC.d[2u * CONV_CH + c] = s3;
             }
+            s0 = s1; s1 = s2; s2 = s3;
         }
 
-        CSTATE.d[0u * CONV_CH + c] = seq[pc.M + 0u];
-        CSTATE.d[1u * CONV_CH + c] = seq[pc.M + 1u];
-        CSTATE.d[2u * CONV_CH + c] = seq[pc.M + 2u];
+        CSTATE.d[0u * CONV_CH + c] = s0;
+        CSTATE.d[1u * CONV_CH + c] = s1;
+        CSTATE.d[2u * CONV_CH + c] = s2;
         return;
     }
 
@@ -112,6 +110,8 @@ void main() {
 
     float dt_bias = DT.d[h];
     float a_val   = A.d[h];
+    float norm_w  = (tid < 128u) ? NORM.d[tid] : 0.0;
+    uint  h_base  = h * 128u * 32u;
 
     for (uint m = 0u; m < pc.M; ++m) {
         uint qkv_base = m * CONV_CH;
@@ -132,7 +132,6 @@ void main() {
     }
     barrier();
 
-    uint h_base = h * 128u * 32u;
     for (uint j = sg_id; j < 128u; j += 8u) {
         uint s_idx = h_base + j * 32u + lane;
         vec4 sv = S4.d[s_idx];
@@ -153,7 +152,6 @@ void main() {
     }
     barrier();
 
-    float norm_w = (tid < 128u) ? NORM.d[tid] : 0.0;
     for (uint m = 0u; m < pc.M; ++m) {
         uint  sb    = m & 1u;
         float out_j = (tid < 128u) ? s_out[m][tid] : 0.0;
