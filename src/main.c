@@ -229,8 +229,9 @@ static void print_usage(void) {
         "Usage: scoria [options]\n"
         "  -m <s1> <s2>             Shard 1 and Shard 2 GGUF paths\n"
         "  --model-dir <dir>        Auto-discover 2-shard GGUF (default C:\\models\\qwen4-35b-a3b)\n"
-        "  -p, --prompt <text>      Prompt text\n"
-        "  --chat                   Wrap prompt in Qwen4 ChatML template\n"
+        "  -p, --prompt <text>      Single-shot prompt text (omit for interactive chat)\n"
+        "  -i, --interactive        Interactive multi-turn terminal chat (default if no -p/--serve)\n"
+        "  --chat                   Wrap single-shot -p prompt in Qwen4 ChatML template\n"
         "  -n, --max-tokens <n>     Max generated tokens (default 256)\n"
         "  --ctx <n>                Context length (default 16384 Q8_0 / 8192 F16)\n"
         "  --kv-f16                 Use FP16 KV cache instead of Q8_0\n"
@@ -272,6 +273,7 @@ int main(int argc, char **argv) {
     uint16_t    serve_port = 0;
     size_t      prefix_slots = SC_HTTP_DEFAULT_CACHE_SLOTS;
     bool        wrap_chat = false;
+    bool        interactive = false;
     sc_spec_sample_params_t sp = { .temperature = 0.0f, .top_k = 40, .top_p = 0.95f };
 
     for (int i = 1; i < argc; ++i) {
@@ -289,6 +291,8 @@ int main(int argc, char **argv) {
             model_dir = argv[++i];
         } else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--interactive") == 0) {
+            interactive = true;
         } else if (strcmp(argv[i], "--chat") == 0) {
             wrap_chat = true;
         } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--max-tokens") == 0) && i + 1 < argc) {
@@ -443,6 +447,135 @@ int main(int argc, char **argv) {
                 bind_host, sc_http_server_port(srv));
         sc_http_server_run(srv);
         sc_http_server_destroy(srv);
+    } else if (interactive || !prompt) {
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
+        const uint32_t eff_ctx  = ecfg.max_ctx ? ecfg.max_ctx : (ecfg.kv_f16 ? 8192U : 16384U);
+        const size_t   hist_cap = (size_t)eff_ctx + 64U;
+        int32_t       *hist     = (int32_t *)malloc(hist_cap * sizeof(int32_t));
+        size_t         hist_len = 0U;
+        char           line[8192];
+
+        fprintf(stderr,
+                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d). Commands: /reset, /exit\n",
+                eff_ctx, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0, max_tok);
+        sc_engine_reset_state(app.eng);
+
+        for (;;) {
+            g_stop_flag = 0;
+            printf("\nYou> ");
+            fflush(stdout);
+            if (!fgets(line, (int)sizeof(line), stdin)) {
+                printf("\n");
+                break;
+            }
+            size_t llen = strlen(line);
+            while (llen > 0U && (line[llen - 1U] == '\n' || line[llen - 1U] == '\r')) line[--llen] = '\0';
+            if (llen == 0U) continue;
+            if (strcmp(line, "/exit") == 0 || strcmp(line, "/quit") == 0) break;
+            if (strcmp(line, "/reset") == 0) {
+                sc_engine_reset_state(app.eng);
+                hist_len = 0U;
+                fprintf(stderr, "[scoria] conversation cleared.\n");
+                continue;
+            }
+
+            size_t msg_cap = llen + 128U;
+            char  *msg_buf = (char *)malloc(msg_cap);
+            if (hist_len == 0U) {
+                snprintf(msg_buf, msg_cap, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", line);
+            } else {
+                snprintf(msg_buf, msg_cap, "\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", line);
+            }
+            int need_ids = sc_tok_encode(&app.tok, msg_buf, strlen(msg_buf), NULL, 0U, true);
+            if (need_ids < 0) need_ids = -need_ids;
+            if (hist_len + (size_t)need_ids + (size_t)max_tok + 8U >= hist_cap) {
+                fprintf(stderr, "[scoria] context limit reached, resetting conversation.\n");
+                sc_engine_reset_state(app.eng);
+                hist_len = 0U;
+                snprintf(msg_buf, msg_cap, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", line);
+            }
+            int n_new = sc_tok_encode(&app.tok, msg_buf, strlen(msg_buf),
+                                      hist + hist_len, hist_cap - hist_len, true);
+            free(msg_buf);
+            if (n_new <= 0) { fprintf(stderr, "[scoria] encode failed\n"); continue; }
+            hist_len += (size_t)n_new;
+
+            uint32_t live_pos = sc_engine_pos(app.eng);
+            if (live_pos > (uint32_t)hist_len) {
+                sc_engine_reset_state(app.eng);
+                live_pos = 0U;
+            }
+            size_t delta = hist_len - (size_t)live_pos;
+            if (delta > 1U) {
+                if (sc_engine_prefill(app.eng, hist + live_pos, (uint32_t)(delta - 1U), NULL, NULL) != 0) {
+                    fprintf(stderr, "[scoria] prefill error\n");
+                    break;
+                }
+            }
+            if (sc_engine_prefill(app.eng, &hist[hist_len - 1U], 1U, app.logits_buf, app.h_buf) != 0) {
+                fprintf(stderr, "[scoria] prefill tail error\n");
+                break;
+            }
+            if (sc_spec_reset(app.spec, hist, hist_len, sc_engine_pos(app.eng), app.h_buf) != 0) {
+                fprintf(stderr, "[scoria] spec reset error\n");
+                break;
+            }
+
+            LARGE_INTEGER qf, qt0, qt1;
+            QueryPerformanceFrequency(&qf);
+            QueryPerformanceCounter(&qt0);
+
+            printf("Scoria> ");
+            fflush(stdout);
+            int32_t cur_tok = sc_spec_sample_logits(app.spec, app.logits_buf, &sp);
+            int32_t emitted = 0;
+            bool hit_stop   = false;
+            if (max_tok > 0) {
+                if (is_stop_tok(&app, cur_tok)) {
+                    hit_stop = true;
+                    if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
+                } else {
+                    cli_emit_stdout(&app, cur_tok, NULL, 0U);
+                    if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
+                    emitted++;
+                }
+            }
+            int32_t step_out[SC_MTP_MAX_K + 1U];
+            sc_spec_step_info_t sinfo;
+            while (!hit_stop && emitted < max_tok && !g_stop_flag) {
+                int n_em = sc_spec_step(app.spec, cur_tok, &sp, step_out, &sinfo);
+                if (n_em <= 0) { fprintf(stderr, "\n[scoria] decode error: %d\n", n_em); break; }
+                for (int j = 0; j < n_em && emitted < max_tok; ++j) {
+                    int32_t tid = step_out[j];
+                    if (is_stop_tok(&app, tid)) {
+                        hit_stop = true;
+                        if (hist_len < hist_cap) hist[hist_len++] = tid;
+                        break;
+                    }
+                    cli_emit_stdout(&app, tid, NULL, 0U);
+                    if (hist_len < hist_cap) hist[hist_len++] = tid;
+                    emitted++;
+                }
+                if (hit_stop) break;
+                cur_tok = step_out[n_em - 1];
+            }
+            if (!hit_stop && app.im_end_id >= 0 && hist_len < hist_cap) {
+                hist[hist_len++] = app.im_end_id;
+            }
+            if (sc_engine_pos(app.eng) > (uint32_t)hist_len) {
+                if (!sc_engine_has_checkpoint(app.eng, (uint32_t)hist_len) ||
+                    sc_engine_state_truncate(app.eng, (uint32_t)hist_len) != 0) {
+                    sc_engine_reset_state(app.eng);
+                }
+            }
+            QueryPerformanceCounter(&qt1);
+            double secs = (double)(qt1.QuadPart - qt0.QuadPart) / (double)(qf.QuadPart ? qf.QuadPart : 1LL);
+            fprintf(stderr, "\n[%d tok | %.2f tok/s | ctx %zu]\n",
+                    emitted, secs > 1e-6 ? (double)emitted / secs : 0.0, hist_len);
+        }
+        free(hist);
+        sc_engine_print_telemetry(app.eng, stderr);
     } else {
         if (!prompt) prompt = "Hello! Explain Vulkan buffer device addresses in one sentence.";
         char *chat_buf = NULL;
