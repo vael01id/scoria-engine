@@ -431,7 +431,8 @@ struct sc_engine {
     sc_vk_pipeline_t   p_deltanet;
     sc_vk_pipeline_t   p_deltanet_ckpt;
     sc_vk_pipeline_t   p_qsa_idx;
-    sc_vk_pipeline_t   p_qsa_attn[2];        /* 0=F16, 1=Q8_0 (QSA_MODE=1 GQA Flash-Decoding) */
+    sc_vk_pipeline_t   p_qsa_attn[2];        /* 0=F16, 1=Q8_0 (QSA_MODE=0: 16-WG short-ctx + uvec2) */
+    sc_vk_pipeline_t   p_qsa_attn_split[2];  /* 0=F16, 1=Q8_0 (QSA_MODE=1: GQA-8 Split-K long-ctx) */
     sc_vk_pipeline_t   p_qsa_combine;        /* QSA_MODE=2 Split-K Combine */
     sc_vk_pipeline_t   p_router;
     sc_vk_pipeline_t   p_moe_swiglu[4][2][3]; /* [EXP_CLASS 0..3][STAGE 0..1][MAX_M 1,2,4] */
@@ -1952,10 +1953,13 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_argmax,      "argmax_vocab.spv",   sizeof(pc_argmax_t),       32U, NULL);
 
     for (uint32_t kv_mode = 0; kv_mode < 2U; ++kv_mode) {
-        uint32_t qv[2] = { kv_mode, 1U };
+        uint32_t qv0[2] = { kv_mode, 0U };
+        uint32_t qv1[2] = { kv_mode, 1U };
         VkSpecializationMapEntry qe[2] = { { 0, 0, sizeof(uint32_t) }, { 1, sizeof(uint32_t), sizeof(uint32_t) } };
-        VkSpecializationInfo si = { 2, qe, sizeof(qv), qv };
-        LOAD_PIPE(eng->p_qsa_attn[kv_mode], "qsa_attn.spv", sizeof(pc_qsa_attn_t), 64U, &si);
+        VkSpecializationInfo si0 = { 2, qe, sizeof(qv0), qv0 };
+        VkSpecializationInfo si1 = { 2, qe, sizeof(qv1), qv1 };
+        LOAD_PIPE(eng->p_qsa_attn[kv_mode],       "qsa_attn.spv", sizeof(pc_qsa_attn_t), 64U, &si0);
+        LOAD_PIPE(eng->p_qsa_attn_split[kv_mode], "qsa_attn.spv", sizeof(pc_qsa_attn_t), 64U, &si1);
     }
     {
         uint32_t qv[2] = { 0U, 2U };
@@ -2239,8 +2243,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         }
         double hard_ceil_mb = SC_CACHE_HARD_CEILING_MB;
         if (eng->cfg.max_cache_mib <= 0.0 && eng->init_avail_phys_mb > 0.0) {
-            /* Live physical RAM + dedicated VRAM carveout (~2 GB) minus 1.4 GB OS headroom */
-            double live_mb = eng->init_avail_phys_mb + 600.0;
+            /* Live physical RAM + dedicated VRAM carveout (~2 GB) minus 1.0 GB OS headroom */
+            double live_mb = eng->init_avail_phys_mb + 1000.0;
             if (live_mb < 4500.0) live_mb = 4500.0;
             if (live_mb < hard_ceil_mb) hard_ceil_mb = live_mb;
         }
@@ -2263,9 +2267,21 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
 
     double cache_ceil_mb = SC_CACHE_HARD_CEILING_MB;
     if (eng->cfg.max_cache_mib <= 0.0 && eng->init_avail_phys_mb > 0.0) {
-        double live_mb = eng->init_avail_phys_mb + 600.0;
+        double live_mb = eng->init_avail_phys_mb + 1000.0;
         if (live_mb < 4500.0) live_mb = 4500.0;
         if (live_mb < cache_ceil_mb) cache_ceil_mb = live_mb;
+    }
+    /* When live FreeRAM shrinks total cache below t1a+t1b, keep >=260 MiB in T1B so MTP Pool C is never starved! */
+    if (!tiny_test_cap && eng->has_mtp) {
+        double avail_cache_mib = cache_ceil_mb * 1e6 / MiB - non_cache_mib - 64.0;
+        if (avail_cache_mib > 600.0 && (t1a_mib + t1b_mib) > avail_cache_mib) {
+            double want_t1b = (t1b_mib < 260.0) ? t1b_mib : 260.0;
+            if (t1a_mib > avail_cache_mib - want_t1b) {
+                t1a_mib = avail_cache_mib - want_t1b;
+                t1b_mib = want_t1b;
+                t2_mib  = 0.0;
+            }
+        }
     }
 
     /* Keep blk.40 Pool C in native Q8_0 by default (preserves 96.9% MTP acceptance & avoids CPU requant overhead) */
@@ -2924,7 +2940,10 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet_ckpt);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_idx);
-    for (uint32_t i = 0; i < 2U; ++i) sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_attn[i]);
+    for (uint32_t i = 0; i < 2U; ++i) {
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_attn[i]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_attn_split[i]);
+    }
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_combine);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_router);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_reduce);
@@ -3715,13 +3734,15 @@ static int run_gpu_layer(
             .gate_head_stride = hdim * 2U,
             .scale            = 1.0f / sqrtf((float)hdim)
         };
-        sc_vk_cmd_dispatch(cmd, &eng->p_qsa_attn[eng->cfg.kv_f16 ? 0U : 1U], &pa, n_hkv, M, n_splits);
         if (use_split) {
+            sc_vk_cmd_dispatch(cmd, &eng->p_qsa_attn_split[eng->cfg.kv_f16 ? 0U : 1U], &pa, n_hkv, M, n_splits);
             sc_vk_cmd_barrier_compute(cmd);
             pa.k_cache_bda = eng->bda_qsa_split;
             pa.out_bda     = eng->bda_b2;
             pa.dense_len   = n_splits;
             sc_vk_cmd_dispatch(cmd, &eng->p_qsa_combine, &pa, n_hq, M, 1U);
+        } else {
+            sc_vk_cmd_dispatch(cmd, &eng->p_qsa_attn[eng->cfg.kv_f16 ? 0U : 1U], &pa, n_hq, M, 1U);
         }
         sc_vk_cmd_barrier_compute(cmd);
 
@@ -4972,13 +4993,15 @@ static int forward_prefill_chunk_gpu(
                     .q_head_stride = hdim * 2U, .gate_head_stride = hdim * 2U,
                     .scale = 1.0f / sqrtf((float)hdim)
                 };
-                sc_vk_cmd_dispatch(cmd, &eng->p_qsa_attn[eng->cfg.kv_f16 ? 0U : 1U], &pa, n_hkv, sm, n_splits);
                 if (use_split) {
+                    sc_vk_cmd_dispatch(cmd, &eng->p_qsa_attn_split[eng->cfg.kv_f16 ? 0U : 1U], &pa, n_hkv, sm, n_splits);
                     sc_vk_cmd_barrier_compute(cmd);
                     pa.k_cache_bda = eng->bda_qsa_split;
                     pa.out_bda     = eng->bda_b2;
                     pa.dense_len   = n_splits;
                     sc_vk_cmd_dispatch(cmd, &eng->p_qsa_combine, &pa, n_hq, sm, 1U);
+                } else {
+                    sc_vk_cmd_dispatch(cmd, &eng->p_qsa_attn[eng->cfg.kv_f16 ? 0U : 1U], &pa, n_hq, sm, 1U);
                 }
                 sc_vk_cmd_barrier_compute(cmd);
                 cmd_matvec(eng, cmd, &L->attn_output, eng->bda_b2, 0ULL, eng->bda_out, sm, 0U, 1.0f);

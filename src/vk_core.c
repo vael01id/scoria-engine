@@ -836,7 +836,7 @@ bool sc_vk_timeline_wait(sc_vk_ctx_t *ctx, VkSemaphore sem, uint64_t value, uint
             QueryPerformanceFrequency(&f);
             qpc_freq = f.QuadPart > 0 ? f.QuadPart : 10000000LL;
         }
-        const uint64_t max_spin_ns = (timeout_ns < 2000000ULL) ? timeout_ns : 2000000ULL;
+        const uint64_t max_spin_ns = (timeout_ns < 150000ULL) ? timeout_ns : 150000ULL;
         const int64_t  spin_ticks  = (int64_t)(((int64_t)max_spin_ns * qpc_freq) / 1000000000LL);
         LARGE_INTEGER t0, now;
         QueryPerformanceCounter(&t0);
