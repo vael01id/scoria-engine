@@ -291,6 +291,14 @@ typedef struct {
     float    eps;
 } pc_argmax_t;
 
+typedef struct {
+    uint64_t src_bda[3];
+    uint64_t dst_bda[3];
+    uint32_t n_blk[3];
+    uint32_t pad;
+} pc_requant_q4k_t;
+
+_Static_assert(sizeof(pc_requant_q4k_t)      == 64, "pc_requant_q4k_t");
 _Static_assert(sizeof(pc_argmax_t)           == 64, "pc_argmax_t");
 _Static_assert(sizeof(pc_hc_up_mix_t)       == 64, "pc_hc_up_mix_t");
 _Static_assert(sizeof(pc_hc_combine_norm_t) == 64, "pc_hc_combine_norm_t");
@@ -440,6 +448,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_moe_reduce;
     sc_vk_pipeline_t   p_kv_store;
     sc_vk_pipeline_t   p_argmax;
+    sc_vk_pipeline_t   p_requant_q4k;
 
     /* Command buffers & timeline semaphores */
     VkCommandBuffer    comp_cmd[SC_COMP_CMDS];
@@ -838,6 +847,22 @@ static void cmd_barrier_transfer(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
+static void cmd_barrier_compute_to_all(VkCommandBuffer cmd) {
+    VkMemoryBarrier2 mb = {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_HOST_READ_BIT
+    };
+    VkDependencyInfo dep = {
+        .sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1U,
+        .pMemoryBarriers    = &mb
+    };
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 static void cmd_barrier_host_to_gpu(VkCommandBuffer cmd) {
     VkMemoryBarrier2 mb = {
         .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -1127,6 +1152,7 @@ typedef struct {
     uint32_t        eid;
     bool            is_repromote;
     bool            stage_src_from_t1b;
+    bool            gpu_written_staging;
 } sc_pending_promo_t;
 
 static bool copy_buf_on_compute(
@@ -1982,6 +2008,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_moe_reduce,  "moe_reduce.spv",     sizeof(pc_moe_reduce_t),   32U, NULL);
     LOAD_PIPE(eng->p_kv_store,    "kv_quant_store.spv", sizeof(pc_kv_store_t),     32U, NULL);
     LOAD_PIPE(eng->p_argmax,      "argmax_vocab.spv",   sizeof(pc_argmax_t),       32U, NULL);
+    LOAD_PIPE(eng->p_requant_q4k, "requant_q8_to_q4k.spv", sizeof(pc_requant_q4k_t), 32U, NULL);
 
     for (uint32_t kv_mode = 0; kv_mode < 2U; ++kv_mode) {
         uint32_t qv0[2] = { kv_mode, 0U };
@@ -2323,8 +2350,9 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         }
     }
 
-    /* Keep blk.40 Pool C in native Q8_0 by default (preserves 96.9% MTP acceptance & avoids CPU requant overhead) */
-    eng->mtp_pool_c_q4k = false;
+    /* LL3: GPU Q8_0->Q4_K requant for blk.40 Pool C ONLY (2x MTP cache coverage, 0% trunk loss).
+     * Keep native Q8_0 for tiny synthetic self-tests so MTP matches exact Q8_0 CPU reference. */
+    eng->mtp_pool_c_q4k = (eng->has_mtp && !tiny_test_cap);
 
     /* Adaptive WDDM backoff loop: Radeon 680M heap[0]+heap[1] share a combined ~7.0 GiB WDDM
      * commit pool; on slab OOM, back off 256 MiB from the failing GPU tier into Tier-2 Host RAM
@@ -2752,12 +2780,35 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
         }
         if (io_err) break;
 
-        /* Dispatch T1A GPU copies in ONE command buffer, overlapped with CPU T1B/T2 memcpys & next NVMe bank */
+        /* Dispatch T1A GPU copies + blk.40 Pool C GPU Q8_0->Q4_K requants in ONE command buffer */
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        bool did_h2g = false;
+        bool has_t2_q4k = false;
         for (uint32_t k = 0U; k < cnt; ++k) {
             const sc_pw_item_t *it = &plan[bank_start[cur_b] + k];
             uint32_t s = base + k;
-            if (it->dst.tier == SC_TIER_1A) {
+            if (it->dst.pool == SC_POOL_C && eng->mtp_pool_c_q4k) {
+                if (cmd == VK_NULL_HANDLE) cmd = comp_begin(eng);
+                if (!did_h2g) { cmd_barrier_host_to_gpu(cmd); did_h2g = true; }
+                VkDeviceAddress src_base = staging_slot_bda(eng, s);
+                VkDeviceAddress dst_base = (it->dst.tier == SC_TIER_1B && it->dst.gpu_bda != 0ULL)
+                                         ? it->dst.gpu_bda
+                                         : staging_slot_bda(eng, 24U + k);
+                if (it->dst.tier == SC_TIER_2) has_t2_q4k = true;
+                pc_requant_q4k_t rq = { 0 };
+                uint32_t max_blk = 0U;
+                uint64_t dst_cur = dst_base;
+                for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
+                    uint32_t nb = (uint32_t)(it->loc[pr].logical_len / 272U);
+                    rq.src_bda[pr] = src_base + it->data_off[pr];
+                    rq.dst_bda[pr] = dst_cur;
+                    rq.n_blk[pr]   = nb;
+                    if (nb > max_blk) max_blk = nb;
+                    dst_cur     += (uint64_t)nb * 144ULL;
+                    total_bytes += (uint64_t)nb * 144ULL;
+                }
+                sc_vk_cmd_dispatch(cmd, &eng->p_requant_q4k, &rq, max_blk, SC_EXP_N_PROJS, 1U);
+            } else if (it->dst.tier == SC_TIER_1A) {
                 const sc_vk_slab_t *ds = cache_slab_for(eng, SC_TIER_1A, it->dst.pool, it->dst.slab_id);
                 if (ds) {
                     if (cmd == VK_NULL_HANDLE) cmd = comp_begin(eng);
@@ -2776,14 +2827,23 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
             }
         }
         if (cmd != VK_NULL_HANDLE) {
+            if (did_h2g) cmd_barrier_compute_to_all(cmd);
             sc_vk_cmd_barrier_transfer_to_compute(cmd);
             bank_gpu_val[cur_b] = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+        }
+        if (has_t2_q4k) {
+            comp_wait(eng, bank_gpu_val[cur_b]);
+            bank_gpu_val[cur_b] = 0ULL;
         }
 
         for (uint32_t k = 0U; k < cnt; ++k) {
             const sc_pw_item_t *it = &plan[bank_start[cur_b] + k];
             uint32_t s = base + k;
-            if (it->dst.tier != SC_TIER_1A && it->dst.host_ptr != NULL) {
+            if (it->dst.pool == SC_POOL_C && eng->mtp_pool_c_q4k) {
+                if (it->dst.tier == SC_TIER_2 && it->dst.host_ptr != NULL) {
+                    memcpy(it->dst.host_ptr, staging_slot_ptr(eng, 24U + k), 3U * 589824U);
+                }
+            } else if (it->dst.tier != SC_TIER_1A && it->dst.host_ptr != NULL) {
                 uint8_t       *dst_p = (uint8_t *)it->dst.host_ptr;
                 const uint8_t *src_p = staging_slot_ptr(eng, s);
                 for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
@@ -3021,6 +3081,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_reduce);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_kv_store);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_argmax);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_requant_q4k);
     for (uint32_t c = 0; c < 4U; ++c)
         for (uint32_t s = 0; s < 2U; ++s)
             for (uint32_t ms = 0; ms < 3U; ++ms)
@@ -3054,29 +3115,45 @@ typedef struct {
     uint32_t        data_off[SC_EXP_N_PROJS];
 } sc_active_exp_t;
 
-#ifdef SCORIA_HAS_REQUANT
-/* Convert a freshly IoRing-loaded blk.40 Q8_0 expert in staging_slot -> packed 3x589,824 B Q4_K */
-static void requant_mtp_expert_in_staging(sc_engine_t *eng, sc_active_exp_t *a) {
-    if (!eng->mtp_pool_c_q4k || !eng->mtp_rq_tmp) return;
-    static const uint32_t k_q4k_proj_bytes = 589824U; /* 512*2048 or 2048*512 in Q4_K */
-    static const uint64_t k_rows[SC_EXP_N_PROJS] = { 512ULL, 512ULL, 2048ULL };
-    static const uint64_t k_cols[SC_EXP_N_PROJS] = { 2048ULL, 2048ULL, 512ULL };
-    uint8_t *slot = staging_slot_ptr(eng, a->st_slot);
-    uint32_t nt   = eng->cfg.n_threads ? eng->cfg.n_threads : 4U;
-    if (nt > 8U) nt = 8U;
-    for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
-        sc_requant_q8_0_to_qk_mt(
-            slot + a->data_off[p],
-            eng->mtp_rq_tmp + (size_t)p * k_q4k_proj_bytes,
-            SC_TYPE_Q4_K, k_rows[p], k_cols[p], nt);
+/* GPU inline Q8_0 -> Q4_K requant for freshly IoRing-loaded blk.40 MTP draft experts */
+static bool cmd_requant_mtp_batch_gpu(
+    sc_engine_t     *eng,
+    VkCommandBuffer  cmd,
+    sc_active_exp_t *act,
+    const uint32_t  *u_list,
+    uint32_t         n_list,
+    bool            *st_used
+) {
+    bool did_any = false;
+    for (uint32_t i = 0U; i < n_list; ++i) {
+        sc_active_exp_t *a = &act[u_list[i]];
+        if (!a->is_miss_io) continue;
+        uint32_t dst_slot = alloc_staging_slot(eng, st_used);
+        if (dst_slot == UINT32_MAX) return false;
+        st_used[dst_slot] = true;
+        VkDeviceAddress src_base = staging_slot_bda(eng, a->st_slot);
+        VkDeviceAddress dst_base = staging_slot_bda(eng, dst_slot);
+        pc_requant_q4k_t rq = { 0 };
+        uint32_t max_blk = 0U;
+        uint32_t dst_off = 0U;
+        for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
+            uint32_t nb = (uint32_t)(a->loc[p].logical_len / 272U);
+            uint32_t qb = nb * 144U;
+            rq.src_bda[p]         = src_base + a->data_off[p];
+            rq.dst_bda[p]         = dst_base + dst_off;
+            rq.n_blk[p]           = nb;
+            if (nb > max_blk) max_blk = nb;
+            a->data_off[p]        = dst_off;
+            a->loc[p].logical_len = qb;
+            dst_off              += qb;
+        }
+        sc_vk_cmd_dispatch(cmd, &eng->p_requant_q4k, &rq, max_blk, SC_EXP_N_PROJS, 1U);
+        a->st_slot = dst_slot;
+        did_any = true;
     }
-    memcpy(slot, eng->mtp_rq_tmp, 3U * k_q4k_proj_bytes);
-    for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
-        a->data_off[p]        = p * k_q4k_proj_bytes;
-        a->loc[p].logical_len = k_q4k_proj_bytes;
-    }
+    if (did_any) cmd_barrier_compute_to_all(cmd);
+    return true;
 }
-#endif
 
 /* ---- Batched Zero-Inter-Expert-Barrier MoE Dispatch + Fused GPU Promotion Helper ---- */
 
@@ -3256,6 +3333,10 @@ static bool record_promotions_inline(
         for (uint32_t j = 0; j < pl->n_xfers; ++j) {
             const sc_cache_xfer_t *xf = &pl->xfers[j];
             if (xf->kind == SC_XFER_DEMOTE && xf->dst.tier != SC_TIER_2) any_gpu_demote = true;
+            if (xf->kind == SC_XFER_LOAD_NVME && xf->dst.tier == SC_TIER_2 && promos[i].gpu_written_staging) {
+                need_sync_fallback = true;
+                break;
+            }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1A && xf->dst.tier == SC_TIER_2) {
                 need_sync_fallback = true;
                 break;
@@ -4114,9 +4195,6 @@ static int run_gpu_layer(
                     for (uint32_t u = 0; u < n_act; ++u) {
                         if (act[u].is_miss_io && !act[u].io_done && act[u].io_tag == done_tags[g]) {
                             act[u].io_done = true;
-#ifdef SCORIA_HAS_REQUANT
-                            if (is_mtp_q4k) requant_mtp_expert_in_staging(eng, &act[u]);
-#endif
                             ready_list[n_ready++] = u;
                             remain_io--;
                             matched = true;
@@ -4130,6 +4208,7 @@ static int run_gpu_layer(
             cmd_ts_reset_begin(eng, cmd, 16U);
             cmd_ts_mark(eng, cmd, 0U);
             cmd_barrier_host_to_gpu(cmd);
+            if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
             cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
                                       false, L, shexp_is_q8, shexp_g);
             if (remain_io > 0U) {
@@ -4156,9 +4235,6 @@ static int run_gpu_layer(
                 for (uint32_t u = 0; u < n_act; ++u) {
                     if (act[u].is_miss_io && !act[u].io_done && act[u].io_tag == done_tags[g]) {
                         act[u].io_done = true;
-#ifdef SCORIA_HAS_REQUANT
-                        if (is_mtp_q4k) requant_mtp_expert_in_staging(eng, &act[u]);
-#endif
                         ready_list[n_ready++] = u;
                         remain_io--;
                         matched = true;
@@ -4180,9 +4256,6 @@ static int run_gpu_layer(
                     for (uint32_t u = 0; u < n_act; ++u) {
                         if (act[u].is_miss_io && !act[u].io_done && act[u].io_tag == done_tags[g]) {
                             act[u].io_done = true;
-#ifdef SCORIA_HAS_REQUANT
-                            if (is_mtp_q4k) requant_mtp_expert_in_staging(eng, &act[u]);
-#endif
                             ready_list[n_ready++] = u;
                             remain_io--;
                             matched = true;
@@ -4197,6 +4270,7 @@ static int run_gpu_layer(
             cmd_ts_reset_begin(eng, cmd, 16U);
             cmd_ts_mark(eng, cmd, 0U);
             cmd_barrier_host_to_gpu(cmd);
+            if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
             cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
                                       false, L, shexp_is_q8, shexp_g);
             if (remain_io > 0U) {
@@ -4251,9 +4325,10 @@ static int run_gpu_layer(
                     eng->in_cache[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
                 }
                 eng->in_cache[cl][a->eid] = 1U;
-                pr->st_slot       = a->st_slot;
-                pr->src_is_padded = true;
-                pr->cache_layer   = cl;
+                pr->st_slot             = a->st_slot;
+                pr->src_is_padded       = true;
+                pr->gpu_written_staging = is_mtp_q4k;
+                pr->cache_layer         = cl;
                 pr->eid           = a->eid;
                 memcpy(pr->loc, a->loc, sizeof(pr->loc));
                 memcpy(pr->data_off, a->data_off, sizeof(pr->data_off));
