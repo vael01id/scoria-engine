@@ -3432,12 +3432,16 @@ static int run_gpu_layer(
         cmd_matvec(eng, cmd, &L->attn_k, eng->bda_cur, cur_q8, eng->rb_k_cur_bda, M, 0U, 1.0f);
         cmd_matvec(eng, cmd, &L->attn_v, eng->bda_cur, cur_q8, eng->rb_v_cur_bda, M, 0U, 1.0f);
 
+        uint32_t n_pool_total = (kpool > 0U) ? ((pos + M) / kpool) : 0U;
+        uint32_t top_k_pools  = (kpool > 0U) ? (hp->idx_top_k / kpool) : 0U;
         uint32_t new_pools[4], n_new_pools = 0;
         int32_t  new_ppos[4];
         if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda) {
             VkDeviceAddress kraw_dst = qc->idx_raw_bda + (uint64_t)pos * hp->idx_key_length * 4ULL;
             cmd_matvec(eng, cmd, &L->idx_k_proj, eng->bda_cur, cur_q8, kraw_dst, M, 0U, 1.0f);
-            cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, cur_q8, eng->bda_b1, M, 0U, 1.0f);
+            if (n_pool_total > top_k_pools) {
+                cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, cur_q8, eng->bda_b1, M, 0U, 1.0f);
+            }
             for (uint32_t m = 0; m < M; ++m) {
                 uint32_t pt = pos + m;
                 if (((pt + 1U) % kpool) == 0U) {
@@ -3501,8 +3505,6 @@ static int run_gpu_layer(
         sc_vk_cmd_barrier_compute(cmd);
 
         /* Indexer scoring + Top-K selection */
-        uint32_t n_pool_total = (kpool > 0U) ? ((pos + M) / kpool) : 0U;
-        uint32_t top_k_pools  = (kpool > 0U) ? (hp->idx_top_k / kpool) : 0U;
         bool use_sel = false;
 
         if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda &&
@@ -4583,12 +4585,16 @@ static int forward_prefill_chunk_gpu(
                 cmd_matvec(eng, cmd, &L->attn_k, eng->bda_cur, eng->bda_cur_q8, eng->rb_k_cur_bda, sm, 0U, 1.0f);
                 cmd_matvec(eng, cmd, &L->attn_v, eng->bda_cur, eng->bda_cur_q8, eng->rb_v_cur_bda, sm, 0U, 1.0f);
 
+                uint32_t n_pool_total = (kpool > 0U) ? ((pos + sm) / kpool) : 0U;
+                uint32_t top_k_pools  = (kpool > 0U) ? (hp->idx_top_k / kpool) : 0U;
                 uint32_t new_pools[4], n_new_pools = 0U;
                 int32_t  new_ppos[4];
                 if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda) {
                     VkDeviceAddress kraw_dst = qc->idx_raw_bda + (uint64_t)pos * hp->idx_key_length * 4ULL;
                     cmd_matvec(eng, cmd, &L->idx_k_proj, eng->bda_cur, eng->bda_cur_q8, kraw_dst, sm, 0U, 1.0f);
-                    cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, eng->bda_cur_q8, eng->bda_b1, sm, 0U, 1.0f);
+                    if (n_pool_total > top_k_pools) {
+                        cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, eng->bda_cur_q8, eng->bda_b1, sm, 0U, 1.0f);
+                    }
                     for (uint32_t m = 0U; m < sm; ++m) {
                         uint32_t pt = pos + m;
                         if (((pt + 1U) % kpool) == 0U) {
@@ -4639,8 +4645,6 @@ static int forward_prefill_chunk_gpu(
                 sc_vk_cmd_dispatch(cmd, &eng->p_kv_store, &pkv, hdim / 32U, sm * n_hkv, 2U);
                 sc_vk_cmd_barrier_compute(cmd);
 
-                uint32_t n_pool_total = (kpool > 0U) ? ((pos + sm) / kpool) : 0U;
-                uint32_t top_k_pools  = (kpool > 0U) ? (hp->idx_top_k / kpool) : 0U;
                 bool use_sel = false;
                 if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda && (sm > 1U || n_pool_total > top_k_pools)) {
                     int32_t *qpos_b = (int32_t *)(qptr + 64U);

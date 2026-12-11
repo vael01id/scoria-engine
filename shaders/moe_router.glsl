@@ -21,9 +21,8 @@ layout(push_constant) uniform Push {
     uint     pad;
 } pc;
 
-shared float s_prob[256];
-shared float s_red[256];
-shared uint  s_idx[256];
+shared float s_sg[2][16];
+shared uint  s_sg_idx[2][16];
 shared float s_top_w[16];
 
 void main() {
@@ -51,56 +50,51 @@ void main() {
         }
     }
 
-    /* 2. Softmax over n_experts */
-    s_red[tid] = logit;
+    /* 2. Softmax over n_experts (Wave32 subgroup reductions: 2 barriers) */
+    float sg_max = subgroupMax(logit);
+    if (subgroupElect()) s_sg[0][gl_SubgroupID] = sg_max;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) s_red[tid] = max(s_red[tid], s_red[tid + s]);
-        barrier();
-    }
-    float max_l = s_red[0];
-    barrier();
+    float max_l = s_sg[0][0];
+    for (uint i = 1u; i < gl_NumSubgroups; ++i) max_l = max(max_l, s_sg[0][i]);
 
     float ex = (tid < pc.n_experts) ? exp(logit - max_l) : 0.0;
-    s_red[tid] = ex;
+    float sg_sum = subgroupAdd(ex);
+    if (subgroupElect()) s_sg[1][gl_SubgroupID] = sg_sum;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) s_red[tid] += s_red[tid + s];
-        barrier();
-    }
-    float sum_e = s_red[0];
-    s_prob[tid] = (tid < pc.n_experts && sum_e > 0.0) ? (ex / sum_e) : -1.0;
-    barrier();
+    float sum_e = s_sg[1][0];
+    for (uint i = 1u; i < gl_NumSubgroups; ++i) sum_e += s_sg[1][i];
+    float prob = (tid < pc.n_experts && sum_e > 0.0) ? (ex / sum_e) : -1.0;
 
-    /* 3. Exact deterministic Top-K (lowest expert ID wins ties) */
+    /* 3. Exact deterministic Top-K (lowest expert ID wins ties, 1 barrier per k) */
     U32Buf OIDS = U32Buf(pc.out_ids_bda);
     F32Buf OW   = F32Buf(pc.out_weights_bda);
 
     for (uint k = 0u; k < pc.top_k; ++k) {
-        s_red[tid] = s_prob[tid];
-        s_idx[tid] = tid;
+        uint  buf       = k & 1u;
+        float smax      = subgroupMax(prob);
+        uvec4 mask      = subgroupBallot(prob == smax);
+        uint  best_lane = subgroupBallotFindLSB(mask);
+        uint  best_tid  = subgroupShuffle(tid, best_lane);
+        if (subgroupElect()) {
+            s_sg[buf][gl_SubgroupID]     = smax;
+            s_sg_idx[buf][gl_SubgroupID] = best_tid;
+        }
         barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u) {
-            if (tid < s) {
-                float a = s_red[tid];
-                float b = s_red[tid + s];
-                uint ia = s_idx[tid];
-                uint ib = s_idx[tid + s];
-                if (b > a || (b == a && ib < ia)) {
-                    s_red[tid] = b;
-                    s_idx[tid] = ib;
-                }
+        float win_p  = s_sg[buf][0];
+        uint  win_id = s_sg_idx[buf][0];
+        for (uint i = 1u; i < gl_NumSubgroups; ++i) {
+            float bp = s_sg[buf][i];
+            uint  bi = s_sg_idx[buf][i];
+            if (bp > win_p || (bp == win_p && bi < win_id)) {
+                win_p  = bp;
+                win_id = bi;
             }
-            barrier();
         }
+        if (tid == win_id) prob = -1.0;
         if (tid == 0u) {
-            uint  best_id = s_idx[0];
-            float best_p  = s_red[0];
-            OIDS.d[m * pc.top_k + k] = best_id;
-            s_top_w[k]               = best_p;
-            s_prob[best_id]          = -1.0;
+            OIDS.d[m * pc.top_k + k] = win_id;
+            s_top_w[k]               = win_p;
         }
-        barrier();
     }
 
     if (tid == 0u) {
@@ -119,14 +113,14 @@ void main() {
         for (uint i = tid; i < k4; i += 256u) {
             acc += dot(WG4.d[i], X4.d[x_base + i]);
         }
-        s_red[tid] = acc;
+        uint  buf4   = pc.top_k & 1u;
+        float sg_acc = subgroupAdd(acc);
+        if (subgroupElect()) s_sg[buf4][gl_SubgroupID] = sg_acc;
         barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u) {
-            if (tid < s) s_red[tid] += s_red[tid + s];
-            barrier();
-        }
         if (tid == 0u) {
-            F32Buf(pc.out_shexp_bda).d[m] = sc_sigmoid(s_red[0]);
+            float tot = s_sg[buf4][0];
+            for (uint i = 1u; i < gl_NumSubgroups; ++i) tot += s_sg[buf4][i];
+            F32Buf(pc.out_shexp_bda).d[m] = sc_sigmoid(tot);
         }
     }
 }
