@@ -101,6 +101,7 @@ typedef struct {
     size_t            prefix_cache_slots; /* 0 -> SC_HTTP_DEFAULT_CACHE_SLOTS (2) */
     int32_t           default_max_tokens; /* <= 0 -> SC_HTTP_DEFAULT_MAX_TOKENS (2048) */
     int32_t           eos_token_id;       /* <= 0 -> SC_HTTP_DEFAULT_EOS_ID (248046) */
+    bool              no_think;           /* true -> pre-close empty <think> block for fast direct replies */
     volatile int32_t *external_stop_flag; /* optional external stop signal (non-zero stops) */
 } sc_http_config_t;
 

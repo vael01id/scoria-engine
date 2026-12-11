@@ -466,6 +466,7 @@ int main(int argc, char **argv) {
             .prefix_cache_slots = prefix_slots,
             .default_max_tokens = max_tok,
             .eos_token_id       = app.im_end_id >= 0 ? app.im_end_id : app.eos_id,
+            .no_think           = no_think,
             .external_stop_flag = &g_stop_flag
         };
         sc_http_engine_cb_t hcb = {

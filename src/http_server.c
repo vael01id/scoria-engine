@@ -262,7 +262,7 @@ int sc_prefix_cache_put(sc_prefix_cache_t *cache,
         }
     }
 
-    /* Evict LRU slot if full */
+    /* Evict LRU slot if full (protect long conversation >=512 tok from tiny <256 tok title/helper reqs) */
     if (target == (size_t)-1) {
         target = 0;
         for (size_t i = 1; i < cache->max_slots; ++i) {
@@ -271,6 +271,13 @@ int sc_prefix_cache_put(sc_prefix_cache_t *cache,
             }
         }
         sc_prefix_slot_t *v = &cache->slots[target];
+        if (n_tokens < 256U && v->n_tokens >= 512U) {
+            if (engine_snap && engine_snap != v->engine_snap && cache->snap_free) {
+                cache->snap_free(cache->snap_free_ctx, engine_snap);
+            }
+            free(copy);
+            return 0;
+        }
         if (v->engine_snap && cache->snap_free) {
             cache->snap_free(cache->snap_free_ctx, v->engine_snap);
         }
@@ -964,7 +971,7 @@ done:
 
 /* ========================= Qwen4 ChatML Renderer ========================= */
 
-static bool render_qwen4_chatml(const chat_req_t *r, sb_t *out) {
+static bool render_qwen4_chatml(const chat_req_t *r, bool no_think, sb_t *out) {
     sb_clear(out);
     size_t i = 0;
     bool has_sys = (r->n_msgs > 0 && strcmp(r->msgs[0].role, "system") == 0);
@@ -1052,7 +1059,8 @@ static bool render_qwen4_chatml(const chat_req_t *r, sb_t *out) {
         }
     }
 
-    sb_append_str(out, "<|im_start|>assistant\n");
+    sb_append_str(out, no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                : "<|im_start|>assistant\n");
     return !out->oom;
 }
 
@@ -1139,6 +1147,7 @@ struct sc_http_server {
     char               model_name[128];
     int32_t            default_max_tokens;
     int32_t            eos_token_id;
+    bool               no_think;
     volatile LONG      stop_flag;
     volatile int32_t  *external_stop_flag;
     bool               wsa_started;
@@ -1719,7 +1728,7 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
 
     sb_t prompt;
     sb_init(&prompt);
-    if (!render_qwen4_chatml(&req, &prompt)) {
+    if (!render_qwen4_chatml(&req, srv->no_think, &prompt)) {
         sb_free(&prompt);
         chat_req_free(&req);
         send_error_json(sock, 500, "Internal Server Error", "Out of memory rendering prompt");
@@ -1821,6 +1830,12 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
     if (gc.n_tool_calls > 0 && !gc.hit_length) finish_reason = "tool_calls";
     else if (gc.hit_length) finish_reason = "length";
 
+    if (gen_rc == 0) {
+        fprintf(stderr, "[scoria http] req#%llu prompt=%zu (cached=%zu) gen=%zu%s\n",
+                (unsigned long long)gc.req_num, n_prompt, prefix_hit_len,
+                gc.n_completion_tokens, gc.client_err ? " [aborted]" : "");
+    }
+
     if (req.params.stream) {
         sse_start_if_needed(&gc);
         if (!gc.client_err) {
@@ -1840,7 +1855,13 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
             sb_append_u64(&j, (uint64_t)gc.n_completion_tokens);
             sb_append_str(&j, ",\"total_tokens\":");
             sb_append_u64(&j, (uint64_t)(gc.n_prompt_tokens + gc.n_completion_tokens));
-            sb_append_str(&j, "}}");
+            sb_append_str(&j, ",\"prompt_cache_hit_tokens\":");
+            sb_append_u64(&j, (uint64_t)prefix_hit_len);
+            sb_append_str(&j, ",\"prompt_cache_miss_tokens\":");
+            sb_append_u64(&j, (uint64_t)(gc.n_prompt_tokens > prefix_hit_len ? gc.n_prompt_tokens - prefix_hit_len : 0U));
+            sb_append_str(&j, ",\"prompt_tokens_details\":{\"cached_tokens\":");
+            sb_append_u64(&j, (uint64_t)prefix_hit_len);
+            sb_append_str(&j, "}}}");
             if (!j.oom) (void)sse_send_chunk(&gc, j.data, j.len);
             sb_free(&j);
             if (!gc.client_err) {
@@ -1897,7 +1918,13 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
         sb_append_u64(&resp, (uint64_t)gc.n_completion_tokens);
         sb_append_str(&resp, ",\"total_tokens\":");
         sb_append_u64(&resp, (uint64_t)(gc.n_prompt_tokens + gc.n_completion_tokens));
-        sb_append_str(&resp, "}}");
+        sb_append_str(&resp, ",\"prompt_cache_hit_tokens\":");
+        sb_append_u64(&resp, (uint64_t)prefix_hit_len);
+        sb_append_str(&resp, ",\"prompt_cache_miss_tokens\":");
+        sb_append_u64(&resp, (uint64_t)(gc.n_prompt_tokens > prefix_hit_len ? gc.n_prompt_tokens - prefix_hit_len : 0U));
+        sb_append_str(&resp, ",\"prompt_tokens_details\":{\"cached_tokens\":");
+        sb_append_u64(&resp, (uint64_t)prefix_hit_len);
+        sb_append_str(&resp, "}}}");
 
         if (!resp.oom) send_json_response(sock, 200, "OK", resp.data, resp.len);
         sb_free(&resp);
@@ -2137,6 +2164,7 @@ int sc_http_server_create(sc_http_server_t **out_srv,
         ? cfg->default_max_tokens : SC_HTTP_DEFAULT_MAX_TOKENS;
     srv->eos_token_id = (cfg && cfg->eos_token_id > 0)
         ? cfg->eos_token_id : SC_HTTP_DEFAULT_EOS_ID;
+    srv->no_think = cfg ? cfg->no_think : false;
     srv->external_stop_flag = cfg ? cfg->external_stop_flag : NULL;
 
     size_t cache_slots = (cfg && cfg->prefix_cache_slots > 0)
