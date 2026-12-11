@@ -3880,6 +3880,7 @@ static int run_gpu_layer(
     const bool is_mtp_q4k = (eng->mtp_pool_c_q4k && il == hp->n_layers - 1U);
     uint32_t n_miss_io = 0;
     uint32_t n_io_submitted = 0;
+    uint32_t miss_submit_u[SC_MAX_ACTIVE_EXPS], n_miss_submit = 0U;
     for (uint32_t u = 0; u < n_act; ++u) {
         sc_active_exp_t *a = &act[u];
         for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
@@ -3924,22 +3925,37 @@ static int run_gpu_layer(
                 a->is_hit_t2 = true;
             }
         } else {
-            /* NVMe miss -> submit 3 SQEs directly into VK_EXT_external_memory_host staging slot */
-            uint32_t s = alloc_staging_slot(eng, st_used);
-            if (s == UINT32_MAX) return -14;
-            st_used[s] = true;
-            a->st_slot = s;
-            a->io_tag  = ++eng->io_tag_seq;
-            sc_io_expert_layout(a->loc, NULL, a->data_off);
-            if (sc_io_submit_expert(eng->io, a->loc[0].shard_id, a->loc,
-                                    staging_slot_ptr(eng, s), s, a->io_tag) != SC_IO_OK) {
-                return -11;
-            }
-            a->is_miss_io = true;
-            a->io_done    = false;
-            n_miss_io++;
-            n_io_submitted++;
+            miss_submit_u[n_miss_submit++] = u;
         }
+    }
+
+    /* M4: Sort NVMe misses by ascending eid (= strictly ascending Shard-1 file offset) before IoRing submit */
+    for (uint32_t i = 1U; i < n_miss_submit; ++i) {
+        uint32_t key_u   = miss_submit_u[i];
+        uint32_t key_eid = act[key_u].eid;
+        uint32_t j = i;
+        while (j > 0U && act[miss_submit_u[j - 1U]].eid > key_eid) {
+            miss_submit_u[j] = miss_submit_u[j - 1U];
+            --j;
+        }
+        miss_submit_u[j] = key_u;
+    }
+    for (uint32_t i = 0U; i < n_miss_submit; ++i) {
+        sc_active_exp_t *a = &act[miss_submit_u[i]];
+        uint32_t s = alloc_staging_slot(eng, st_used);
+        if (s == UINT32_MAX) return -14;
+        st_used[s] = true;
+        a->st_slot = s;
+        a->io_tag  = ++eng->io_tag_seq;
+        sc_io_expert_layout(a->loc, NULL, a->data_off);
+        if (sc_io_submit_expert(eng->io, a->loc[0].shard_id, a->loc,
+                                staging_slot_ptr(eng, s), s, a->io_tag) != SC_IO_OK) {
+            return -11;
+        }
+        a->is_miss_io = true;
+        a->io_done    = false;
+        n_miss_io++;
+        n_io_submitted++;
     }
 
     /* Submit next-layer high-precision Markov prefetches EARLY in the SAME IoRing flush when QD is low */
@@ -4054,7 +4070,8 @@ static int run_gpu_layer(
             double io_t0 = now_ms(eng);
             uint64_t done_tags[40];
             int32_t  done_st[40];
-            int got = sc_io_poll_completions_ex(eng->io, done_tags, done_st, 40U, 1U, INFINITE);
+            uint32_t wait_min = (remain_io >= 2U) ? 2U : 1U;
+            int got = sc_io_poll_completions_ex(eng->io, done_tags, done_st, 40U, wait_min, INFINITE);
             eng->prof_moe_io_ms += now_ms(eng) - io_t0;
             if (got <= 0) return -13;
 
