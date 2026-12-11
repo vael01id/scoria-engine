@@ -43,23 +43,81 @@ void main() {
 
     float w_inj = 2.0 * sc_sigmoid(INJ.d[ms]);
 
-    /* Pass 1: post-combine res_hc in-place + cache in VGPR rv[16] + accumulate sum-of-squares */
-    float rv[16];
-    float ss = 0.0;
     if (pc.D == 2048u) {
-        for (uint k = 0u; k < 16u; ++k) {
-            uint  i = (k << 7u) + tid;
-            float v = RES.d[base + i] + w_inj * BLK.d[m_d + i];
-            RES.d[base + i] = v;
+        F32Vec4Buf RES4 = F32Vec4Buf(pc.res_hc_bda);
+        F32Vec4Buf BLK4 = F32Vec4Buf(pc.blk_out_bda);
+        F32Vec4Buf WN4  = F32Vec4Buf(pc.w_norm_bda);
+        F32Vec4Buf XN4  = F32Vec4Buf(pc.xn_bda);
+        uint base4 = base >> 2u;
+        uint md4   = m_d  >> 2u;
+        uint wb4   = (s * pc.D) >> 2u;
+
+        /* Pass 1: 128-bit vec4 post-combine res_hc in-place + cache in VGPR rv[4] + sum-of-squares */
+        vec4  rv[4];
+        float ss = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint i4 = (k << 7u) + tid;
+            vec4 v  = RES4.d[base4 + i4] + w_inj * BLK4.d[md4 + i4];
+            RES4.d[base4 + i4] = v;
             rv[k] = v;
-            ss += v * v;
+            ss += dot(v, v);
         }
-    } else {
-        for (uint i = tid; i < pc.D; i += 128u) {
-            float v = RES.d[base + i] + w_inj * BLK.d[m_d + i];
-            RES.d[base + i] = v;
-            ss += v * v;
+        ss = subgroupAdd(ss);
+        if (subgroupElect()) s_sg[gl_SubgroupID] = ss;
+        barrier();
+
+        float total = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) total += s_sg[k];
+        float inv_rms = inversesqrt(total * (1.0 / 2048.0) + pc.eps);
+
+        if (pc.xn_q8_bda == 0ul) {
+            for (uint k = 0u; k < 4u; ++k) {
+                uint i4 = (k << 7u) + tid;
+                vec4 w  = (pc.w_norm_bda != 0ul) ? WN4.d[wb4 + i4] : vec4(1.0);
+                XN4.d[base4 + i4] = rv[k] * inv_rms * w;
+            }
+            return;
         }
+
+        /* 8 lanes = 32 floats = 1 BlockQ8_1: 100% lane util, zero pack shuffles! */
+        BlockQ8_1Buf Q8 = BlockQ8_1Buf(pc.xn_q8_bda);
+        uint q_lane = gl_SubgroupInvocationID & 7u;
+        uint blk_in_iter = tid >> 3u; /* 0..15 */
+        for (uint k = 0u; k < 4u; ++k) {
+            uint i4 = (k << 7u) + tid;
+            vec4 w  = (pc.w_norm_bda != 0ul) ? WN4.d[wb4 + i4] : vec4(1.0);
+            vec4 yv = rv[k] * inv_rms * w;
+            XN4.d[base4 + i4] = yv;
+
+            vec4  av   = abs(yv);
+            float amax = max(max(av.x, av.y), max(av.z, av.w));
+            amax = max(amax, subgroupShuffleXor(amax, 1u));
+            amax = max(amax, subgroupShuffleXor(amax, 2u));
+            amax = max(amax, subgroupShuffleXor(amax, 4u));
+            float d  = amax / 127.0;
+            float id = (d != 0.0) ? (1.0 / d) : 0.0;
+            ivec4 q  = clamp(ivec4(round(yv * id)), ivec4(-127), ivec4(127));
+            int sum_q = q.x + q.y + q.z + q.w;
+            sum_q += subgroupShuffleXor(sum_q, 1u);
+            sum_q += subgroupShuffleXor(sum_q, 2u);
+            sum_q += subgroupShuffleXor(sum_q, 4u);
+
+            uint out_blk = ms * 64u + (k << 4u) + blk_in_iter;
+            Q8.b[out_blk].qs[q_lane] = sc_pack_i8x4(q.x, q.y, q.z, q.w);
+            if (q_lane == 0u) {
+                Q8.b[out_blk].d = sc_to_f16_rte(d);
+                Q8.b[out_blk].s = sc_to_f16_rte(float(sum_q) * d);
+            }
+        }
+        return;
+    }
+
+    /* General fallback for D != 2048 */
+    float ss = 0.0;
+    for (uint i = tid; i < pc.D; i += 128u) {
+        float v = RES.d[base + i] + w_inj * BLK.d[m_d + i];
+        RES.d[base + i] = v;
+        ss += v * v;
     }
     ss = subgroupAdd(ss);
     if (subgroupElect()) s_sg[gl_SubgroupID] = ss;
@@ -71,17 +129,9 @@ void main() {
 
     uint w_base = s * pc.D;
     if (pc.xn_q8_bda == 0ul) {
-        if (pc.D == 2048u) {
-            for (uint k = 0u; k < 16u; ++k) {
-                uint  i = (k << 7u) + tid;
-                float w = (pc.w_norm_bda != 0ul) ? WN.d[w_base + i] : 1.0;
-                XN.d[base + i] = rv[k] * inv_rms * w;
-            }
-        } else {
-            for (uint i = tid; i < pc.D; i += 128u) {
-                float w = (pc.w_norm_bda != 0ul) ? WN.d[w_base + i] : 1.0;
-                XN.d[base + i] = RES.d[base + i] * inv_rms * w;
-            }
+        for (uint i = tid; i < pc.D; i += 128u) {
+            float w = (pc.w_norm_bda != 0ul) ? WN.d[w_base + i] : 1.0;
+            XN.d[base + i] = RES.d[base + i] * inv_rms * w;
         }
         return;
     }
@@ -91,31 +141,6 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint nb_d = pc.D >> 5u;
     uint qi   = (lane & 7u) * 4u;
-    if (pc.D == 2048u) {
-        for (uint k = 0u; k < 16u; ++k) {
-            uint  off = k << 7u;
-            uint  i   = off + tid;
-            float w   = (pc.w_norm_bda != 0ul) ? WN.d[w_base + i] : 1.0;
-            float yv  = rv[k] * inv_rms * w;
-            XN.d[base + i] = yv;
-            float amax  = subgroupMax(abs(yv));
-            float d     = amax / 127.0;
-            float id    = (d != 0.0) ? (1.0 / d) : 0.0;
-            int   q     = clamp(int(round(yv * id)), -127, 127);
-            int   sum_q = subgroupAdd(q);
-            int   q0    = subgroupShuffle(q, qi);
-            int   q1    = subgroupShuffle(q, qi + 1u);
-            int   q2    = subgroupShuffle(q, qi + 2u);
-            int   q3    = subgroupShuffle(q, qi + 3u);
-            uint out_blk = ms * 64u + (k << 2u) + sg;
-            if (lane < 8u) Q8.b[out_blk].qs[lane] = sc_pack_i8x4(q0, q1, q2, q3);
-            if (lane == 0u) {
-                Q8.b[out_blk].d = sc_to_f16_rte(d);
-                Q8.b[out_blk].s = sc_to_f16_rte(float(sum_q) * d);
-            }
-        }
-        return;
-    }
     for (uint off = 0u; off < pc.D; off += 128u) {
         uint i = off + tid;
         float yv = 0.0;

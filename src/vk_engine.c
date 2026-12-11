@@ -947,8 +947,11 @@ static void cmd_matvec_rows(
             x_use = x_q8;
         }
     }
+    uint32_t q8_nb = mat->ne0 >> 5U;
     pc_matvec_t pc = {
-        .w_bda = mat->bda + (uint64_t)row_start * mat->row_bytes,
+        .w_bda = mat->is_q8_soa
+               ? (mat->bda + (uint64_t)row_start * (uint64_t)q8_nb * 32ULL)
+               : (mat->bda + (uint64_t)row_start * mat->row_bytes),
         .x_bda = x_use,
         .y_bda = y_f32,
         .N     = row_count,
@@ -956,7 +959,7 @@ static void cmd_matvec_rows(
         .M     = M,
         .accum = accum,
         .scale = scale,
-        .pad   = mat->is_q8_soa ? 1U : 0U
+        .pad   = mat->is_q8_soa ? (mat->ne1 * 16U - row_start * 15U) : 0U
     };
     uint32_t rows_per_wg = 128U / (p->subgroup_size ? p->subgroup_size : 32U);
     uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
@@ -1672,27 +1675,31 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
                               (t->dims[0] & 255ULL) == 0ULL &&
                               !strstr(t->name, "_shexp"));
             if (do_q8_soa) {
-                /* Per-row SOA repack (0 extra bytes, 16B-aligned uvec4 qs + contiguous f16 d) */
+                /* Tensor-level 64B-aligned SOA repack (0 extra bytes: [N*nb*32B qs | N*nb*2B f16 d]) */
                 uint64_t nb = t->dims[0] >> 5U;
                 uint64_t rb = nb * 34ULL;
                 uint64_t n_rows = t->nbytes / rb;
+                uint64_t total_qs_bytes = n_rows * nb * 32ULL;
                 uint64_t rows_per_chunk = SC_UPLOAD_CHUNK_BYTES / rb;
                 if (rows_per_chunk == 0ULL) rows_per_chunk = 1ULL;
                 uint64_t r_done = 0ULL;
                 while (r_done < n_rows) {
                     uint64_t rc = n_rows - r_done;
                     if (rc > rows_per_chunk) rc = rows_per_chunk;
-                    uint64_t cbytes = rc * rb;
+                    uint64_t cbytes   = rc * rb;
+                    uint64_t qs_bytes = rc * nb * 32ULL;
+                    uint64_t d_bytes  = rc * nb * 2ULL;
                     if (fread(io_tmp, 1U, (size_t)cbytes, fp1) != (size_t)cbytes) {
                         VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
                         set_err(err_buf, err_cap, "read failed for %s", t->name);
                         return -8;
                     }
-                    uint8_t *dst_base = (uint8_t *)eng->staging_slab.mapped;
+                    uint8_t  *dst_qs = (uint8_t *)eng->staging_slab.mapped;
+                    uint16_t *dst_d  = (uint16_t *)(dst_qs + qs_bytes);
                     for (uint64_t r = 0ULL; r < rc; ++r) {
                         const uint8_t *sr = io_tmp + r * rb;
-                        uint8_t       *dq = dst_base + r * rb;
-                        uint16_t      *dd = (uint16_t *)(dq + nb * 32ULL);
+                        uint8_t       *dq = dst_qs + r * nb * 32ULL;
+                        uint16_t      *dd = dst_d  + r * nb;
                         for (uint64_t b = 0ULL; b < nb; ++b) {
                             const uint8_t *sb = sr + b * 34ULL;
                             memcpy(&dd[b], sb, 2U);
@@ -1700,7 +1707,9 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
                         }
                     }
                     if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
-                                                dst_slab->buffer, locs[i].slab_off + r_done * rb, cbytes)) {
+                                                dst_slab->buffer, locs[i].slab_off + r_done * nb * 32ULL, qs_bytes) ||
+                        !sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, qs_bytes,
+                                                dst_slab->buffer, locs[i].slab_off + total_qs_bytes + r_done * nb * 2ULL, d_bytes)) {
                         VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
                         set_err(err_buf, err_cap, "vk copy failed for %s", t->name);
                         return -9;

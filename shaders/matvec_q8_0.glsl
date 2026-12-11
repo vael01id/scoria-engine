@@ -32,10 +32,11 @@ void main() {
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
     if (pc.pad != 0u) {
-        /* Per-row SOA fast path: [nb * 2 uvec4 qs | nb float16_t d], 16B-aligned 128-bit loads */
-        uint64_t   row_bda = pc.w_bda + uint64_t(row) * uint64_t(nb * 34u);
-        U32Vec4Buf WQS     = U32Vec4Buf(row_bda);
-        F16Buf     WD      = F16Buf(row_bda + uint64_t(nb * 32u));
+        /* Tensor-level 64B-aligned SOA fast path: [N*nb*32B uvec4 qs] then [N*nb*2B f16 d] */
+        uint64_t   qs_bda = pc.w_bda + uint64_t(row) * uint64_t(nb) * 32ul;
+        uint64_t   d_bda  = pc.w_bda + (uint64_t(pc.pad) * uint64_t(nb) + uint64_t(row) * uint64_t(nb)) * 2ul;
+        U32Vec4Buf WQS    = U32Vec4Buf(qs_bda);
+        F16Buf     WD     = F16Buf(d_bda);
         for (uint b = lane; b < nb; b += sg_sz) {
             uvec4 q0 = WQS.d[2u * b];
             uvec4 q1 = WQS.d[2u * b + 1u];

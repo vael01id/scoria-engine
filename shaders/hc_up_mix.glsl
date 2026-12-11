@@ -25,7 +25,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared BlockQ8_1 s_lo[4][8];
-shared float     s_out[4][32];
+shared float     s_g[4][4][32];
 
 void main() {
     uint tid  = gl_LocalInvocationID.x;
@@ -65,15 +65,14 @@ void main() {
     uint col  = col0 + elem;
 
     U32Vec4Buf WQS = U32Vec4Buf(pc.w_up_bda);
-    F16Buf     WD  = F16Buf(pc.w_up_bda);
+    F16Buf     WD  = F16Buf(pc.w_up_bda + uint64_t(pc.hc * pc.D) * 256ul);
     F32Buf     XN  = F32Buf(pc.xn_bda);
 
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
     for (uint s = 0u; s < pc.hc; ++s) {
         uint  row = s * pc.D + col;
-        uvec4 q0  = WQS.d[row * 17u + sb * 2u];
-        uvec4 q1  = WQS.d[row * 17u + sb * 2u + 1u];
-        float dw  = float(WD.d[row * 136u + 128u + sb]);
+        uvec4 q0  = WQS.d[row * 16u + sb * 2u];
+        uvec4 q1  = WQS.d[row * 16u + sb * 2u + 1u];
+        float dw  = float(WD.d[row * 8u + sb]);
 
         int i0 = dotPacked4x8EXT(int(q0.x), int(s_lo[0][sb].qs[0])) + dotPacked4x8EXT(int(q0.y), int(s_lo[0][sb].qs[1]))
                + dotPacked4x8EXT(int(q0.z), int(s_lo[0][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[0][sb].qs[3]))
@@ -117,26 +116,22 @@ void main() {
         }
 
         if (sb == 0u) {
-            acc0 += XN.d[(0u * pc.hc + s) * pc.D + col] * sc_sigmoid(g0);
-            if (MAX_M > 1u && pc.M > 1u) acc1 += XN.d[(1u * pc.hc + s) * pc.D + col] * sc_sigmoid(g1);
-            if (MAX_M > 2u && pc.M > 2u) acc2 += XN.d[(2u * pc.hc + s) * pc.D + col] * sc_sigmoid(g2);
-            if (MAX_M > 3u && pc.M > 3u) acc3 += XN.d[(3u * pc.hc + s) * pc.D + col] * sc_sigmoid(g3);
+            s_g[0][s][elem] = g0;
+            if (MAX_M > 1u && pc.M > 1u) s_g[1][s][elem] = g1;
+            if (MAX_M > 2u && pc.M > 2u) s_g[2][s][elem] = g2;
+            if (MAX_M > 3u && pc.M > 3u) s_g[3][s][elem] = g3;
         }
-    }
-
-    float inv_hc = 1.0 / float(pc.hc);
-    if (sb == 0u) {
-        s_out[0][elem] = acc0 * inv_hc;
-        if (MAX_M > 1u && pc.M > 1u) s_out[1][elem] = acc1 * inv_hc;
-        if (MAX_M > 2u && pc.M > 2u) s_out[2][elem] = acc2 * inv_hc;
-        if (MAX_M > 3u && pc.M > 3u) s_out[3][elem] = acc3 * inv_hc;
     }
     barrier();
 
-    /* 3. Emit F32 out[m, col0..col0+31] + optional BlockQ8_1 out_q8[m, wg] in parallel across sg = 0..M-1 */
+    /* 3. Full-wave coalesced XN read + pre-gated mean + F32/BlockQ8_1 emit across sg = 0..M-1 */
     if (sg < pc.M) {
-        uint m = sg;
-        float v = s_out[m][lane];
+        uint  m   = sg;
+        float acc = 0.0;
+        for (uint s = 0u; s < pc.hc; ++s) {
+            acc += XN.d[(m * pc.hc + s) * pc.D + col0 + lane] * sc_sigmoid(s_g[m][s][lane]);
+        }
+        float v = acc * (1.0 / float(pc.hc));
         F32Buf(pc.out_bda).d[m * pc.D + col0 + lane] = v;
         if (pc.out_q8_bda != 0ul) {
             float amax = subgroupMax(abs(v));
