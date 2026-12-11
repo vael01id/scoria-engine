@@ -299,6 +299,28 @@ typedef struct {
     uint32_t pad;
 } pc_requant_q4k_t;
 
+typedef struct {
+    uint64_t gate_bda;
+    uint64_t up_bda;
+    uint64_t down_bda;
+    uint64_t x_q8_bda;
+    uint64_t inter_bda;
+    uint64_t inter_q8_bda;
+    uint64_t out_bda;
+    uint32_t M;
+    uint32_t tok_pack[4];
+    float    rw[16];
+    uint32_t pad;
+} sc_pf_gemm_desc_t;
+
+typedef struct {
+    uint64_t desc_bda;
+    uint32_t hidden;
+    uint32_t ff_dim;
+} pc_moe_gemm_pf_t;
+
+_Static_assert(sizeof(sc_pf_gemm_desc_t)     == 144, "sc_pf_gemm_desc_t");
+_Static_assert(sizeof(pc_moe_gemm_pf_t)      == 16,  "pc_moe_gemm_pf_t");
 _Static_assert(sizeof(pc_requant_q4k_t)      == 64, "pc_requant_q4k_t");
 _Static_assert(sizeof(pc_argmax_t)           == 64, "pc_argmax_t");
 _Static_assert(sizeof(pc_hc_up_mix_t)       == 64, "pc_hc_up_mix_t");
@@ -496,6 +518,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_qsa_combine;        /* QSA_MODE=2 Split-K Combine */
     sc_vk_pipeline_t   p_router;
     sc_vk_pipeline_t   p_moe_swiglu[4][2][3]; /* [EXP_CLASS 0..3][STAGE 0..1][MAX_M 1,2,4] */
+    sc_vk_pipeline_t   p_moe_gemm_pf[4][2];   /* [EXP_CLASS 0..3][STAGE 0..1] M=5..16 prefill */
     sc_vk_pipeline_t   p_moe_reduce;
     sc_vk_pipeline_t   p_kv_store;
     sc_vk_pipeline_t   p_argmax;
@@ -2373,6 +2396,15 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
 
     for (uint32_t ec = 0; ec < 4U; ++ec) {
         for (uint32_t stg = 0; stg < 2U; ++stg) {
+            {
+                uint32_t gvals[2] = { ec, stg };
+                VkSpecializationMapEntry gentr[2] = {
+                    { 0, 0, sizeof(uint32_t) },
+                    { 1, sizeof(uint32_t), sizeof(uint32_t) }
+                };
+                VkSpecializationInfo gsi = { 2, gentr, sizeof(gvals), gvals };
+                LOAD_PIPE(eng->p_moe_gemm_pf[ec][stg], "moe_gemm_prefill.spv", sizeof(pc_moe_gemm_pf_t), 32U, &gsi);
+            }
             for (uint32_t ms = 0; ms < 3U; ++ms) {
                 uint32_t vals[3] = { ec, stg, k_max_m[ms] };
                 VkSpecializationMapEntry entries[3] = {
@@ -3438,9 +3470,11 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_argmax);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_requant_q4k);
     for (uint32_t c = 0; c < 4U; ++c)
-        for (uint32_t s = 0; s < 2U; ++s)
+        for (uint32_t s = 0; s < 2U; ++s) {
+            sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_gemm_pf[c][s]);
             for (uint32_t ms = 0; ms < 3U; ++ms)
                 sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_swiglu[c][s][ms]);
+        }
 
     sc_vk_destroy(&eng->vk);
     sc_gguf_free(eng->gguf);
@@ -5109,40 +5143,105 @@ static int cmp_pf_exp_eid_asc(const void *pa, const void *pb) {
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
-static uint32_t build_pf_exp_descs(
+static void build_pf_exp_descs_split(
     const sc_engine_t *eng,
     const sc_pf_exp_t *e,
     VkDeviceAddress    g_b,
     VkDeviceAddress    u_b,
     VkDeviceAddress    d_b,
-    sc_moe_desc_t     *dst_descs
+    sc_moe_desc_t     *dst_m4,
+    uint32_t          *io_n_m4,
+    sc_pf_gemm_desc_t *dst_m16,
+    uint32_t          *io_n_m16
 ) {
     const uint32_t D = eng->hp.hidden_size;
     const uint64_t out_tok_stride = (uint64_t)D * 4ULL;
-    uint32_t n_emitted = 0U;
-    for (uint32_t off = 0U; off < e->cnt; off += 4U) {
-        uint32_t cnt = e->cnt - off;
-        if (cnt > 4U) cnt = 4U;
-        sc_moe_desc_t *ed = &dst_descs[n_emitted++];
-        ed->gate_bda     = g_b;
-        ed->up_bda       = u_b;
-        ed->down_bda     = d_b;
-        ed->x_q8_bda     = eng->bda_pf_cur_q8;
-        ed->inter_bda    = 0ULL; /* assigned per-chunk in cmd_dispatch_pf_descs */
-        ed->inter_q8_bda = 0ULL;
-        ed->out_bda      = eng->bda_pf_moe_exp + (uint64_t)(e->out_slot_base + off) * out_tok_stride;
-        ed->M            = cnt;
-        uint32_t t0 = (uint32_t)e->tok_m[off + 0U] + 1U;
-        uint32_t t1 = (cnt > 1U) ? ((uint32_t)e->tok_m[off + 1U] + 1U) : 1U;
-        uint32_t t2 = (cnt > 2U) ? ((uint32_t)e->tok_m[off + 2U] + 1U) : 1U;
-        uint32_t t3 = (cnt > 3U) ? ((uint32_t)e->tok_m[off + 3U] + 1U) : 1U;
-        ed->pad   = (t0 & 0xFFU) | ((t1 & 0xFFU) << 8) | ((t2 & 0xFFU) << 16) | ((t3 & 0xFFU) << 24);
-        ed->rw[0] = e->tok_w[off + 0U];
-        ed->rw[1] = (cnt > 1U) ? e->tok_w[off + 1U] : 0.0f;
-        ed->rw[2] = (cnt > 2U) ? e->tok_w[off + 2U] : 0.0f;
-        ed->rw[3] = (cnt > 3U) ? e->tok_w[off + 3U] : 0.0f;
+    uint32_t off = 0U;
+    while (off < e->cnt) {
+        uint32_t rem = e->cnt - off;
+        if (rem > 4U) {
+            uint32_t cnt = (rem > 16U) ? 16U : rem;
+            sc_pf_gemm_desc_t *gd = &dst_m16[(*io_n_m16)++];
+            memset(gd, 0, sizeof(*gd));
+            gd->gate_bda = g_b;
+            gd->up_bda   = u_b;
+            gd->down_bda = d_b;
+            gd->x_q8_bda = eng->bda_pf_cur_q8;
+            gd->out_bda  = eng->bda_pf_moe_exp + (uint64_t)(e->out_slot_base + off) * out_tok_stride;
+            gd->M        = cnt;
+            for (uint32_t k = 0U; k < cnt; ++k) {
+                gd->tok_pack[k >> 2U] |= ((uint32_t)e->tok_m[off + k] & 0xFFU) << ((k & 3U) << 3U);
+                gd->rw[k]              = e->tok_w[off + k];
+            }
+            off += cnt;
+        } else {
+            sc_moe_desc_t *ed = &dst_m4[(*io_n_m4)++];
+            ed->gate_bda     = g_b;
+            ed->up_bda       = u_b;
+            ed->down_bda     = d_b;
+            ed->x_q8_bda     = eng->bda_pf_cur_q8;
+            ed->inter_bda    = 0ULL;
+            ed->inter_q8_bda = 0ULL;
+            ed->out_bda      = eng->bda_pf_moe_exp + (uint64_t)(e->out_slot_base + off) * out_tok_stride;
+            ed->M            = rem;
+            uint32_t t0 = (uint32_t)e->tok_m[off + 0U] + 1U;
+            uint32_t t1 = (rem > 1U) ? ((uint32_t)e->tok_m[off + 1U] + 1U) : 1U;
+            uint32_t t2 = (rem > 2U) ? ((uint32_t)e->tok_m[off + 2U] + 1U) : 1U;
+            uint32_t t3 = (rem > 3U) ? ((uint32_t)e->tok_m[off + 3U] + 1U) : 1U;
+            ed->pad   = (t0 & 0xFFU) | ((t1 & 0xFFU) << 8) | ((t2 & 0xFFU) << 16) | ((t3 & 0xFFU) << 24);
+            ed->rw[0] = e->tok_w[off + 0U];
+            ed->rw[1] = (rem > 1U) ? e->tok_w[off + 1U] : 0.0f;
+            ed->rw[2] = (rem > 2U) ? e->tok_w[off + 2U] : 0.0f;
+            ed->rw[3] = (rem > 3U) ? e->tok_w[off + 3U] : 0.0f;
+            off += rem;
+        }
     }
-    return n_emitted;
+}
+
+static void cmd_dispatch_pf_gemm_descs(
+    const sc_engine_t *eng,
+    VkCommandBuffer    cmd,
+    uint32_t           exp_class,
+    sc_pf_gemm_desc_t *descs,
+    VkDeviceAddress    descs_bda,
+    uint32_t           n_descs
+) {
+    if (n_descs == 0U) return;
+    const uint32_t H = eng->hp.hidden_size;
+    const uint32_t F = eng->hp.moe_ff_dim;
+    const uint64_t inter_stride    = 16ULL * (F > 512U ? F : 512U) * 4ULL;
+    const uint64_t inter_q8_stride = 16ULL * ((F > 512U ? F : 512U) / 32ULL) * 36ULL;
+    const uint32_t max_conc        = 8U; /* 8 * 32 KiB = 256 KiB <= 264 KiB in bda_moe_inter */
+
+    const sc_vk_pipeline_t *p0 = &eng->p_moe_gemm_pf[exp_class][0];
+    const sc_vk_pipeline_t *p1 = &eng->p_moe_gemm_pf[exp_class][1];
+    uint32_t sg0  = p0->subgroup_size ? p0->subgroup_size : 32U;
+    uint32_t sg1  = p1->subgroup_size ? p1->subgroup_size : 32U;
+    uint32_t rpw0 = 64U / sg0;
+    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (128U / sg1) : (64U / sg1);
+    uint32_t gx0  = (F + rpw0 - 1U) / rpw0;
+    uint32_t gx1  = (H + rpw1 - 1U) / rpw1;
+
+    for (uint32_t off = 0U; off < n_descs; off += max_conc) {
+        uint32_t cnt = n_descs - off;
+        if (cnt > max_conc) cnt = max_conc;
+        if (off > 0U) sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            descs[off + k].inter_bda    = eng->bda_moe_inter    + (uint64_t)k * inter_stride;
+            descs[off + k].inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)k * inter_q8_stride;
+        }
+        VkDeviceAddress chunk_bda = descs_bda + (uint64_t)off * sizeof(sc_pf_gemm_desc_t);
+        pc_moe_gemm_pf_t pc = { .desc_bda = chunk_bda, .hidden = H, .ff_dim = F };
+        sc_vk_cmd_dispatch(cmd, p0, &pc, gx0, cnt, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            cmd_quant_q8_1(eng, cmd, descs[off + k].inter_bda, descs[off + k].inter_q8_bda, F, descs[off + k].M);
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+
+        sc_vk_cmd_dispatch(cmd, p1, &pc, gx1, cnt, 1U);
+    }
 }
 
 static void cmd_dispatch_pf_descs(
@@ -5265,6 +5364,7 @@ static int forward_prefill_chunk_gpu(
     memset(pf_prev_top0, 0xFF, sizeof(pf_prev_top0));
 
     int rc = 0;
+    VkCommandBuffer chained_cmd = VK_NULL_HANDLE;
     for (uint32_t il = 0U; il < eng->n_trunk && rc == 0; ++il) {
         const sc_gpu_layer_t *L = &eng->layers[il];
         const uint32_t cl       = cache_layer_id(eng, il);
@@ -5274,6 +5374,11 @@ static int forward_prefill_chunk_gpu(
 
         /* Optional PLE pass (Layer 1 only): P2 Double-Buffered Batched IoRing + Multi-Sub GPU CB */
         if (L->has_ple && ple_rows) {
+            if (chained_cmd != VK_NULL_HANDLE) {
+                uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
+                comp_wait(eng, v_ch);
+                chained_cmd = VK_NULL_HANDLE;
+            }
             double t_ple = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
             uint32_t ple_blk = (ple_nh > 0U) ? ((256U / ple_nh) & ~3U) : SC_MAX_BATCH_GPU;
             if (ple_blk < SC_MAX_BATCH_GPU) ple_blk = SC_MAX_BATCH_GPU;
@@ -5382,9 +5487,14 @@ static int forward_prefill_chunk_gpu(
             if (rc != 0) break;
         }
 
-        /* ---- Phase A (LL6 M=16): Tiled GEMM + Streaming M=16 DeltaNet + QSA + Router in ONE submit! ---- */
+        /* ---- Phase A (LL6 M=16 + LL7 chained reduce): Tiled GEMM + Streaming M=16 DeltaNet + QSA + Router ---- */
         double t_pa = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-        cmd = comp_begin(eng);
+        if (chained_cmd != VK_NULL_HANDLE) {
+            cmd = chained_cmd;
+            chained_cmd = VK_NULL_HANDLE;
+        } else {
+            cmd = comp_begin(eng);
+        }
         for (uint32_t sub = 0U, sb = 0U; sub < P; sub += SC_PF_SUB, ++sb) {
             uint32_t sm  = P - sub;
             if (sm > SC_PF_SUB) sm = SC_PF_SUB;
@@ -5736,12 +5846,15 @@ static int forward_prefill_chunk_gpu(
         const uint32_t exp_class = exp_class_for_types(
             eng->gguf->expert_loc[il][0][SC_EXP_GATE].ggml_type,
             eng->gguf->expert_loc[il][0][SC_EXP_DOWN].ggml_type);
-        sc_moe_desc_t  *descs_base = (sc_moe_desc_t *)(eng->bar_pf_ctrl_ptr + 16384U);
-        VkDeviceAddress descs_bda0 = eng->bar_pf_ctrl_bda + 16384ULL;
-        uint32_t        desc_used  = 0U;
+        sc_moe_desc_t     *descs_base  = (sc_moe_desc_t *)(eng->bar_pf_ctrl_ptr + 16384U);
+        VkDeviceAddress    descs_bda0  = eng->bar_pf_ctrl_bda + 16384ULL;
+        uint32_t           desc_used   = 0U;
+        sc_pf_gemm_desc_t *gdescs_base = (sc_pf_gemm_desc_t *)(eng->bar_pf_ctrl_ptr + 131072U);
+        VkDeviceAddress    gdescs_bda0 = eng->bar_pf_ctrl_bda + 131072ULL;
+        uint32_t           gdesc_used  = 0U;
 
-        /* Submit Bank 0 of sorted misses BEFORE Wave A GPU starts (100% NVMe/GPU overlap!) */
-        enum { PF_BANK = 12 };
+        /* Submit Bank 0 of sorted misses BEFORE Wave A GPU starts (LL7: PF_BANK=16 -> 32 slots = QD 48 SQEs!) */
+        enum { PF_BANK = 16 };
         uint64_t slot_tag[2 * PF_BANK];
         bool     slot_done[2 * PF_BANK];
         uint64_t bank_gpu_val[2] = { 0ULL, 0ULL };
@@ -5778,17 +5891,19 @@ static int forward_prefill_chunk_gpu(
 
         /* Wave A: GPU hits (T1A/T1B) + exact-Q8 shexp (if needed) IN PARALLEL with Bank 0 NVMe! */
         double t_mgpu = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-        uint32_t wa_off = desc_used;
+        uint32_t wa_off  = desc_used;
+        uint32_t gwa_off = gdesc_used;
         for (uint32_t i = 0U; i < n_hit_gpu; ++i) {
             const sc_pf_exp_t *e = &exps[hit_gpu_u[i]];
             VkDeviceAddress g_b = e->cslot.gpu_bda;
             VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
             VkDeviceAddress d_b = u_b + e->loc[SC_EXP_UP].logical_len;
-            desc_used += build_pf_exp_descs(eng, e, g_b, u_b, d_b, descs_base + desc_used);
+            build_pf_exp_descs_split(eng, e, g_b, u_b, d_b, descs_base, &desc_used, gdescs_base, &gdesc_used);
         }
-        uint32_t wa_cnt = desc_used - wa_off;
+        uint32_t wa_cnt  = desc_used  - wa_off;
+        uint32_t gwa_cnt = gdesc_used - gwa_off;
         uint64_t comp_tail = 0ULL;
-        if (wa_cnt > 0U || shexp_fused) {
+        if (wa_cnt > 0U || gwa_cnt > 0U || shexp_fused) {
             cmd = comp_begin(eng);
             if (shexp_fused) {
                 const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (hp->moe_ff_dim > 512U ? hp->moe_ff_dim : 512U) * 4ULL;
@@ -5820,21 +5935,27 @@ static int forward_prefill_chunk_gpu(
                     pc.out_bda  = eng->bda_pf_shexp + (uint64_t)sub * D * 4ULL;
                     sc_vk_cmd_dispatch(cmd, ps1, &pc, (D + srpw1 - 1U) / srpw1, 1U, 1U);
                 }
-                if (wa_cnt > 0U) sc_vk_cmd_barrier_compute(cmd);
+                if (wa_cnt > 0U || gwa_cnt > 0U) sc_vk_cmd_barrier_compute(cmd);
             }
             if (wa_cnt > 0U) {
                 cmd_dispatch_pf_descs(eng, cmd, exp_class, descs_base + wa_off,
                                       descs_bda0 + (uint64_t)wa_off * sizeof(sc_moe_desc_t), wa_cnt);
             }
+            if (gwa_cnt > 0U) {
+                if (wa_cnt > 0U) sc_vk_cmd_barrier_compute(cmd);
+                cmd_dispatch_pf_gemm_descs(eng, cmd, exp_class, gdescs_base + gwa_off,
+                                           gdescs_bda0 + (uint64_t)gwa_off * sizeof(sc_pf_gemm_desc_t), gwa_cnt);
+            }
             comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         }
 
-        /* Wave T2: batch Tier-2 hits into staging slots 24..35 (disjoint from IoRing banks 0..23!) */
+        /* Wave T2: batch Tier-2 hits into staging slots 24..35 (disjoint from Bank 0 slots 0..15!) */
         for (uint32_t off = 0U; off < n_hit_t2; off += 12U) {
             uint32_t cnt = n_hit_t2 - off;
             if (cnt > 12U) cnt = 12U;
             if (comp_tail != 0ULL) { comp_wait(eng, comp_tail); comp_tail = 0ULL; }
-            uint32_t t2_off = desc_used;
+            uint32_t t2_off  = desc_used;
+            uint32_t gt2_off = gdesc_used;
             for (uint32_t k = 0U; k < cnt; ++k) {
                 const sc_pf_exp_t *e = &exps[hit_t2_u[off + k]];
                 uint32_t s = 24U + k;
@@ -5846,12 +5967,21 @@ static int forward_prefill_chunk_gpu(
                 VkDeviceAddress g_b = staging_slot_bda(eng, s);
                 VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
                 VkDeviceAddress d_b = u_b + e->loc[SC_EXP_UP].logical_len;
-                desc_used += build_pf_exp_descs(eng, e, g_b, u_b, d_b, descs_base + desc_used);
+                build_pf_exp_descs_split(eng, e, g_b, u_b, d_b, descs_base, &desc_used, gdescs_base, &gdesc_used);
             }
+            uint32_t t2_cnt  = desc_used  - t2_off;
+            uint32_t gt2_cnt = gdesc_used - gt2_off;
             cmd = comp_begin(eng);
             cmd_barrier_host_to_gpu(cmd);
-            cmd_dispatch_pf_descs(eng, cmd, exp_class, descs_base + t2_off,
-                                  descs_bda0 + (uint64_t)t2_off * sizeof(sc_moe_desc_t), desc_used - t2_off);
+            if (t2_cnt > 0U) {
+                cmd_dispatch_pf_descs(eng, cmd, exp_class, descs_base + t2_off,
+                                      descs_bda0 + (uint64_t)t2_off * sizeof(sc_moe_desc_t), t2_cnt);
+            }
+            if (gt2_cnt > 0U) {
+                if (t2_cnt > 0U) sc_vk_cmd_barrier_compute(cmd);
+                cmd_dispatch_pf_gemm_descs(eng, cmd, exp_class, gdescs_base + gt2_off,
+                                           gdescs_bda0 + (uint64_t)gt2_off * sizeof(sc_pf_gemm_desc_t), gt2_cnt);
+            }
             comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         }
 
@@ -5880,9 +6010,9 @@ static int forward_prefill_chunk_gpu(
                 uint32_t need = 0U;
                 for (uint32_t k = 0U; k < cnt; ++k) if (!slot_done[base + k]) need++;
                 if (need == 0U) break;
-                uint64_t tags[32];
-                int32_t  sts[32];
-                int got = sc_io_poll_completions_ex(eng->io, tags, sts, 32U, need, INFINITE);
+                uint64_t tags[48];
+                int32_t  sts[48];
+                int got = sc_io_poll_completions_ex(eng->io, tags, sts, 48U, need, INFINITE);
                 if (got <= 0) { rc = -13; break; }
                 for (int g = 0; g < got; ++g) {
                     if (sts[g] != SC_IO_OK) { rc = -13; break; }
@@ -5903,20 +6033,30 @@ static int forward_prefill_chunk_gpu(
             finish_open_promo_gpu(eng);
 
             double g_t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-            uint32_t wb_off = desc_used;
+            uint32_t wb_off  = desc_used;
+            uint32_t gwb_off = gdesc_used;
             for (uint32_t k = 0U; k < cnt; ++k) {
                 const sc_pf_exp_t *e = &exps[eid_to_u[miss_eids[bank_start[cur_b] + k]]];
                 VkDeviceAddress sb = staging_slot_bda(eng, base + k);
-                desc_used += build_pf_exp_descs(eng, e,
-                                                sb + e->data_off[SC_EXP_GATE],
-                                                sb + e->data_off[SC_EXP_UP],
-                                                sb + e->data_off[SC_EXP_DOWN],
-                                                descs_base + desc_used);
+                build_pf_exp_descs_split(eng, e,
+                                         sb + e->data_off[SC_EXP_GATE],
+                                         sb + e->data_off[SC_EXP_UP],
+                                         sb + e->data_off[SC_EXP_DOWN],
+                                         descs_base, &desc_used, gdescs_base, &gdesc_used);
             }
+            uint32_t wb_cnt  = desc_used  - wb_off;
+            uint32_t gwb_cnt = gdesc_used - gwb_off;
             cmd = comp_begin(eng);
             cmd_barrier_host_to_gpu(cmd);
-            cmd_dispatch_pf_descs(eng, cmd, exp_class, descs_base + wb_off,
-                                  descs_bda0 + (uint64_t)wb_off * sizeof(sc_moe_desc_t), desc_used - wb_off);
+            if (wb_cnt > 0U) {
+                cmd_dispatch_pf_descs(eng, cmd, exp_class, descs_base + wb_off,
+                                      descs_bda0 + (uint64_t)wb_off * sizeof(sc_moe_desc_t), wb_cnt);
+            }
+            if (gwb_cnt > 0U) {
+                if (wb_cnt > 0U) sc_vk_cmd_barrier_compute(cmd);
+                cmd_dispatch_pf_gemm_descs(eng, cmd, exp_class, gdescs_base + gwb_off,
+                                           gdescs_bda0 + (uint64_t)gwb_off * sizeof(sc_pf_gemm_desc_t), gwb_cnt);
+            }
 
             /* Promote hot missed experts (cnt >= 2 or low-miss layer) inline on this bank's cmd */
             sc_pending_promo_t promos[PF_BANK];
@@ -5962,7 +6102,7 @@ static int forward_prefill_chunk_gpu(
         promo_pool_wait_all(&eng->promo_pool);
         if (rc != 0) break;
 
-        /* ---- Canonical Rank-Order Reduction (mode 3) + HC FFN Post-Combine for ALL P tokens ---- */
+        /* ---- Canonical Rank-Order Reduction (mode 3) + HC FFN Post-Combine chained into L+1 Phase A! ---- */
         cmd = comp_begin(eng);
         pc_moe_reduce_t pmr = {
             .exp_bda    = eng->bda_pf_moe_exp,
@@ -5974,20 +6114,31 @@ static int forward_prefill_chunk_gpu(
         };
         sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pmr, (D + 127U) / 128U, P, 1U);
         sc_vk_cmd_barrier_compute(cmd);
-        uint64_t v_red = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
-        comp_wait(eng, v_red);
+        chained_cmd = cmd;
     }
 
     free(exps);
     free(ple_rows);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        if (chained_cmd != VK_NULL_HANDLE) {
+            uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
+            comp_wait(eng, v_ch);
+        }
+        return rc;
+    }
 
     eng->pos += P;
 
     /* 3. Optional last-token h_nextn & LM Head (+ GPU-resident h_nextn for MTP) */
     if (out_last_h_nextn || eng->has_mtp || (compute_last_logits && out_last_logits)) {
         const uint64_t last_off = (uint64_t)(P - 1U) * hc_dim * 4ULL;
-        cmd = comp_begin(eng);
+        if (chained_cmd != VK_NULL_HANDLE) {
+            cmd = chained_cmd;
+            chained_cmd = VK_NULL_HANDLE;
+            sc_vk_cmd_barrier_compute_to_transfer(cmd);
+        } else {
+            cmd = comp_begin(eng);
+        }
         if (out_last_h_nextn) {
             VkBufferCopy ch = { eng->off_pf_res_hc + last_off, eng->rb_h_nextn_off, (uint64_t)hc_dim * 4ULL };
             vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->rb_slab.buffer, 1U, &ch);
@@ -6011,6 +6162,10 @@ static int forward_prefill_chunk_gpu(
         if (compute_last_logits && out_last_logits) {
             memcpy(out_last_logits, eng->rb_logits, (size_t)hp->vocab_size * sizeof(float));
         }
+    } else if (chained_cmd != VK_NULL_HANDLE) {
+        uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
+        comp_wait(eng, v_ch);
+        chained_cmd = VK_NULL_HANDLE;
     }
 
     if (eng->kv_tokens && pos0 + P <= eng->max_ctx) {
