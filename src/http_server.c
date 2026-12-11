@@ -1397,9 +1397,99 @@ done:
     return *out_args != NULL;
 }
 
+static bool is_json_primitive_or_container(const char *s, size_t n) {
+    if (n == 0) return false;
+    if ((n == 4 && memcmp(s, "true", 4) == 0) ||
+        (n == 5 && memcmp(s, "false", 5) == 0) ||
+        (n == 4 && memcmp(s, "null", 4) == 0)) return true;
+    if ((s[0] == '{' && s[n - 1] == '}') || (s[0] == '[' && s[n - 1] == ']')) return true;
+    size_t i = (s[0] == '-') ? 1U : 0U;
+    if (i >= n || s[i] < '0' || s[i] > '9') return false;
+    bool dot = false;
+    for (; i < n; ++i) {
+        if (s[i] >= '0' && s[i] <= '9') continue;
+        if (s[i] == '.' && !dot) { dot = true; continue; }
+        return false;
+    }
+    return true;
+}
+
+static bool parse_qwen4_xml_tool_call(const char *raw, size_t raw_len,
+                                      char **out_name, char **out_args) {
+    const char *p = raw, *end = raw + raw_len;
+    const char *fn = NULL;
+    for (const char *q = p; q + 10 <= end; ++q) {
+        if (memcmp(q, "<function=", 10) == 0) { fn = q + 10; break; }
+    }
+    if (!fn) return false;
+    const char *fn_gt = memchr(fn, '>', (size_t)(end - fn));
+    if (!fn_gt || fn_gt == fn) return false;
+    const char *ns = fn, *ne = fn_gt;
+    while (ns < ne && (*ns == ' ' || *ns == '\t' || *ns == '\r' || *ns == '\n')) ns++;
+    while (ne > ns && (ne[-1] == ' ' || ne[-1] == '\t' || ne[-1] == '\r' || ne[-1] == '\n')) ne--;
+    if (ns == ne) return false;
+
+    sb_t jb;
+    sb_init(&jb);
+    sb_append_ch(&jb, '{');
+    size_t n_params = 0;
+    const char *cur = fn_gt + 1;
+    while (cur + 11 <= end) {
+        const char *pk = NULL;
+        for (const char *q = cur; q + 11 <= end; ++q) {
+            if (memcmp(q, "<parameter=", 11) == 0) { pk = q + 11; break; }
+        }
+        if (!pk) break;
+        const char *pk_gt = memchr(pk, '>', (size_t)(end - pk));
+        if (!pk_gt) break;
+        const char *ks = pk, *ke = pk_gt;
+        while (ks < ke && (*ks == ' ' || *ks == '\t' || *ks == '\r' || *ks == '\n')) ks++;
+        while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\r' || ke[-1] == '\n')) ke--;
+        const char *vs = pk_gt + 1;
+        const char *ve = NULL;
+        for (const char *q = vs; q + 12 <= end; ++q) {
+            if (memcmp(q, "</parameter>", 12) == 0) { ve = q; break; }
+        }
+        if (!ve) break;
+        if (vs < ve && (*vs == '\r' || *vs == '\n')) {
+            if (*vs == '\r' && vs + 1 < ve && vs[1] == '\n') vs += 2;
+            else vs++;
+        }
+        if (ve > vs && (ve[-1] == '\n' || ve[-1] == '\r')) {
+            if (ve[-1] == '\n' && ve - 1 > vs && ve[-2] == '\r') ve -= 2;
+            else ve--;
+        }
+        if (n_params > 0) sb_append_ch(&jb, ',');
+        sb_append_json_str(&jb, ks, (size_t)(ke - ks));
+        sb_append_ch(&jb, ':');
+        const char *ts = vs, *te = ve;
+        while (ts < te && (*ts == ' ' || *ts == '\t')) ts++;
+        while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) te--;
+        if (is_json_primitive_or_container(ts, (size_t)(te - ts))) {
+            sb_append(&jb, ts, (size_t)(te - ts));
+        } else {
+            sb_append_json_str(&jb, vs, (size_t)(ve - vs));
+        }
+        n_params++;
+        cur = ve + 12;
+    }
+    sb_append_ch(&jb, '}');
+    if (jb.oom) { sb_free(&jb); return false; }
+    *out_name = dup_slice(ns, (size_t)(ne - ns));
+    *out_args = dup_slice(jb.data, jb.len);
+    sb_free(&jb);
+    if (!*out_name || !*out_args) {
+        free(*out_name); *out_name = NULL;
+        free(*out_args); *out_args = NULL;
+        return false;
+    }
+    return true;
+}
+
 static void emit_parsed_tool_call(gen_ctx_t *gc, const char *raw, size_t raw_len) {
     char *name = NULL, *args = NULL;
-    if (!parse_tool_call_payload(raw, raw_len, &name, &args)) {
+    if (!parse_tool_call_payload(raw, raw_len, &name, &args) &&
+        !parse_qwen4_xml_tool_call(raw, raw_len, &name, &args)) {
         /* Fallback: preserve unparseable payload as content instead of dropping it */
         sb_append_str(&gc->delta_text, "<tool_call>");
         sb_append(&gc->delta_text, raw, raw_len);
