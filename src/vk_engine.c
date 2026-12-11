@@ -27,7 +27,7 @@
 
 #define SC_MAX_BATCH_GPU        4U
 #define SC_PF_SUB               16U
-#define SC_PREFILL_MAX_P        128U
+#define SC_PREFILL_MAX_P        512U
 #define SC_MAX_RES_SLABS        6U
 #define SC_MAX_KV_SLABS         4U
 #define SC_RES_SLAB_LIMIT       (1300ULL * 1024ULL * 1024ULL) /* <= 1.27 GiB (< 1.75 GiB) */
@@ -2561,8 +2561,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         }
     }
 
-    /* 4. Allocate Compute Scratch slab (heap[0], 36 MiB <= 40 MiB ceiling for M=16 Phase A) */
-    uint64_t scratch_sz = 36ULL * 1024ULL * 1024ULL;
+    /* 4. Allocate Compute Scratch slab (heap[0], 68 MiB for P=512 batched expert-grouped prefill) */
+    uint64_t scratch_sz = 68ULL * 1024ULL * 1024ULL;
     if (!sc_vk_slab_alloc(&eng->vk, scratch_sz, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->scratch_slab)) {
         set_err(err_buf, err_cap, "scratch_slab alloc failed");
         return -4;
@@ -2618,9 +2618,9 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_BATCH_GPU * 256ULL * 4ULL, 64, NULL, &eng->bda_argmax_idx, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, 1572864ULL + 16384ULL, 64, NULL, &eng->bda_qsa_split, NULL);
 
-    /* 5. Allocate Control/Upload slab in coherent HOST_CACHED (heap[1], hardware-snooped, zero WC hazards) */
+    /* 5. Allocate Control/Upload slab in coherent HOST_CACHED (heap[1], 20 MiB for P=512 prefill) */
     sc_vk_mem_kind_t bar_kind = (eng->vk.mem_type_idx[SC_VK_MEM_HOST_CACHED] >= 0) ? SC_VK_MEM_HOST_CACHED : SC_VK_MEM_BAR;
-    if (!sc_vk_slab_alloc(&eng->vk, 8ULL * 1024ULL * 1024ULL, bar_kind, 0, &eng->bar_slab)) {
+    if (!sc_vk_slab_alloc(&eng->vk, 20ULL * 1024ULL * 1024ULL, bar_kind, 0, &eng->bar_slab)) {
         set_err(err_buf, err_cap, "bar_slab alloc failed");
         return -5;
     }
@@ -2629,7 +2629,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     eng->bar_res_ptr = (uint8_t *)p_tmp;
     sc_vk_slab_suballoc(&eng->bar_slab, pf_res_sz, 64, &eng->bar_pf_res_off, &eng->bar_pf_res_bda, &p_tmp);
     eng->bar_pf_res_ptr = (uint8_t *)p_tmp;
-    sc_vk_slab_suballoc(&eng->bar_slab, 262144ULL, 64, NULL, &eng->bar_pf_ctrl_bda, &p_tmp);
+    sc_vk_slab_suballoc(&eng->bar_slab, 655360ULL, 64, NULL, &eng->bar_pf_ctrl_bda, &p_tmp);
     eng->bar_pf_ctrl_ptr = (uint8_t *)p_tmp;
     sc_vk_slab_suballoc(&eng->bar_slab, 65536ULL, 64, &eng->bar_kv_off, &eng->bar_kv_bda, &p_tmp);
     eng->bar_kv_ptr = (uint8_t *)p_tmp;
@@ -2648,9 +2648,9 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         set_err(err_buf, err_cap, "rb_slab alloc failed");
         return -6;
     }
-    sc_vk_slab_suballoc(&eng->rb_slab, 8192ULL, 64, NULL, &eng->rb_router_ids_bda, &p_tmp); eng->rb_router_ids = (uint32_t *)p_tmp;
-    sc_vk_slab_suballoc(&eng->rb_slab, 8192ULL, 64, NULL, &eng->rb_router_w_bda, &p_tmp);   eng->rb_router_w   = (float *)p_tmp;
-    sc_vk_slab_suballoc(&eng->rb_slab, 1024ULL, 64, NULL, &eng->rb_shexp_gate_bda, &p_tmp); eng->rb_shexp_gate = (float *)p_tmp;
+    sc_vk_slab_suballoc(&eng->rb_slab, 32768ULL, 64, NULL, &eng->rb_router_ids_bda, &p_tmp); eng->rb_router_ids = (uint32_t *)p_tmp;
+    sc_vk_slab_suballoc(&eng->rb_slab, 32768ULL, 64, NULL, &eng->rb_router_w_bda, &p_tmp);   eng->rb_router_w   = (float *)p_tmp;
+    sc_vk_slab_suballoc(&eng->rb_slab, 4096ULL,  64, NULL, &eng->rb_shexp_gate_bda, &p_tmp); eng->rb_shexp_gate = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_g_bda, &p_tmp);   eng->rb_shexp_g    = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_u_bda, &p_tmp);   eng->rb_shexp_u    = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_k_cur_bda, &p_tmp);     eng->rb_k_cur      = (float *)p_tmp;
@@ -5210,7 +5210,7 @@ typedef struct {
     uint32_t        eid;
     uint32_t        cnt;
     uint32_t        out_slot_base;
-    uint8_t         tok_m[SC_PREFILL_MAX_P];
+    uint16_t        tok_m[SC_PREFILL_MAX_P];
     float           tok_w[SC_PREFILL_MAX_P];
     sc_cache_slot_t cslot;
     sc_slice_loc_t  loc[SC_EXP_N_PROJS];
@@ -5239,44 +5239,54 @@ static void build_pf_exp_descs_split(
 ) {
     const uint32_t D = eng->hp.hidden_size;
     const uint64_t out_tok_stride = (uint64_t)D * 4ULL;
+    const uint64_t q8_tok_stride  = (uint64_t)(D >> 5U) * 36ULL;
     uint32_t off = 0U;
     while (off < e->cnt) {
+        const uint32_t base_m = (uint32_t)e->tok_m[off];
         uint32_t rem = e->cnt - off;
-        if (rem > 4U) {
-            uint32_t cnt = (rem > 16U) ? 16U : rem;
+        /* Count how many ascending tokens fit within [base_m .. base_m + 255] for 8-bit relative tok_pack */
+        uint32_t win16 = 1U;
+        uint32_t lim16 = (rem > 16U) ? 16U : rem;
+        while (win16 < lim16 && (uint32_t)e->tok_m[off + win16] - base_m <= 255U) win16++;
+        if (win16 > 4U) {
             sc_pf_gemm_desc_t *gd = &dst_m16[(*io_n_m16)++];
             memset(gd, 0, sizeof(*gd));
             gd->gate_bda = g_b;
             gd->up_bda   = u_b;
             gd->down_bda = d_b;
-            gd->x_q8_bda = eng->bda_pf_cur_q8;
+            gd->x_q8_bda = eng->bda_pf_cur_q8 + (uint64_t)base_m * q8_tok_stride;
             gd->out_bda  = eng->bda_pf_moe_exp + (uint64_t)(e->out_slot_base + off) * out_tok_stride;
-            gd->M        = cnt;
-            for (uint32_t k = 0U; k < cnt; ++k) {
-                gd->tok_pack[k >> 2U] |= ((uint32_t)e->tok_m[off + k] & 0xFFU) << ((k & 3U) << 3U);
+            gd->M        = win16;
+            for (uint32_t k = 0U; k < win16; ++k) {
+                uint32_t rel = (uint32_t)e->tok_m[off + k] - base_m;
+                gd->tok_pack[k >> 2U] |= (rel & 0xFFU) << ((k & 3U) << 3U);
                 gd->rw[k]              = e->tok_w[off + k];
             }
-            off += cnt;
+            off += win16;
         } else {
+            /* M <= 4 uses 1-based 8-bit indices (1..255) -> max relative offset 254 */
+            uint32_t win4 = 1U;
+            uint32_t lim4 = (rem > 4U) ? 4U : rem;
+            while (win4 < lim4 && (uint32_t)e->tok_m[off + win4] - base_m <= 254U) win4++;
             sc_moe_desc_t *ed = &dst_m4[(*io_n_m4)++];
             ed->gate_bda     = g_b;
             ed->up_bda       = u_b;
             ed->down_bda     = d_b;
-            ed->x_q8_bda     = eng->bda_pf_cur_q8;
+            ed->x_q8_bda     = eng->bda_pf_cur_q8 + (uint64_t)base_m * q8_tok_stride;
             ed->inter_bda    = 0ULL;
             ed->inter_q8_bda = 0ULL;
             ed->out_bda      = eng->bda_pf_moe_exp + (uint64_t)(e->out_slot_base + off) * out_tok_stride;
-            ed->M            = rem;
-            uint32_t t0 = (uint32_t)e->tok_m[off + 0U] + 1U;
-            uint32_t t1 = (rem > 1U) ? ((uint32_t)e->tok_m[off + 1U] + 1U) : 1U;
-            uint32_t t2 = (rem > 2U) ? ((uint32_t)e->tok_m[off + 2U] + 1U) : 1U;
-            uint32_t t3 = (rem > 3U) ? ((uint32_t)e->tok_m[off + 3U] + 1U) : 1U;
+            ed->M            = win4;
+            uint32_t t0 = 1U;
+            uint32_t t1 = (win4 > 1U) ? (((uint32_t)e->tok_m[off + 1U] - base_m) + 1U) : 1U;
+            uint32_t t2 = (win4 > 2U) ? (((uint32_t)e->tok_m[off + 2U] - base_m) + 1U) : 1U;
+            uint32_t t3 = (win4 > 3U) ? (((uint32_t)e->tok_m[off + 3U] - base_m) + 1U) : 1U;
             ed->pad   = (t0 & 0xFFU) | ((t1 & 0xFFU) << 8) | ((t2 & 0xFFU) << 16) | ((t3 & 0xFFU) << 24);
             ed->rw[0] = e->tok_w[off + 0U];
-            ed->rw[1] = (rem > 1U) ? e->tok_w[off + 1U] : 0.0f;
-            ed->rw[2] = (rem > 2U) ? e->tok_w[off + 2U] : 0.0f;
-            ed->rw[3] = (rem > 3U) ? e->tok_w[off + 3U] : 0.0f;
-            off += rem;
+            ed->rw[1] = (win4 > 1U) ? e->tok_w[off + 1U] : 0.0f;
+            ed->rw[2] = (win4 > 2U) ? e->tok_w[off + 2U] : 0.0f;
+            ed->rw[3] = (win4 > 3U) ? e->tok_w[off + 3U] : 0.0f;
+            off += win4;
         }
     }
 }
@@ -5639,7 +5649,7 @@ static int forward_prefill_chunk_gpu(
                 const uint32_t n_hkv = hp->n_heads_kv;
                 const uint32_t hdim  = hp->key_length;
                 const uint32_t kpool = (uint32_t)hp->compress_ratios[il];
-                const uint64_t qoff0 = 8192ULL + (uint64_t)sb * 1024ULL;
+                const uint64_t qoff0 = 573440ULL + (uint64_t)sb * 1024ULL;
                 uint8_t       *qptr0 = eng->bar_pf_ctrl_ptr + qoff0;
                 VkDeviceAddress qbda0 = eng->bar_pf_ctrl_bda + qoff0;
 
@@ -5878,7 +5888,7 @@ static int forward_prefill_chunk_gpu(
                     exps[u].eid = eid;
                 }
                 sc_pf_exp_t *e = &exps[u];
-                e->tok_m[e->cnt] = (uint8_t)m;
+                e->tok_m[e->cnt] = (uint16_t)m;
                 e->tok_w[e->cnt] = rw;
                 e->cnt++;
             }
@@ -5929,11 +5939,11 @@ static int forward_prefill_chunk_gpu(
         const uint32_t exp_class = exp_class_for_types(
             eng->gguf->expert_loc[il][0][SC_EXP_GATE].ggml_type,
             eng->gguf->expert_loc[il][0][SC_EXP_DOWN].ggml_type);
-        sc_moe_desc_t     *descs_base  = (sc_moe_desc_t *)(eng->bar_pf_ctrl_ptr + 16384U);
-        VkDeviceAddress    descs_bda0  = eng->bar_pf_ctrl_bda + 16384ULL;
+        sc_moe_desc_t     *descs_base  = (sc_moe_desc_t *)(eng->bar_pf_ctrl_ptr + 32768U);
+        VkDeviceAddress    descs_bda0  = eng->bar_pf_ctrl_bda + 32768ULL;
         uint32_t           desc_used   = 0U;
-        sc_pf_gemm_desc_t *gdescs_base = (sc_pf_gemm_desc_t *)(eng->bar_pf_ctrl_ptr + 131072U);
-        VkDeviceAddress    gdescs_bda0 = eng->bar_pf_ctrl_bda + 131072ULL;
+        sc_pf_gemm_desc_t *gdescs_base = (sc_pf_gemm_desc_t *)(eng->bar_pf_ctrl_ptr + 294912U);
+        VkDeviceAddress    gdescs_bda0 = eng->bar_pf_ctrl_bda + 294912ULL;
         uint32_t           gdesc_used  = 0U;
 
         /* Submit Bank 0 of sorted misses BEFORE Wave A GPU starts (LL7: PF_BANK=16 -> 32 slots = QD 48 SQEs!) */

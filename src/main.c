@@ -111,19 +111,33 @@ static int run_generation(
             size_t done = 0U;
             const size_t todo = snap_len - prefix_hit_len;
             bool aborted = false;
+            LARGE_INTEGER pf_freq, pf_t0, pf_now;
+            QueryPerformanceFrequency(&pf_freq);
+            QueryPerformanceCounter(&pf_t0);
+            if (todo >= 256U) {
+                fprintf(stderr, "[scoria prefill] start: prompt=%zu cached=%zu to_prefill=%zu (P=512 chunks)\n",
+                        n_prompt, prefix_hit_len, todo);
+            }
             while (done < todo) {
                 if (g_stop_flag || (emit && !emit(emit_ctx, -1, NULL, 0))) {
                     aborted = true;
                     break;
                 }
                 size_t chunk = todo - done;
-                if (chunk > 128U) chunk = 128U;
+                if (chunk > 512U) chunk = 512U;
                 if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len + done,
                                       (uint32_t)chunk, NULL, NULL) != 0) {
                     return -3;
                 }
                 done += chunk;
+                if (todo >= 256U) {
+                    QueryPerformanceCounter(&pf_now);
+                    double sec = (double)(pf_now.QuadPart - pf_t0.QuadPart) / (double)pf_freq.QuadPart;
+                    fprintf(stderr, "\r[scoria prefill] %zu/%zu tok (%.1f tok/s, %.1fs)...   ",
+                            done, todo, sec > 0.0 ? (double)done / sec : 0.0, sec);
+                }
             }
+            if (todo >= 256U) fprintf(stderr, "%s\n", aborted ? "[aborted]" : "[done]");
             /* Cache prefix state (even partial progress on abort so next turn reuses it) */
             if (done > 0U && out_new_snap && out_new_prefix_len) {
                 sc_engine_state_snap_t *ns = sc_engine_state_snap_create(app->eng);
