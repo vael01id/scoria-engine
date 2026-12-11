@@ -19,10 +19,16 @@ struct sc_spec_ctx {
     float     ema_accept;
     uint64_t  rng;
 
-    /* Token history for Phase 6 Prompt-Lookup N-gram draft */
+#define SC_PLD_HT_BITS 11U
+#define SC_PLD_HT_SIZE (1U << SC_PLD_HT_BITS) /* 2048 entries x 4B x 2 tables = 16 KB (L1-resident) */
+#define SC_PLD_HT_MASK (SC_PLD_HT_SIZE - 1U)
+
+    /* Token history + O(1) 3-gram/4-gram hash tables for Prompt-Lookup drafting (G7) */
     int32_t  *hist;
     size_t    hist_len;
     size_t    hist_cap;
+    uint32_t  pld_h3[SC_PLD_HT_SIZE];
+    uint32_t  pld_h4[SC_PLD_HT_SIZE];
 
     /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
     float    *last_h;
@@ -78,10 +84,82 @@ static int hist_reserve(sc_spec_ctx_t *ctx, size_t need) {
     return 0;
 }
 
+static inline uint32_t pld_hash3(int32_t a, int32_t b, int32_t c) {
+    uint32_t h = (uint32_t)a * 2654435761U ^ (uint32_t)b * 2246822519U ^ (uint32_t)c * 3266489917U;
+    h ^= h >> 16;
+    return h & SC_PLD_HT_MASK;
+}
+
+static inline uint32_t pld_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    uint32_t h = (uint32_t)a * 2654435761U ^ (uint32_t)b * 2246822519U
+               ^ (uint32_t)c * 3266489917U ^ (uint32_t)d * 668265263U;
+    h ^= h >> 16;
+    return h & SC_PLD_HT_MASK;
+}
+
+static inline void pld_index_at(sc_spec_ctx_t *ctx, size_t idx) {
+    const int32_t *h = ctx->hist;
+    if (idx >= 3U) {
+        size_t s3 = idx - 3U;
+        ctx->pld_h3[pld_hash3(h[s3], h[s3 + 1U], h[s3 + 2U])] = (uint32_t)(s3 + 1U);
+    }
+    if (idx >= 4U) {
+        size_t s4 = idx - 4U;
+        ctx->pld_h4[pld_hash4(h[s4], h[s4 + 1U], h[s4 + 2U], h[s4 + 3U])] = (uint32_t)(s4 + 1U);
+    }
+}
+
 static int hist_push(sc_spec_ctx_t *ctx, int32_t tok) {
     if (hist_reserve(ctx, ctx->hist_len + 1U) != 0) return -1;
-    ctx->hist[ctx->hist_len++] = tok;
+    size_t idx = ctx->hist_len++;
+    ctx->hist[idx] = tok;
+    if (ctx->cfg.enable_prompt_lookup) pld_index_at(ctx, idx);
     return 0;
+}
+
+static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft) {
+    const size_t hl = ctx->hist_len;
+    if (!ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
+    if (max_k > SC_MTP_MAX_K) max_k = SC_MTP_MAX_K;
+    const int32_t *h = ctx->hist;
+    const size_t min_start = (ctx->cfg.pld_window > 0U && hl > (size_t)ctx->cfg.pld_window)
+                           ? (hl - (size_t)ctx->cfg.pld_window) : 0U;
+
+    /* 1. O(1) 4-gram hash lookup */
+    if (hl >= 5U) {
+        const int32_t *suf = h + (hl - 4U);
+        uint32_t e = ctx->pld_h4[pld_hash4(suf[0], suf[1], suf[2], suf[3])];
+        if (e > 0U) {
+            size_t s = (size_t)(e - 1U);
+            if (s >= min_start && s + 4U < hl &&
+                h[s] == suf[0] && h[s + 1U] == suf[1] && h[s + 2U] == suf[2] && h[s + 3U] == suf[3]) {
+                size_t cont = s + 4U, avail = hl - cont;
+                uint32_t take = (avail < (size_t)max_k) ? (uint32_t)avail : max_k;
+                for (uint32_t j = 0U; j < take; ++j) out_draft[j] = h[cont + j];
+                return take;
+            }
+        }
+    }
+    /* 2. O(1) 3-gram hash lookup */
+    if (hl >= 4U) {
+        const int32_t *suf = h + (hl - 3U);
+        uint32_t e = ctx->pld_h3[pld_hash3(suf[0], suf[1], suf[2])];
+        if (e > 0U) {
+            size_t s = (size_t)(e - 1U);
+            if (s >= min_start && s + 3U < hl &&
+                h[s] == suf[0] && h[s + 1U] == suf[1] && h[s + 2U] == suf[2]) {
+                size_t cont = s + 3U, avail = hl - cont;
+                uint32_t take = (avail < (size_t)max_k) ? (uint32_t)avail : max_k;
+                for (uint32_t j = 0U; j < take; ++j) out_draft[j] = h[cont + j];
+                return take;
+            }
+        }
+    }
+    /* 3. Short-history bigram fallback (unit tests / tiny prompts <= 16 toks) */
+    if (hl <= 16U) {
+        return sc_spec_prompt_lookup(h, hl, ctx->cfg.pld_window, max_k, out_draft);
+    }
+    return 0U;
 }
 
 /* ---- Exact greedy & stochastic sampling helpers ---- */
@@ -272,6 +350,7 @@ int sc_spec_create(
     ctx->be  = *backend;
     ctx->cfg = cfg ? *cfg : sc_spec_default_config();
     if (ctx->cfg.max_draft_k > SC_MTP_MAX_K) ctx->cfg.max_draft_k = SC_MTP_MAX_K;
+    if (ctx->cfg.pld_max_k > SC_MTP_MAX_K)   ctx->cfg.pld_max_k   = SC_MTP_MAX_K;
     if (ctx->cfg.pld_window == 0U)           ctx->cfg.pld_window  = 4096U;
     if (ctx->cfg.ema_alpha <= 0.0f || ctx->cfg.ema_alpha > 1.0f) ctx->cfg.ema_alpha = 0.2f;
     ctx->rng = ctx->cfg.rng_seed ? ctx->cfg.rng_seed : 0x5C081A2026ULL;
@@ -353,10 +432,17 @@ int sc_spec_reset(
 ) {
     if (!ctx) return -1;
     ctx->hist_len = 0U;
+    if (ctx->cfg.enable_prompt_lookup) {
+        memset(ctx->pld_h3, 0, sizeof(ctx->pld_h3));
+        memset(ctx->pld_h4, 0, sizeof(ctx->pld_h4));
+    }
     if (prompt_tokens && n_prompt > 0U) {
         if (hist_reserve(ctx, n_prompt) != 0) return -2;
         memcpy(ctx->hist, prompt_tokens, n_prompt * sizeof(int32_t));
         ctx->hist_len = n_prompt;
+        if (ctx->cfg.enable_prompt_lookup) {
+            for (size_t i = 3U; i < n_prompt; ++i) pld_index_at(ctx, i);
+        }
     }
     ctx->pos         = start_pos;
     ctx->last_h_slot = 0U;
@@ -481,19 +567,17 @@ int sc_spec_step(
     sc_draft_source_t draft_source = SC_DRAFT_NONE;
 
     /* Snapshot clean pre-step state before drafting/verifying whenever drafting is enabled */
-    const bool may_draft = (ctx->cfg.max_draft_k > 0U) &&
-                           (ctx->cfg.enable_prompt_lookup || (ctx->be.mtp_step != NULL));
+    const uint32_t pld_k = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
+    const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) ||
+                           (ctx->cfg.max_draft_k > 0U && (ctx->be.mtp_step != NULL || ctx->be.mtp_step_greedy != NULL));
     if (may_draft && ctx->be.state_capture) {
         int crc = ctx->be.state_capture(ctx->be.ctx, ctx->be.snap);
         if (crc != 0) return crc;
     }
 
-    /* 1. Phase 6 Prompt-Lookup N-gram draft (0 GPU cost, tries n=4,3,2) */
-    if (ctx->cfg.max_draft_k > 0U && ctx->cfg.enable_prompt_lookup) {
-        k_drafted = sc_spec_prompt_lookup(
-            ctx->hist, ctx->hist_len, ctx->cfg.pld_window,
-            ctx->cfg.max_draft_k, batch + 1U
-        );
+    /* 1. Phase 6 O(1) Prompt-Lookup N-gram draft (0 GPU cost, decoupled pld_max_k) */
+    if (pld_k > 0U && ctx->cfg.enable_prompt_lookup) {
+        k_drafted = pld_lookup_fast(ctx, pld_k, batch + 1U);
         if (k_drafted > 0U) {
             draft_source = SC_DRAFT_PLD;
         }

@@ -65,9 +65,10 @@ typedef struct sc_spec_backend {
 } sc_spec_backend_t;
 
 typedef struct {
-    uint32_t max_draft_k;          /* 0 = K=0 baseline (no draft), 1..SC_MTP_MAX_K */
+    uint32_t max_draft_k;          /* MTP draft depth: 0 = no MTP draft, 1..SC_MTP_MAX_K */
+    uint32_t pld_max_k;            /* PLD draft depth: 0 = inherit max_draft_k (or 3 when PLD enabled) */
     bool     adaptive_k;           /* dynamically adjust K in [1..max_draft_k] via EMA accept rate */
-    bool     enable_prompt_lookup; /* Phase 6: 0-cost N-gram (4,3,2) context draft before MTP */
+    bool     enable_prompt_lookup; /* Phase 6: 0-cost O(1) N-gram context draft before MTP */
     uint32_t pld_window;           /* recent history window for PLD (0 -> default 4096) */
     float    ema_alpha;            /* EMA smoothing factor for adaptive_k (0 -> default 0.2f) */
     uint64_t rng_seed;             /* deterministic PRNG seed for stochastic sampling (0 -> default) */

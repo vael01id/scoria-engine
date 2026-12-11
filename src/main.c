@@ -352,7 +352,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    if ((scfg.enable_prompt_lookup || scfg.adaptive_k) && scfg.max_draft_k == 0U) {
+    if (scfg.enable_prompt_lookup && scfg.pld_max_k == 0U) {
+        scfg.pld_max_k = 3U; /* G7: decoupled PLD(k=3) without forcing MTP k=3 */
+    }
+    if (scfg.adaptive_k && scfg.max_draft_k == 0U) {
         scfg.max_draft_k = 3U;
     }
 
