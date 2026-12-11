@@ -744,6 +744,10 @@ struct sc_engine {
     double             prof_moe_io_ms;
     double             prof_lm_head_ms;
     double             prof_mtp_ms;
+    double             prof_embd_ms;
+    double             prof_wave_b_gpu_ms;
+    double             prof_pf_reduce_ms;
+    double             prof_pf_sync_ms;
     double             prof_promo_ms;
     double             prof_promo_t1bt2_ms;
     double             prof_promo_st_ms;
@@ -5400,10 +5404,12 @@ static int forward_prefill_chunk_gpu(
 ) {
     if (P == 0U || P > SC_PREFILL_MAX_P) return -1;
     if (eng->pos + P > eng->max_ctx) return -2;
+    double t_psync0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
     flush_open_cmd(eng);
     promo_pool_wait_all(&eng->promo_pool);
     markov_drain_unused(eng);
     eng->pending_ffn_combine = false;
+    if (eng->cfg.enable_profile) eng->prof_pf_sync_ms += now_ms(eng) - t_psync0;
 
     const sc_hparams_t *hp = &eng->hp;
     const uint32_t D       = hp->hidden_size;
@@ -5415,6 +5421,7 @@ static int forward_prefill_chunk_gpu(
     eng->exp_freq_tokens  += P;
 
     /* 1. Fetch P token embeddings & broadcast into bar_pf_res [P, hc, D] */
+    double t_embd = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
     float *bar_hc = (float *)eng->bar_pf_res_ptr;
     for (uint32_t sub = 0U; sub < P; sub += SC_MAX_BATCH_GPU) {
         uint32_t sm = P - sub;
@@ -5450,6 +5457,7 @@ static int forward_prefill_chunk_gpu(
     sc_vk_cmd_barrier_transfer_to_compute(cmd);
     uint64_t v_init = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
     comp_wait(eng, v_init);
+    if (eng->cfg.enable_profile) eng->prof_embd_ms += now_ms(eng) - t_embd;
 
     sc_pf_exp_t *exps = (sc_pf_exp_t *)calloc(SC_N_EXPERTS, sizeof(sc_pf_exp_t));
     if (!exps) { free(ple_rows); return -5; }
@@ -5468,9 +5476,11 @@ static int forward_prefill_chunk_gpu(
         /* Optional PLE pass (Layer 1 only): P2 Double-Buffered Batched IoRing + Multi-Sub GPU CB */
         if (L->has_ple && ple_rows) {
             if (chained_cmd != VK_NULL_HANDLE) {
+                double t_red = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
                 uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
                 comp_wait(eng, v_ch);
                 chained_cmd = VK_NULL_HANDLE;
+                if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_red;
             }
             double t_ple = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
             uint32_t ple_blk = (ple_nh > 0U) ? ((256U / ple_nh) & ~3U) : SC_MAX_BATCH_GPU;
@@ -5865,6 +5875,7 @@ static int forward_prefill_chunk_gpu(
         }
 
         /* ---- Phase B: Expert-Grouped P=64 MoE (Sorted High-QD Double-Buffered IoRing + 4-Tok Load-Once) ---- */
+        double t_pbs = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
         uint32_t *map_bar = (uint32_t *)eng->bar_pf_ctrl_ptr;
         int32_t   eid_to_u[SC_N_EXPERTS];
         memset(eid_to_u, 0xFF, sizeof(eid_to_u));
@@ -5958,7 +5969,13 @@ static int forward_prefill_chunk_gpu(
         memset(slot_done, 0, sizeof(slot_done));
 
 #define PF_SUBMIT_BANK(B) do { \
-    if (bank_gpu_val[(B)] != 0ULL) { comp_wait(eng, bank_gpu_val[(B)]); bank_gpu_val[(B)] = 0ULL; } \
+    if (bank_gpu_val[(B)] != 0ULL) { \
+        double _twb = eng->cfg.enable_profile ? now_ms(eng) : 0.0; \
+        comp_wait(eng, bank_gpu_val[(B)]); \
+        bank_gpu_val[(B)] = 0ULL; \
+        if (eng->cfg.enable_profile) eng->prof_wave_b_gpu_ms += now_ms(eng) - _twb; \
+    } \
+    double _tsub = eng->cfg.enable_profile ? now_ms(eng) : 0.0; \
     uint32_t _cnt = n_misses - miss_next; \
     if (_cnt > (uint32_t)PF_BANK) _cnt = (uint32_t)PF_BANK; \
     bank_start[(B)] = miss_next; \
@@ -5975,8 +5992,10 @@ static int forward_prefill_chunk_gpu(
     } \
     if (rc == 0 && _cnt > 0U && sc_io_flush(eng->io) != SC_IO_OK) rc = -12; \
     miss_next += _cnt; \
+    if (eng->cfg.enable_profile) eng->prof_pf_sync_ms += now_ms(eng) - _tsub; \
 } while (0)
 
+        if (eng->cfg.enable_profile) eng->prof_pf_sync_ms += now_ms(eng) - t_pbs;
         if (n_misses > 0U) PF_SUBMIT_BANK(0);
         if (rc != 0) break;
 
@@ -6117,11 +6136,13 @@ static int forward_prefill_chunk_gpu(
 
             /* Wait previous bank's GPU compute/promo (already done during this bank's NVMe read!)
              * so bda_moe_inter and T1B promotions have zero cross-bank overlap. */
+            double t_wbw = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
             if (bank_gpu_val[nxt_b] != 0ULL) {
                 comp_wait(eng, bank_gpu_val[nxt_b]);
                 bank_gpu_val[nxt_b] = 0ULL;
             }
             finish_open_promo_gpu(eng);
+            if (eng->cfg.enable_profile) eng->prof_wave_b_gpu_ms += now_ms(eng) - t_wbw;
 
             double g_t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
             uint32_t wb_off  = desc_used;
@@ -6186,14 +6207,19 @@ static int forward_prefill_chunk_gpu(
         }
 #undef PF_SUBMIT_BANK
 
+        double t_wbend = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
         for (int b = 0; b < 2; ++b) {
             if (bank_gpu_val[b] != 0ULL) comp_wait(eng, bank_gpu_val[b]);
         }
         finish_open_promo_gpu(eng);
+        if (eng->cfg.enable_profile) eng->prof_wave_b_gpu_ms += now_ms(eng) - t_wbend;
+        double t_ppw = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
         promo_pool_wait_all(&eng->promo_pool);
+        if (eng->cfg.enable_profile) eng->prof_pf_sync_ms += now_ms(eng) - t_ppw;
         if (rc != 0) break;
 
         /* ---- Canonical Rank-Order Reduction (mode 3) + HC FFN Post-Combine chained into L+1 Phase A! ---- */
+        double t_red_rec = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
         cmd = comp_begin(eng);
         pc_moe_reduce_t pmr = {
             .exp_bda    = eng->bda_pf_moe_exp,
@@ -6206,6 +6232,7 @@ static int forward_prefill_chunk_gpu(
         sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pmr, (D + 127U) / 128U, P, 1U);
         sc_vk_cmd_barrier_compute(cmd);
         chained_cmd = cmd;
+        if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_red_rec;
     }
 
     free(exps);
@@ -6221,6 +6248,7 @@ static int forward_prefill_chunk_gpu(
     eng->pos += P;
 
     /* 3. Optional last-token h_nextn & LM Head (+ GPU-resident h_nextn for MTP) */
+    double t_tail = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
     if (out_last_h_nextn || eng->has_mtp || (compute_last_logits && out_last_logits)) {
         const uint64_t last_off = (uint64_t)(P - 1U) * hc_dim * 4ULL;
         if (chained_cmd != VK_NULL_HANDLE) {
@@ -6253,10 +6281,16 @@ static int forward_prefill_chunk_gpu(
         if (compute_last_logits && out_last_logits) {
             memcpy(out_last_logits, eng->rb_logits, (size_t)hp->vocab_size * sizeof(float));
         }
+        if (eng->cfg.enable_profile) {
+            double tail_ms = now_ms(eng) - t_tail;
+            if (compute_last_logits && out_last_logits) eng->prof_lm_head_ms   += tail_ms;
+            else                                        eng->prof_pf_reduce_ms += tail_ms;
+        }
     } else if (chained_cmd != VK_NULL_HANDLE) {
         uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, v_ch);
         chained_cmd = VK_NULL_HANDLE;
+        if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_tail;
     }
 
     if (eng->kv_tokens && pos0 + P <= eng->max_ctx) {
@@ -6722,6 +6756,7 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->prof_ple_ms = eng->prof_hc_ms = eng->prof_deltanet_ms = 0.0;
     eng->prof_qsa_ms = eng->prof_router_ms = eng->prof_moe_gpu_ms = 0.0;
     eng->prof_moe_io_ms = eng->prof_lm_head_ms = eng->prof_mtp_ms = 0.0;
+    eng->prof_embd_ms = eng->prof_wave_b_gpu_ms = eng->prof_pf_reduce_ms = eng->prof_pf_sync_ms = 0.0;
 }
 
 void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out) {
@@ -6775,8 +6810,12 @@ void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out)
     out->prof_router_ms   = eng->prof_router_ms;
     out->prof_moe_gpu_ms  = eng->prof_moe_gpu_ms;
     out->prof_moe_io_ms   = eng->prof_moe_io_ms;
-    out->prof_lm_head_ms  = eng->prof_lm_head_ms;
-    out->prof_mtp_ms      = eng->prof_mtp_ms;
+    out->prof_lm_head_ms    = eng->prof_lm_head_ms;
+    out->prof_mtp_ms        = eng->prof_mtp_ms;
+    out->prof_embd_ms       = eng->prof_embd_ms;
+    out->prof_wave_b_gpu_ms = eng->prof_wave_b_gpu_ms;
+    out->prof_pf_reduce_ms  = eng->prof_pf_reduce_ms;
+    out->prof_pf_sync_ms    = eng->prof_pf_sync_ms;
 }
 
 void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
@@ -6796,11 +6835,13 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
         t.vk_validation_errors, t.vk_validation_warnings);
     if (eng->cfg.enable_profile) {
         fprintf(fp,
-            "  profile (ms): PLE=%.2f HC=%.2f DeltaNet=%.2f QSA=%.2f Router=%.2f MoE_GPU=%.2f MoE_IO=%.2f LM=%.2f MTP=%.2f | Promo=%.2f (t1bt2=%.1f/%llu st=%.1f t1a1b=%llu sync=%llu)\n",
+            "  profile (ms): PLE=%.2f HC=%.2f DeltaNet=%.2f QSA=%.2f Router=%.2f MoE_GPU=%.2f MoE_IO=%.2f LM=%.2f MTP=%.2f | Promo=%.2f (t1bt2=%.1f/%llu st=%.1f t1a1b=%llu sync=%llu)\n"
+            "  prefill_extra (ms): embd_ms=%.2f wave_b_gpu_ms=%.2f pf_reduce_ms=%.2f pf_sync_ms=%.2f\n",
             t.prof_ple_ms, t.prof_hc_ms, t.prof_deltanet_ms, t.prof_qsa_ms,
             t.prof_router_ms, t.prof_moe_gpu_ms, t.prof_moe_io_ms, t.prof_lm_head_ms, t.prof_mtp_ms,
             eng->prof_promo_ms, eng->prof_promo_t1bt2_ms, (unsigned long long)eng->prof_promo_t1bt2,
-            eng->prof_promo_st_ms, (unsigned long long)eng->prof_promo_t1at1b, (unsigned long long)eng->prof_promo_syncs);
+            eng->prof_promo_st_ms, (unsigned long long)eng->prof_promo_t1at1b, (unsigned long long)eng->prof_promo_syncs,
+            t.prof_embd_ms, t.prof_wave_b_gpu_ms, t.prof_pf_reduce_ms, t.prof_pf_sync_ms);
     }
 }
 

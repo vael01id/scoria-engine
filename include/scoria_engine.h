@@ -72,6 +72,10 @@ typedef struct {
     double   prof_moe_io_ms;
     double   prof_lm_head_ms;
     double   prof_mtp_ms;
+    double   prof_embd_ms;
+    double   prof_wave_b_gpu_ms;
+    double   prof_pf_reduce_ms;
+    double   prof_pf_sync_ms;
 } sc_engine_telemetry_t;
 
 typedef struct sc_engine            sc_engine_t;
