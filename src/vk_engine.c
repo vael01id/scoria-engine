@@ -26,7 +26,7 @@
 /* ---- Constants & Push Constant Structs (1:1 with shaders/*.glsl) ---- */
 
 #define SC_MAX_BATCH_GPU        4U
-#define SC_PREFILL_MAX_P        64U
+#define SC_PREFILL_MAX_P        128U
 #define SC_MAX_RES_SLABS        6U
 #define SC_MAX_KV_SLABS         4U
 #define SC_RES_SLAB_LIMIT       (1300ULL * 1024ULL * 1024ULL) /* <= 1.27 GiB (< 1.75 GiB) */
@@ -2166,9 +2166,9 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         set_err(err_buf, err_cap, "rb_slab alloc failed");
         return -6;
     }
-    sc_vk_slab_suballoc(&eng->rb_slab, 4096ULL, 64, NULL, &eng->rb_router_ids_bda, &p_tmp); eng->rb_router_ids = (uint32_t *)p_tmp;
-    sc_vk_slab_suballoc(&eng->rb_slab, 4096ULL, 64, NULL, &eng->rb_router_w_bda, &p_tmp);   eng->rb_router_w   = (float *)p_tmp;
-    sc_vk_slab_suballoc(&eng->rb_slab, 256ULL,  64, NULL, &eng->rb_shexp_gate_bda, &p_tmp); eng->rb_shexp_gate = (float *)p_tmp;
+    sc_vk_slab_suballoc(&eng->rb_slab, 8192ULL, 64, NULL, &eng->rb_router_ids_bda, &p_tmp); eng->rb_router_ids = (uint32_t *)p_tmp;
+    sc_vk_slab_suballoc(&eng->rb_slab, 8192ULL, 64, NULL, &eng->rb_router_w_bda, &p_tmp);   eng->rb_router_w   = (float *)p_tmp;
+    sc_vk_slab_suballoc(&eng->rb_slab, 1024ULL, 64, NULL, &eng->rb_shexp_gate_bda, &p_tmp); eng->rb_shexp_gate = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_g_bda, &p_tmp);   eng->rb_shexp_g    = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_u_bda, &p_tmp);   eng->rb_shexp_u    = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_k_cur_bda, &p_tmp);     eng->rb_k_cur      = (float *)p_tmp;
@@ -4674,66 +4674,111 @@ static int forward_prefill_chunk_gpu(
         const int  sh_ec        = shexp_fused_ec(L);
         const bool shexp_fused  = (sh_ec >= 0);
 
-        /* Optional PLE pass (Layer 1 only): process in M=4 sub-batches reusing SC_STAGING_PLE_SLOT */
+        /* Optional PLE pass (Layer 1 only): P2 Double-Buffered Batched IoRing + Multi-Sub GPU CB */
         if (L->has_ple && ple_rows) {
             double t_ple = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-            for (uint32_t sub = 0U; sub < P; sub += SC_MAX_BATCH_GPU) {
-                uint32_t sm = P - sub;
-                if (sm > SC_MAX_BATCH_GPU) sm = SC_MAX_BATCH_GPU;
-                uint32_t ple_offs[SC_MAX_BATCH_GPU * SC_PLE_N_HEADS];
-                for (uint32_t m = 0U; m < sm; ++m) {
-                    for (uint32_t h = 0U; h < ple_nh; ++h) {
-                        sc_slice_loc_t loc = sc_gguf_ple_row_loc(eng->gguf, ple_rows[(sub + m) * ple_nh + h]);
-                        ple_offs[m * ple_nh + h] = (m * ple_nh + h) * SC_IO_PLE_SLOT_BYTES + loc.head_pad;
-                    }
-                }
-                uint64_t ptag = ++eng->io_tag_seq;
-                if (sc_io_submit_ple_rows(eng->io, eng->gguf, &ple_rows[sub * ple_nh], sm * ple_nh,
-                                          staging_slot_ptr(eng, SC_STAGING_PLE_SLOT),
-                                          SC_STAGING_PLE_SLOT, ptag) != SC_IO_OK ||
-                    sc_io_flush(eng->io) != SC_IO_OK) { rc = -10; break; }
+            uint32_t ple_blk = (ple_nh > 0U) ? ((256U / ple_nh) & ~3U) : SC_MAX_BATCH_GPU;
+            if (ple_blk < SC_MAX_BATCH_GPU) ple_blk = SC_MAX_BATCH_GPU;
+            if (ple_blk > 16U) ple_blk = 16U;
+            const uint32_t ple_slot[2] = { SC_STAGING_PLE_SLOT, 0U };
+            uint32_t pb_sub[2] = { 0U, 0U }, pb_cnt[2] = { 0U, 0U };
+            uint64_t pb_gpu[2] = { 0ULL, 0ULL };
+            uint32_t next_sub  = 0U;
+
+#define PLE_SUBMIT_BANK(B) do { \
+    if (pb_gpu[(B)] != 0ULL) { comp_wait(eng, pb_gpu[(B)]); pb_gpu[(B)] = 0ULL; } \
+    uint32_t _cnt = P - next_sub; \
+    if (_cnt > ple_blk) _cnt = ple_blk; \
+    pb_sub[(B)] = next_sub; \
+    pb_cnt[(B)] = _cnt; \
+    if (_cnt > 0U) { \
+        uint64_t _ptag = ++eng->io_tag_seq; \
+        if (sc_io_submit_ple_rows(eng->io, eng->gguf, &ple_rows[next_sub * ple_nh], _cnt * ple_nh, \
+                                  staging_slot_ptr(eng, ple_slot[(B)]), ple_slot[(B)], _ptag) != SC_IO_OK || \
+            sc_io_flush(eng->io) != SC_IO_OK) { rc = -10; } \
+        next_sub += _cnt; \
+    } \
+} while (0)
+
+            PLE_SUBMIT_BANK(0);
+            int cur_pb = 0;
+            bool first_pb = true;
+            while (rc == 0 && pb_cnt[cur_pb] > 0U) {
                 uint64_t got_tag = 0ULL;
                 int32_t  got_st  = 0;
                 if (sc_io_poll_completions_ex(eng->io, &got_tag, &got_st, 1U, 1U, INFINITE) <= 0 ||
                     got_st != SC_IO_OK) { rc = -10; break; }
 
-                memcpy(eng->bar_ctrl_ptr, ple_offs, (size_t)(sm * ple_nh) * sizeof(uint32_t));
-                VkDeviceAddress res_sub = eng->bda_pf_res_hc + (uint64_t)sub * hc_dim * 4ULL;
+                int nxt_pb = 1 - cur_pb;
+                if (next_sub < P) {
+                    PLE_SUBMIT_BANK(nxt_pb);
+                    if (rc != 0) break;
+                } else {
+                    pb_cnt[nxt_pb] = 0U;
+                }
+
+                const uint32_t bsub = pb_sub[cur_pb];
+                const uint32_t bcnt = pb_cnt[cur_pb];
+                uint32_t *ctrl_dst  = (uint32_t *)(eng->bar_ctrl_ptr + (size_t)cur_pb * 2048U);
+                for (uint32_t k = 0U; k < bcnt; k += SC_MAX_BATCH_GPU) {
+                    uint32_t sm = bcnt - k;
+                    if (sm > SC_MAX_BATCH_GPU) sm = SC_MAX_BATCH_GPU;
+                    for (uint32_t m = 0U; m < sm; ++m) {
+                        for (uint32_t h = 0U; h < ple_nh; ++h) {
+                            sc_slice_loc_t loc = sc_gguf_ple_row_loc(eng->gguf, ple_rows[(bsub + k + m) * ple_nh + h]);
+                            ctrl_dst[(k + m) * ple_nh + h] = (m * ple_nh + h) * SC_IO_PLE_SLOT_BYTES + loc.head_pad;
+                        }
+                    }
+                }
+
                 cmd = comp_begin(eng);
                 cmd_barrier_host_to_gpu(cmd);
-                pc_ple_t p0 = {
-                    .a_bda = staging_slot_bda(eng, SC_STAGING_PLE_SLOT),
-                    .b_bda = eng->bda_ple_emb, .c_bda = eng->bar_ctrl_bda,
-                    .M = sm, .mode = 0U, .eps = hp->rms_eps, .D = D
-                };
-                sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p0, SC_PLE_N_HEADS, sm, 1U);
-                sc_vk_cmd_barrier_compute(cmd);
-                VkDeviceAddress ple_q8 = 0ULL;
-                if (mat_needs_q8_1(L->ple_key.type) || mat_needs_q8_1(L->ple_value.type)) {
-                    cmd_quant_q8_1(eng, cmd, eng->bda_ple_emb, eng->bda_tmp_q8, L->ple_key.ne0, sm);
+                if (!first_pb) sc_vk_cmd_barrier_compute(cmd);
+                first_pb = false;
+                for (uint32_t k = 0U; k < bcnt; k += SC_MAX_BATCH_GPU) {
+                    uint32_t sm = bcnt - k;
+                    if (sm > SC_MAX_BATCH_GPU) sm = SC_MAX_BATCH_GPU;
+                    if (k > 0U) sc_vk_cmd_barrier_compute(cmd);
+                    VkDeviceAddress st_sub   = staging_slot_bda(eng, ple_slot[cur_pb]) + (uint64_t)k * ple_nh * SC_IO_PLE_SLOT_BYTES;
+                    VkDeviceAddress ctrl_sub = eng->bar_ctrl_bda + (uint64_t)cur_pb * 2048ULL + (uint64_t)k * ple_nh * 4ULL;
+                    VkDeviceAddress res_sub  = eng->bda_pf_res_hc + (uint64_t)(bsub + k) * hc_dim * 4ULL;
+                    pc_ple_t p0 = {
+                        .a_bda = st_sub, .b_bda = eng->bda_ple_emb, .c_bda = ctrl_sub,
+                        .M = sm, .mode = 0U, .eps = hp->rms_eps, .D = D
+                    };
+                    sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p0, SC_PLE_N_HEADS, sm, 1U);
                     sc_vk_cmd_barrier_compute(cmd);
-                    ple_q8 = eng->bda_tmp_q8;
+                    VkDeviceAddress ple_q8 = 0ULL;
+                    if (mat_needs_q8_1(L->ple_key.type) || mat_needs_q8_1(L->ple_value.type)) {
+                        cmd_quant_q8_1(eng, cmd, eng->bda_ple_emb, eng->bda_tmp_q8, L->ple_key.ne0, sm);
+                        sc_vk_cmd_barrier_compute(cmd);
+                        ple_q8 = eng->bda_tmp_q8;
+                    }
+                    cmd_matvec(eng, cmd, &L->ple_key,   eng->bda_ple_emb, ple_q8, eng->bda_b0, sm, 0U, 1.0f);
+                    cmd_matvec(eng, cmd, &L->ple_value, eng->bda_ple_emb, ple_q8, eng->bda_b1, sm, 0U, 1.0f);
+                    sc_vk_cmd_barrier_compute(cmd);
+                    pc_ple_t p1 = {
+                        .a_bda = eng->bda_b0, .b_bda = eng->bda_b1, .c_bda = res_sub,
+                        .d_bda = L->ple_norm_key, .e_bda = L->ple_norm_query, .f_bda = L->ple_norm_conv,
+                        .g_bda = eng->bda_b2, .h_bda = eng->bda_b3,
+                        .M = sm, .mode = 1U, .eps = hp->rms_eps, .D = D
+                    };
+                    sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p1, hc, sm, 1U);
+                    sc_vk_cmd_barrier_compute(cmd);
+                    pc_ple_t p2 = {
+                        .a_bda = eng->bda_b3, .b_bda = eng->ple_hist_bda, .c_bda = L->ple_conv1d,
+                        .d_bda = res_sub, .e_bda = eng->bda_b2, .f_bda = res_sub,
+                        .M = sm, .mode = 2U, .eps = hp->rms_eps, .D = D
+                    };
+                    sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p2, (hc * D + 127U) / 128U, 1U, 1U);
+                    sc_vk_cmd_barrier_compute(cmd);
                 }
-                cmd_matvec(eng, cmd, &L->ple_key,   eng->bda_ple_emb, ple_q8, eng->bda_b0, sm, 0U, 1.0f);
-                cmd_matvec(eng, cmd, &L->ple_value, eng->bda_ple_emb, ple_q8, eng->bda_b1, sm, 0U, 1.0f);
-                sc_vk_cmd_barrier_compute(cmd);
-                pc_ple_t p1 = {
-                    .a_bda = eng->bda_b0, .b_bda = eng->bda_b1, .c_bda = res_sub,
-                    .d_bda = L->ple_norm_key, .e_bda = L->ple_norm_query, .f_bda = L->ple_norm_conv,
-                    .g_bda = eng->bda_b2, .h_bda = eng->bda_b3,
-                    .M = sm, .mode = 1U, .eps = hp->rms_eps, .D = D
-                };
-                sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p1, hc, sm, 1U);
-                sc_vk_cmd_barrier_compute(cmd);
-                pc_ple_t p2 = {
-                    .a_bda = eng->bda_b3, .b_bda = eng->ple_hist_bda, .c_bda = L->ple_conv1d,
-                    .d_bda = res_sub, .e_bda = eng->bda_b2, .f_bda = res_sub,
-                    .M = sm, .mode = 2U, .eps = hp->rms_eps, .D = D
-                };
-                sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p2, (hc * D + 127U) / 128U, 1U, 1U);
-                sc_vk_cmd_barrier_compute(cmd);
-                uint64_t vp = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
-                comp_wait(eng, vp);
+                pb_gpu[cur_pb] = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                cur_pb = nxt_pb;
+            }
+#undef PLE_SUBMIT_BANK
+            for (int b = 0; b < 2; ++b) {
+                if (pb_gpu[b] != 0ULL) comp_wait(eng, pb_gpu[b]);
             }
             if (eng->cfg.enable_profile) eng->prof_ple_ms += now_ms(eng) - t_ple;
             if (rc != 0) break;
@@ -4794,7 +4839,7 @@ static int forward_prefill_chunk_gpu(
                 const uint32_t n_hkv = hp->n_heads_kv;
                 const uint32_t hdim  = hp->key_length;
                 const uint32_t kpool = (uint32_t)hp->compress_ratios[il];
-                const uint64_t qoff  = 4096ULL + (uint64_t)sb * 256ULL;
+                const uint64_t qoff  = 8192ULL + (uint64_t)sb * 256ULL;
                 uint8_t       *qptr  = eng->bar_pf_ctrl_ptr + qoff;
                 VkDeviceAddress qbda = eng->bar_pf_ctrl_bda + qoff;
 
