@@ -17,7 +17,6 @@ echo [Scoria] Starting OpenAI server on http://127.0.0.1:%PORT%/v1 (ctx=%CTX%, c
   --prefix-cache-slots %PREFIX_SLOTS% ^
   --max-cache-mib %MAX_CACHE_MIB% ^
   -n %MAX_TOK% ^
-  --no-think ^
   --backbone-hybrid-q4 ^
   --mtp 1 ^
   --prompt-lookup ^
