@@ -26,6 +26,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U32Vec4Buf 
     uvec4 d[];
 };
 
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U32Vec2Buf {
+    uvec2 d[];
+};
+
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16Buf {
     float16_t d[];
 };

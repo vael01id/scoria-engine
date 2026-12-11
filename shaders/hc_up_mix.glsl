@@ -9,6 +9,7 @@
  * Dispatch: gx = D / 32 (64 WGs for D=2048), gy = 1, gz = 1. Wave32 required.
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 2) const uint MAX_M = 4u;
 
 layout(push_constant) uniform Push {
     uint64_t lo_bda;      /* F32 [M, lo_stride] (0..255 = hc_down, 256..259 = inject) */
@@ -84,7 +85,7 @@ void main() {
         g0 += subgroupShuffleXor(g0, 4u);
 
         float g1 = 0.0, g2 = 0.0, g3 = 0.0;
-        if (pc.M > 1u) {
+        if (MAX_M > 1u && pc.M > 1u) {
             int i1 = dotPacked4x8EXT(int(q0.x), int(s_lo[1][sb].qs[0])) + dotPacked4x8EXT(int(q0.y), int(s_lo[1][sb].qs[1]))
                    + dotPacked4x8EXT(int(q0.z), int(s_lo[1][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[1][sb].qs[3]))
                    + dotPacked4x8EXT(int(q1.x), int(s_lo[1][sb].qs[4])) + dotPacked4x8EXT(int(q1.y), int(s_lo[1][sb].qs[5]))
@@ -94,7 +95,7 @@ void main() {
             g1 += subgroupShuffleXor(g1, 2u);
             g1 += subgroupShuffleXor(g1, 4u);
         }
-        if (pc.M > 2u) {
+        if (MAX_M > 2u && pc.M > 2u) {
             int i2 = dotPacked4x8EXT(int(q0.x), int(s_lo[2][sb].qs[0])) + dotPacked4x8EXT(int(q0.y), int(s_lo[2][sb].qs[1]))
                    + dotPacked4x8EXT(int(q0.z), int(s_lo[2][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[2][sb].qs[3]))
                    + dotPacked4x8EXT(int(q1.x), int(s_lo[2][sb].qs[4])) + dotPacked4x8EXT(int(q1.y), int(s_lo[2][sb].qs[5]))
@@ -104,7 +105,7 @@ void main() {
             g2 += subgroupShuffleXor(g2, 2u);
             g2 += subgroupShuffleXor(g2, 4u);
         }
-        if (pc.M > 3u) {
+        if (MAX_M > 3u && pc.M > 3u) {
             int i3 = dotPacked4x8EXT(int(q0.x), int(s_lo[3][sb].qs[0])) + dotPacked4x8EXT(int(q0.y), int(s_lo[3][sb].qs[1]))
                    + dotPacked4x8EXT(int(q0.z), int(s_lo[3][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[3][sb].qs[3]))
                    + dotPacked4x8EXT(int(q1.x), int(s_lo[3][sb].qs[4])) + dotPacked4x8EXT(int(q1.y), int(s_lo[3][sb].qs[5]))
@@ -117,18 +118,18 @@ void main() {
 
         if (sb == 0u) {
             acc0 += XN.d[(0u * pc.hc + s) * pc.D + col] * sc_sigmoid(g0);
-            if (pc.M > 1u) acc1 += XN.d[(1u * pc.hc + s) * pc.D + col] * sc_sigmoid(g1);
-            if (pc.M > 2u) acc2 += XN.d[(2u * pc.hc + s) * pc.D + col] * sc_sigmoid(g2);
-            if (pc.M > 3u) acc3 += XN.d[(3u * pc.hc + s) * pc.D + col] * sc_sigmoid(g3);
+            if (MAX_M > 1u && pc.M > 1u) acc1 += XN.d[(1u * pc.hc + s) * pc.D + col] * sc_sigmoid(g1);
+            if (MAX_M > 2u && pc.M > 2u) acc2 += XN.d[(2u * pc.hc + s) * pc.D + col] * sc_sigmoid(g2);
+            if (MAX_M > 3u && pc.M > 3u) acc3 += XN.d[(3u * pc.hc + s) * pc.D + col] * sc_sigmoid(g3);
         }
     }
 
     float inv_hc = 1.0 / float(pc.hc);
     if (sb == 0u) {
         s_out[0][elem] = acc0 * inv_hc;
-        if (pc.M > 1u) s_out[1][elem] = acc1 * inv_hc;
-        if (pc.M > 2u) s_out[2][elem] = acc2 * inv_hc;
-        if (pc.M > 3u) s_out[3][elem] = acc3 * inv_hc;
+        if (MAX_M > 1u && pc.M > 1u) s_out[1][elem] = acc1 * inv_hc;
+        if (MAX_M > 2u && pc.M > 2u) s_out[2][elem] = acc2 * inv_hc;
+        if (MAX_M > 3u && pc.M > 3u) s_out[3][elem] = acc3 * inv_hc;
     }
     barrier();
 

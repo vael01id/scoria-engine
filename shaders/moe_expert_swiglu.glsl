@@ -15,6 +15,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint EXP_CLASS = 0u;
 layout(constant_id = 1) const uint STAGE     = 2u;
+layout(constant_id = 2) const uint MAX_M     = 4u;
 
 struct ExpDesc {
     uint64_t gate_bda;
@@ -52,16 +53,18 @@ layout(push_constant) uniform Push {
     float    rw3;
 } pc;
 
-/* LDS for STAGE == 2 */
+/* LDS for STAGE == 2 & IQ4NL LUT (EXP_CLASS == 0) */
 shared float     s_h[4][512];
 shared BlockQ8_1 s_hq[4][16];
+shared int       s_iq4[16];
 
 void dot_q4k_m4(
     uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
     BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
     inout float a0, inout float a1, inout float a2, inout float a3
 ) {
-    BlockQ4_KBuf W = BlockQ4_KBuf(w_bda);
+    BlockQ4_KBuf W  = BlockQ4_KBuf(w_bda);
+    U32Vec4Buf   W4 = U32Vec4Buf(w_bda);
     uint blk = row * n_blk + (sb >> 3u);
     uint is  = sb & 7u;
     float dw   = float(W.b[blk].d);
@@ -70,29 +73,36 @@ void dot_q4k_m4(
     sc_get_scale_min_k4(is, W.b[blk].scales, sc, mn);
     float ds = dw * float(sc);
     float ms = dmin * float(mn);
-    uint qbase = (is >> 1u) * 8u;
-    uint nsh   = (is & 1u) * 4u;
+    uint nsh    = (is & 1u) * 4u;
+    uint q4_idx = blk * 9u + 1u + (is & 6u);
 
-    uint wq[8];
-    for (uint u = 0u; u < 8u; ++u) {
-        wq[u] = (W.b[blk].qs[qbase + u] >> nsh) & 0x0F0F0F0Fu;
-    }
-    int d0 = 0;
-    for (uint u = 0u; u < 8u; ++u) d0 += dotPacked4x8EXT(int(wq[u]), int(x0.qs[u]));
+    uvec4 r0 = (W4.d[q4_idx]      >> nsh) & uvec4(0x0F0F0F0Fu);
+    uvec4 r1 = (W4.d[q4_idx + 1u] >> nsh) & uvec4(0x0F0F0F0Fu);
+
+    int d0 = dotPacked4x8EXT(int(r0.x), int(x0.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x0.qs[1]))
+           + dotPacked4x8EXT(int(r0.z), int(x0.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x0.qs[3]))
+           + dotPacked4x8EXT(int(r1.x), int(x0.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x0.qs[5]))
+           + dotPacked4x8EXT(int(r1.z), int(x0.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x0.qs[7]));
     a0 += ds * float(x0.d) * float(d0) - ms * float(x0.s);
-    if (M > 1u) {
-        int d1 = 0;
-        for (uint u = 0u; u < 8u; ++u) d1 += dotPacked4x8EXT(int(wq[u]), int(x1.qs[u]));
+    if (MAX_M > 1u && M > 1u) {
+        int d1 = dotPacked4x8EXT(int(r0.x), int(x1.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x1.qs[1]))
+               + dotPacked4x8EXT(int(r0.z), int(x1.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x1.qs[3]))
+               + dotPacked4x8EXT(int(r1.x), int(x1.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x1.qs[5]))
+               + dotPacked4x8EXT(int(r1.z), int(x1.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x1.qs[7]));
         a1 += ds * float(x1.d) * float(d1) - ms * float(x1.s);
     }
-    if (M > 2u) {
-        int d2 = 0;
-        for (uint u = 0u; u < 8u; ++u) d2 += dotPacked4x8EXT(int(wq[u]), int(x2.qs[u]));
+    if (MAX_M > 2u && M > 2u) {
+        int d2 = dotPacked4x8EXT(int(r0.x), int(x2.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x2.qs[1]))
+               + dotPacked4x8EXT(int(r0.z), int(x2.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x2.qs[3]))
+               + dotPacked4x8EXT(int(r1.x), int(x2.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x2.qs[5]))
+               + dotPacked4x8EXT(int(r1.z), int(x2.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x2.qs[7]));
         a2 += ds * float(x2.d) * float(d2) - ms * float(x2.s);
     }
-    if (M > 3u) {
-        int d3 = 0;
-        for (uint u = 0u; u < 8u; ++u) d3 += dotPacked4x8EXT(int(wq[u]), int(x3.qs[u]));
+    if (MAX_M > 3u && M > 3u) {
+        int d3 = dotPacked4x8EXT(int(r0.x), int(x3.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x3.qs[1]))
+               + dotPacked4x8EXT(int(r0.z), int(x3.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x3.qs[3]))
+               + dotPacked4x8EXT(int(r1.x), int(x3.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x3.qs[5]))
+               + dotPacked4x8EXT(int(r1.z), int(x3.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x3.qs[7]));
         a3 += ds * float(x3.d) * float(d3) - ms * float(x3.s);
     }
 }
@@ -103,7 +113,8 @@ void dot_gate_up_m4(
     inout float a0, inout float a1, inout float a2, inout float a3
 ) {
     if (EXP_CLASS == 0u) {
-        BlockIQ4_XSBuf W = BlockIQ4_XSBuf(w_bda);
+        BlockIQ4_XSBuf W  = BlockIQ4_XSBuf(w_bda);
+        U32Vec2Buf     W2 = U32Vec2Buf(w_bda);
         uint blk = row * n_blk + (sb >> 3u);
         uint ib  = sb & 7u;
         float dw = float(W.b[blk].d);
@@ -111,21 +122,24 @@ void dot_gate_up_m4(
                  | (((uint(W.b[blk].scales_h) >> (2u * ib)) & 3u) << 4u);
         float dl = dw * float(int(ls) - 32);
 
+        uint q2_idx = blk * 17u + 1u + ib * 2u;
+        uvec2 p0 = W2.d[q2_idx];
+        uvec2 p1 = W2.d[q2_idx + 1u];
+        uint qws[4] = uint[4](p0.x, p0.y, p1.x, p1.y);
         uint w_lo[4], w_hi[4];
-        uint qbase = ib * 4u;
         for (uint u = 0u; u < 4u; ++u) {
-            uint qw = W.b[blk].qs[qbase + u];
+            uint qw = qws[u];
             w_lo[u] = sc_pack_i8x4(
-                KVALUES_IQ4NL[(qw)        & 0xFu],
-                KVALUES_IQ4NL[(qw >> 8u)  & 0xFu],
-                KVALUES_IQ4NL[(qw >> 16u) & 0xFu],
-                KVALUES_IQ4NL[(qw >> 24u) & 0xFu]
+                s_iq4[(qw)        & 0xFu],
+                s_iq4[(qw >> 8u)  & 0xFu],
+                s_iq4[(qw >> 16u) & 0xFu],
+                s_iq4[(qw >> 24u) & 0xFu]
             );
             w_hi[u] = sc_pack_i8x4(
-                KVALUES_IQ4NL[(qw >> 4u)  & 0xFu],
-                KVALUES_IQ4NL[(qw >> 12u) & 0xFu],
-                KVALUES_IQ4NL[(qw >> 20u) & 0xFu],
-                KVALUES_IQ4NL[(qw >> 28u) & 0xFu]
+                s_iq4[(qw >> 4u)  & 0xFu],
+                s_iq4[(qw >> 12u) & 0xFu],
+                s_iq4[(qw >> 20u) & 0xFu],
+                s_iq4[(qw >> 28u) & 0xFu]
             );
         }
         int d0 = 0;
@@ -134,7 +148,7 @@ void dot_gate_up_m4(
             d0 += dotPacked4x8EXT(int(w_hi[u]), int(x0.qs[4u + u]));
         }
         a0 += dl * float(x0.d) * float(d0);
-        if (M > 1u) {
+        if (MAX_M > 1u && M > 1u) {
             int d1 = 0;
             for (uint u = 0u; u < 4u; ++u) {
                 d1 += dotPacked4x8EXT(int(w_lo[u]), int(x1.qs[u]));
@@ -142,7 +156,7 @@ void dot_gate_up_m4(
             }
             a1 += dl * float(x1.d) * float(d1);
         }
-        if (M > 2u) {
+        if (MAX_M > 2u && M > 2u) {
             int d2 = 0;
             for (uint u = 0u; u < 4u; ++u) {
                 d2 += dotPacked4x8EXT(int(w_lo[u]), int(x2.qs[u]));
@@ -150,7 +164,7 @@ void dot_gate_up_m4(
             }
             a2 += dl * float(x2.d) * float(d2);
         }
-        if (M > 3u) {
+        if (MAX_M > 3u && M > 3u) {
             int d3 = 0;
             for (uint u = 0u; u < 4u; ++u) {
                 d3 += dotPacked4x8EXT(int(w_lo[u]), int(x3.qs[u]));
@@ -159,7 +173,8 @@ void dot_gate_up_m4(
             a3 += dl * float(x3.d) * float(d3);
         }
     } else if (EXP_CLASS == 1u) {
-        BlockQ5_KBuf W = BlockQ5_KBuf(w_bda);
+        BlockQ5_KBuf W  = BlockQ5_KBuf(w_bda);
+        U32Vec4Buf   W4 = U32Vec4Buf(w_bda);
         uint blk = row * n_blk + (sb >> 3u);
         uint is  = sb & 7u;
         float dw   = float(W.b[blk].d);
@@ -168,31 +183,37 @@ void dot_gate_up_m4(
         sc_get_scale_min_k4(is, W.b[blk].scales, sc, mn);
         float ds = dw * float(sc);
         float ms = dmin * float(mn);
-        uint qbase = (is >> 1u) * 8u;
-        uint nsh   = (is & 1u) * 4u;
+        uint nsh    = (is & 1u) * 4u;
+        uint h4_idx = blk * 11u + 1u;
+        uint q4_idx = blk * 11u + 3u + (is & 6u);
 
-        uint wq[8];
-        for (uint u = 0u; u < 8u; ++u) {
-            uint ql = (W.b[blk].qs[qbase + u] >> nsh) & 0x0F0F0F0Fu;
-            uint qh = ((W.b[blk].qh[u] >> is) & 0x01010101u) << 4u;
-            wq[u]   = ql | qh;
-        }
-        int d0 = 0;
-        for (uint u = 0u; u < 8u; ++u) d0 += dotPacked4x8EXT(int(wq[u]), int(x0.qs[u]));
+        uvec4 r0 = ((W4.d[q4_idx]      >> nsh) & uvec4(0x0F0F0F0Fu)) | (((W4.d[h4_idx]      >> is) & uvec4(0x01010101u)) << 4u);
+        uvec4 r1 = ((W4.d[q4_idx + 1u] >> nsh) & uvec4(0x0F0F0F0Fu)) | (((W4.d[h4_idx + 1u] >> is) & uvec4(0x01010101u)) << 4u);
+
+        int d0 = dotPacked4x8EXT(int(r0.x), int(x0.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x0.qs[1]))
+               + dotPacked4x8EXT(int(r0.z), int(x0.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x0.qs[3]))
+               + dotPacked4x8EXT(int(r1.x), int(x0.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x0.qs[5]))
+               + dotPacked4x8EXT(int(r1.z), int(x0.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x0.qs[7]));
         a0 += ds * float(x0.d) * float(d0) - ms * float(x0.s);
-        if (M > 1u) {
-            int d1 = 0;
-            for (uint u = 0u; u < 8u; ++u) d1 += dotPacked4x8EXT(int(wq[u]), int(x1.qs[u]));
+        if (MAX_M > 1u && M > 1u) {
+            int d1 = dotPacked4x8EXT(int(r0.x), int(x1.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x1.qs[1]))
+                   + dotPacked4x8EXT(int(r0.z), int(x1.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x1.qs[3]))
+                   + dotPacked4x8EXT(int(r1.x), int(x1.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x1.qs[5]))
+                   + dotPacked4x8EXT(int(r1.z), int(x1.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x1.qs[7]));
             a1 += ds * float(x1.d) * float(d1) - ms * float(x1.s);
         }
-        if (M > 2u) {
-            int d2 = 0;
-            for (uint u = 0u; u < 8u; ++u) d2 += dotPacked4x8EXT(int(wq[u]), int(x2.qs[u]));
+        if (MAX_M > 2u && M > 2u) {
+            int d2 = dotPacked4x8EXT(int(r0.x), int(x2.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x2.qs[1]))
+                   + dotPacked4x8EXT(int(r0.z), int(x2.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x2.qs[3]))
+                   + dotPacked4x8EXT(int(r1.x), int(x2.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x2.qs[5]))
+                   + dotPacked4x8EXT(int(r1.z), int(x2.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x2.qs[7]));
             a2 += ds * float(x2.d) * float(d2) - ms * float(x2.s);
         }
-        if (M > 3u) {
-            int d3 = 0;
-            for (uint u = 0u; u < 8u; ++u) d3 += dotPacked4x8EXT(int(wq[u]), int(x3.qs[u]));
+        if (MAX_M > 3u && M > 3u) {
+            int d3 = dotPacked4x8EXT(int(r0.x), int(x3.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x3.qs[1]))
+                   + dotPacked4x8EXT(int(r0.z), int(x3.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x3.qs[3]))
+                   + dotPacked4x8EXT(int(r1.x), int(x3.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x3.qs[5]))
+                   + dotPacked4x8EXT(int(r1.z), int(x3.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x3.qs[7]));
             a3 += ds * float(x3.d) * float(d3) - ms * float(x3.s);
         }
     } else if (EXP_CLASS == 3u) {
@@ -208,17 +229,17 @@ void dot_gate_up_m4(
         int d0 = 0;
         for (uint u = 0u; u < 8u; ++u) d0 += dotPacked4x8EXT(int(wq[u]), int(x0.qs[u]));
         a0 += dw * float(x0.d) * float(d0);
-        if (M > 1u) {
+        if (MAX_M > 1u && M > 1u) {
             int d1 = 0;
             for (uint u = 0u; u < 8u; ++u) d1 += dotPacked4x8EXT(int(wq[u]), int(x1.qs[u]));
             a1 += dw * float(x1.d) * float(d1);
         }
-        if (M > 2u) {
+        if (MAX_M > 2u && M > 2u) {
             int d2 = 0;
             for (uint u = 0u; u < 8u; ++u) d2 += dotPacked4x8EXT(int(wq[u]), int(x2.qs[u]));
             a2 += dw * float(x2.d) * float(d2);
         }
-        if (M > 3u) {
+        if (MAX_M > 3u && M > 3u) {
             int d3 = 0;
             for (uint u = 0u; u < 8u; ++u) d3 += dotPacked4x8EXT(int(wq[u]), int(x3.qs[u]));
             a3 += dw * float(x3.d) * float(d3);
@@ -244,6 +265,11 @@ void main() {
     uint sg_id  = gl_SubgroupID;
     uint num_sg = gl_NumSubgroups;
     uint sg_sz  = gl_SubgroupSize;
+
+    if (EXP_CLASS == 0u && STAGE != 1u) {
+        if (gl_LocalInvocationID.x < 16u) s_iq4[gl_LocalInvocationID.x] = KVALUES_IQ4NL[gl_LocalInvocationID.x];
+        barrier();
+    }
 
     uint64_t gate_bda, up_bda, down_bda, x_q8_bda, out_bda;
     uint M, accum, tpack;
@@ -294,22 +320,22 @@ void main() {
         for (uint sb = lane; sb < n_sb; sb += sg_sz) {
             BlockQ8_1 x0 = X.b[t0 * n_sb + sb];
             BlockQ8_1 x1, x2, x3;
-            if (M > 1u) x1 = X.b[t1 * n_sb + sb];
-            if (M > 2u) x2 = X.b[t2 * n_sb + sb];
-            if (M > 3u) x3 = X.b[t3 * n_sb + sb];
+            if (MAX_M > 1u && M > 1u) x1 = X.b[t1 * n_sb + sb];
+            if (MAX_M > 2u && M > 2u) x2 = X.b[t2 * n_sb + sb];
+            if (MAX_M > 3u && M > 3u) x3 = X.b[t3 * n_sb + sb];
             dot_gate_up_m4(gate_bda, row, sb, n_blk, M, x0, x1, x2, x3, g0, g1, g2, g3);
             dot_gate_up_m4(up_bda,   row, sb, n_blk, M, x0, x1, x2, x3, u0, u1, u2, u3);
         }
         g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
-        if (M > 1u) { g1 = subgroupAdd(g1); u1 = subgroupAdd(u1); }
-        if (M > 2u) { g2 = subgroupAdd(g2); u2 = subgroupAdd(u2); }
-        if (M > 3u) { g3 = subgroupAdd(g3); u3 = subgroupAdd(u3); }
+        if (MAX_M > 1u && M > 1u) { g1 = subgroupAdd(g1); u1 = subgroupAdd(u1); }
+        if (MAX_M > 2u && M > 2u) { g2 = subgroupAdd(g2); u2 = subgroupAdd(u2); }
+        if (MAX_M > 3u && M > 3u) { g3 = subgroupAdd(g3); u3 = subgroupAdd(u3); }
 
         if (subgroupElect()) {
             O.d[row] = sc_silu(g0) * u0;
-            if (M > 1u) O.d[pc.ff_dim + row]      = sc_silu(g1) * u1;
-            if (M > 2u) O.d[2u * pc.ff_dim + row] = sc_silu(g2) * u2;
-            if (M > 3u) O.d[3u * pc.ff_dim + row] = sc_silu(g3) * u3;
+            if (MAX_M > 1u && M > 1u) O.d[pc.ff_dim + row]      = sc_silu(g1) * u1;
+            if (MAX_M > 2u && M > 2u) O.d[2u * pc.ff_dim + row] = sc_silu(g2) * u2;
+            if (MAX_M > 3u && M > 3u) O.d[3u * pc.ff_dim + row] = sc_silu(g3) * u3;
         }
         return;
     }
@@ -330,9 +356,9 @@ void main() {
             if (row < pc.hidden && sb < n_sb) {
                 BlockQ8_1 x0 = X.b[sb];
                 BlockQ8_1 x1, x2, x3;
-                if (M > 1u) x1 = X.b[n_sb + sb];
-                if (M > 2u) x2 = X.b[2u * n_sb + sb];
-                if (M > 3u) x3 = X.b[3u * n_sb + sb];
+                if (MAX_M > 1u && M > 1u) x1 = X.b[n_sb + sb];
+                if (MAX_M > 2u && M > 2u) x2 = X.b[2u * n_sb + sb];
+                if (MAX_M > 3u && M > 3u) x3 = X.b[3u * n_sb + sb];
                 dot_down_m4(down_bda, row, sb, n_blk, M, x0, x1, x2, x3, d0, d1, d2, d3);
             }
 
@@ -340,19 +366,19 @@ void main() {
             d0 += subgroupShuffleXor(d0, 4u);
             d0 += subgroupShuffleXor(d0, 2u);
             d0 += subgroupShuffleXor(d0, 1u);
-            if (M > 1u) {
+            if (MAX_M > 1u && M > 1u) {
                 d1 += subgroupShuffleXor(d1, 8u);
                 d1 += subgroupShuffleXor(d1, 4u);
                 d1 += subgroupShuffleXor(d1, 2u);
                 d1 += subgroupShuffleXor(d1, 1u);
             }
-            if (M > 2u) {
+            if (MAX_M > 2u && M > 2u) {
                 d2 += subgroupShuffleXor(d2, 8u);
                 d2 += subgroupShuffleXor(d2, 4u);
                 d2 += subgroupShuffleXor(d2, 2u);
                 d2 += subgroupShuffleXor(d2, 1u);
             }
-            if (M > 3u) {
+            if (MAX_M > 3u && M > 3u) {
                 d3 += subgroupShuffleXor(d3, 8u);
                 d3 += subgroupShuffleXor(d3, 4u);
                 d3 += subgroupShuffleXor(d3, 2u);
@@ -362,14 +388,14 @@ void main() {
             if (sb == 0u && row < pc.hidden) {
                 if (accum != 0u) {
                     O.d[row] += d0 * rw0;
-                    if (M > 1u) O.d[pc.hidden + row]      += d1 * rw1;
-                    if (M > 2u) O.d[2u * pc.hidden + row] += d2 * rw2;
-                    if (M > 3u) O.d[3u * pc.hidden + row] += d3 * rw3;
+                    if (MAX_M > 1u && M > 1u) O.d[pc.hidden + row]      += d1 * rw1;
+                    if (MAX_M > 2u && M > 2u) O.d[2u * pc.hidden + row] += d2 * rw2;
+                    if (MAX_M > 3u && M > 3u) O.d[3u * pc.hidden + row] += d3 * rw3;
                 } else {
                     O.d[row] = d0 * rw0;
-                    if (M > 1u) O.d[pc.hidden + row]      = d1 * rw1;
-                    if (M > 2u) O.d[2u * pc.hidden + row] = d2 * rw2;
-                    if (M > 3u) O.d[3u * pc.hidden + row] = d3 * rw3;
+                    if (MAX_M > 1u && M > 1u) O.d[pc.hidden + row]      = d1 * rw1;
+                    if (MAX_M > 2u && M > 2u) O.d[2u * pc.hidden + row] = d2 * rw2;
+                    if (MAX_M > 3u && M > 3u) O.d[3u * pc.hidden + row] = d3 * rw3;
                 }
             }
             return;
@@ -382,27 +408,27 @@ void main() {
         for (uint sb = lane; sb < n_sb; sb += sg_sz) {
             BlockQ8_1 x0 = X.b[sb];
             BlockQ8_1 x1, x2, x3;
-            if (M > 1u) x1 = X.b[n_sb + sb];
-            if (M > 2u) x2 = X.b[2u * n_sb + sb];
-            if (M > 3u) x3 = X.b[3u * n_sb + sb];
+            if (MAX_M > 1u && M > 1u) x1 = X.b[n_sb + sb];
+            if (MAX_M > 2u && M > 2u) x2 = X.b[2u * n_sb + sb];
+            if (MAX_M > 3u && M > 3u) x3 = X.b[3u * n_sb + sb];
             dot_down_m4(down_bda, row, sb, n_blk, M, x0, x1, x2, x3, d0, d1, d2, d3);
         }
         d0 = subgroupAdd(d0);
-        if (M > 1u) d1 = subgroupAdd(d1);
-        if (M > 2u) d2 = subgroupAdd(d2);
-        if (M > 3u) d3 = subgroupAdd(d3);
+        if (MAX_M > 1u && M > 1u) d1 = subgroupAdd(d1);
+        if (MAX_M > 2u && M > 2u) d2 = subgroupAdd(d2);
+        if (MAX_M > 3u && M > 3u) d3 = subgroupAdd(d3);
 
         if (subgroupElect()) {
             if (accum != 0u) {
                 O.d[row] += d0 * rw0;
-                if (M > 1u) O.d[pc.hidden + row]      += d1 * rw1;
-                if (M > 2u) O.d[2u * pc.hidden + row] += d2 * rw2;
-                if (M > 3u) O.d[3u * pc.hidden + row] += d3 * rw3;
+                if (MAX_M > 1u && M > 1u) O.d[pc.hidden + row]      += d1 * rw1;
+                if (MAX_M > 2u && M > 2u) O.d[2u * pc.hidden + row] += d2 * rw2;
+                if (MAX_M > 3u && M > 3u) O.d[3u * pc.hidden + row] += d3 * rw3;
             } else {
                 O.d[row] = d0 * rw0;
-                if (M > 1u) O.d[pc.hidden + row]      = d1 * rw1;
-                if (M > 2u) O.d[2u * pc.hidden + row] = d2 * rw2;
-                if (M > 3u) O.d[3u * pc.hidden + row] = d3 * rw3;
+                if (MAX_M > 1u && M > 1u) O.d[pc.hidden + row]      = d1 * rw1;
+                if (MAX_M > 2u && M > 2u) O.d[2u * pc.hidden + row] = d2 * rw2;
+                if (MAX_M > 3u && M > 3u) O.d[3u * pc.hidden + row] = d3 * rw3;
             }
         }
         return;

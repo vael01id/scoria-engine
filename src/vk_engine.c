@@ -404,10 +404,11 @@ struct sc_engine {
 
     /* Pipelines */
     sc_vk_pipeline_t   p_quant_q8_1;
-    sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_q8_0, p_mv_q4_k, p_mv_q5_k, p_mv_iq4_xs;
+    sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_iq4_xs;
+    sc_vk_pipeline_t   p_mv_q8_0[3], p_mv_q4_k[3], p_mv_q5_k[3]; /* MAX_M = 1, 2, 4 */
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
-    sc_vk_pipeline_t   p_hc_up_mix;
+    sc_vk_pipeline_t   p_hc_up_mix[3];                           /* MAX_M = 1, 2, 4 */
     sc_vk_pipeline_t   p_hc_combine_norm;
     sc_vk_pipeline_t   p_ple;
     sc_vk_pipeline_t   p_deltanet;
@@ -415,7 +416,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_qsa_idx;
     sc_vk_pipeline_t   p_qsa_attn[2];        /* 0=F16, 1=Q8_0 */
     sc_vk_pipeline_t   p_router;
-    sc_vk_pipeline_t   p_moe_swiglu[4][2];   /* [EXP_CLASS 0..3][STAGE 0..1] */
+    sc_vk_pipeline_t   p_moe_swiglu[4][2][3]; /* [EXP_CLASS 0..3][STAGE 0..1][MAX_M 1,2,4] */
     sc_vk_pipeline_t   p_moe_reduce;
     sc_vk_pipeline_t   p_kv_store;
 
@@ -856,13 +857,27 @@ static void cmd_quant_q8_1(const sc_engine_t *eng, VkCommandBuffer cmd,
     sc_vk_cmd_dispatch(cmd, &eng->p_quant_q8_1, &pc, K >> 5U, M, 1U);
 }
 
-static const sc_vk_pipeline_t *matvec_pipe(const sc_engine_t *eng, uint32_t type) {
+static inline uint32_t m_spec_idx(uint32_t M) {
+    return (M <= 1U) ? 0U : ((M <= 2U) ? 1U : 2U);
+}
+
+static inline int shexp_fused_ec(const sc_gpu_layer_t *L) {
+    if (!L || L->ffn_gate_shexp.bda == 0ULL) return -1;
+    uint32_t t = L->ffn_gate_shexp.type;
+    if (L->ffn_up_shexp.type != t || L->ffn_down_shexp.type != t) return -1;
+    if (t == SC_TYPE_Q8_0) return 2;
+    if (t == SC_TYPE_Q4_K) return 3;
+    return -1;
+}
+
+static const sc_vk_pipeline_t *matvec_pipe(const sc_engine_t *eng, uint32_t type, uint32_t M) {
+    uint32_t ms = m_spec_idx(M);
     switch (type) {
         case SC_TYPE_F32:    return &eng->p_mv_f32;
         case SC_TYPE_F16:    return &eng->p_mv_f16;
-        case SC_TYPE_Q8_0:   return &eng->p_mv_q8_0;
-        case SC_TYPE_Q4_K:   return &eng->p_mv_q4_k;
-        case SC_TYPE_Q5_K:   return &eng->p_mv_q5_k;
+        case SC_TYPE_Q8_0:   return &eng->p_mv_q8_0[ms];
+        case SC_TYPE_Q4_K:   return &eng->p_mv_q4_k[ms];
+        case SC_TYPE_Q5_K:   return &eng->p_mv_q5_k[ms];
         case SC_TYPE_IQ4_XS: return &eng->p_mv_iq4_xs;
         default:             return NULL;
     }
@@ -885,7 +900,7 @@ static void cmd_matvec_rows(
     uint32_t            accum,
     float               scale
 ) {
-    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type);
+    const sc_vk_pipeline_t *p = matvec_pipe(eng, mat->type, M);
     VkDeviceAddress x_use = x_f32;
     if (mat_needs_q8_1(mat->type)) {
         if (x_q8 == 0) {
@@ -993,7 +1008,7 @@ static void cmd_hc_mix_ex(
             .M          = M,
             .lo_stride  = down_rows
         };
-        sc_vk_cmd_dispatch(cmd, &eng->p_hc_up_mix, &pum, D >> 5U, 1U, 1U);
+        sc_vk_cmd_dispatch(cmd, &eng->p_hc_up_mix[m_spec_idx(M)], &pum, D >> 5U, 1U, 1U);
         return;
     }
 
@@ -1875,16 +1890,22 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     } \
 } while (0)
 
+    static const uint32_t k_max_m[3] = { 1U, 2U, 4U };
     LOAD_PIPE(eng->p_quant_q8_1,  "quantize_q8_1.spv",  sizeof(pc_quant_q8_1_t),   32U, NULL);
     LOAD_PIPE(eng->p_mv_f32,      "matvec_f32.spv",     sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_mv_f16,      "matvec_f16.spv",     sizeof(pc_matvec_t),       32U, NULL);
-    LOAD_PIPE(eng->p_mv_q8_0,     "matvec_q8_0.spv",    sizeof(pc_matvec_t),       32U, NULL);
-    LOAD_PIPE(eng->p_mv_q4_k,     "matvec_q4_k.spv",    sizeof(pc_matvec_t),       32U, NULL);
-    LOAD_PIPE(eng->p_mv_q5_k,     "matvec_q5_k.spv",    sizeof(pc_matvec_t),       32U, NULL);
+    for (uint32_t ms = 0U; ms < 3U; ++ms) {
+        uint32_t mm = k_max_m[ms];
+        VkSpecializationMapEntry em = { 2, 0, sizeof(uint32_t) };
+        VkSpecializationInfo sim = { 1, &em, sizeof(uint32_t), &mm };
+        LOAD_PIPE(eng->p_mv_q8_0[ms],   "matvec_q8_0.spv", sizeof(pc_matvec_t),    32U, &sim);
+        LOAD_PIPE(eng->p_mv_q4_k[ms],   "matvec_q4_k.spv", sizeof(pc_matvec_t),    32U, &sim);
+        LOAD_PIPE(eng->p_mv_q5_k[ms],   "matvec_q5_k.spv", sizeof(pc_matvec_t),    32U, &sim);
+        LOAD_PIPE(eng->p_hc_up_mix[ms], "hc_up_mix.spv",   sizeof(pc_hc_up_mix_t), 32U, &sim);
+    }
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_rmsnorm_rope,"rmsnorm_rope.spv",   sizeof(pc_rmsnorm_rope_t), 32U, NULL);
     LOAD_PIPE(eng->p_hc,              "hc_mix_combine.spv",  sizeof(pc_hc_t),              32U, NULL);
-    LOAD_PIPE(eng->p_hc_up_mix,       "hc_up_mix.spv",       sizeof(pc_hc_up_mix_t),       32U, NULL);
     LOAD_PIPE(eng->p_hc_combine_norm, "hc_combine_norm.spv", sizeof(pc_hc_combine_norm_t), 32U, NULL);
     LOAD_PIPE(eng->p_ple,         "ple_engram.spv",     sizeof(pc_ple_t),          32U, NULL);
     LOAD_PIPE(eng->p_deltanet,    "deltanet_step.spv",  sizeof(pc_deltanet_t),     32U, NULL);
@@ -1902,13 +1923,16 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
 
     for (uint32_t ec = 0; ec < 4U; ++ec) {
         for (uint32_t stg = 0; stg < 2U; ++stg) {
-            uint32_t vals[2] = { ec, stg };
-            VkSpecializationMapEntry entries[2] = {
-                { 0, 0, sizeof(uint32_t) },
-                { 1, sizeof(uint32_t), sizeof(uint32_t) }
-            };
-            VkSpecializationInfo si = { 2, entries, sizeof(vals), vals };
-            LOAD_PIPE(eng->p_moe_swiglu[ec][stg], "moe_expert_swiglu.spv", sizeof(pc_moe_swiglu_t), 32U, &si);
+            for (uint32_t ms = 0; ms < 3U; ++ms) {
+                uint32_t vals[3] = { ec, stg, k_max_m[ms] };
+                VkSpecializationMapEntry entries[3] = {
+                    { 0, 0, sizeof(uint32_t) },
+                    { 1, sizeof(uint32_t), sizeof(uint32_t) },
+                    { 2, 2U * sizeof(uint32_t), sizeof(uint32_t) }
+                };
+                VkSpecializationInfo si = { 3, entries, sizeof(vals), vals };
+                LOAD_PIPE(eng->p_moe_swiglu[ec][stg][ms], "moe_expert_swiglu.spv", sizeof(pc_moe_swiglu_t), 32U, &si);
+            }
         }
     }
 #undef LOAD_PIPE
@@ -2832,13 +2856,15 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_quant_q8_1);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_f32);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_f16);
-    sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0);
-    sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k);
-    sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k);
+    for (uint32_t ms = 0; ms < 3U; ++ms) {
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q8_0[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q5_k[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
+    }
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc);
-    sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_combine_norm);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_ple);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet);
@@ -2850,7 +2876,8 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_kv_store);
     for (uint32_t c = 0; c < 4U; ++c)
         for (uint32_t s = 0; s < 2U; ++s)
-            sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_swiglu[c][s]);
+            for (uint32_t ms = 0; ms < 3U; ++ms)
+                sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_swiglu[c][s][ms]);
 
     sc_vk_destroy(&eng->vk);
     sc_gguf_free(eng->gguf);
@@ -2927,8 +2954,9 @@ static void cmd_dispatch_expert_batch(
     const uint64_t inter_q8_stride   = (uint64_t)SC_MAX_BATCH_GPU * ((F > 512U ? F : 512U) / 32ULL) * 36ULL;
     const uint64_t exp_slot_stride   = (uint64_t)M * out_tok_stride;
 
-    const sc_vk_pipeline_t *p0 = &eng->p_moe_swiglu[exp_class][0];
-    const sc_vk_pipeline_t *p1 = &eng->p_moe_swiglu[exp_class][1];
+    const uint32_t ms = m_spec_idx(M);
+    const sc_vk_pipeline_t *p0 = &eng->p_moe_swiglu[exp_class][0][ms];
+    const sc_vk_pipeline_t *p1 = &eng->p_moe_swiglu[exp_class][1][ms];
     uint32_t sg0  = p0->subgroup_size ? p0->subgroup_size : 32U;
     uint32_t sg1  = p1->subgroup_size ? p1->subgroup_size : 32U;
     uint32_t rpw0 = 128U / sg0;
@@ -2980,11 +3008,13 @@ static void cmd_dispatch_expert_batch(
     const VkDeviceAddress shexp_inter_bda    = eng->bda_moe_inter    + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_slot_stride;
     const VkDeviceAddress shexp_inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_q8_stride;
     const bool do_shexp = include_shexp && (L->ffn_gate_shexp.bda != 0);
+    const int  sh_ec    = shexp_fused_ec(L);
+    (void)shexp_is_q8;
 
     /* Pass 1: Shared expert + ONE batched Stage 0 dispatch for ALL routed experts! */
     if (do_shexp) {
-        if (shexp_is_q8) {
-            const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[2][0];
+        if (sh_ec >= 0) {
+            const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][ms];
             uint32_t srpw0 = 128U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
             pc_moe_swiglu_t pc = {
                 .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
@@ -3012,7 +3042,7 @@ static void cmd_dispatch_expert_batch(
 
     /* Pass 2: Shared expert quant + ONE batched quant_q8_1 dispatch (mode 2) for ALL routed experts! */
     if (do_shexp) {
-        if (shexp_is_q8) {
+        if (sh_ec >= 0) {
             cmd_quant_q8_1(eng, cmd, shexp_inter_bda, shexp_inter_q8_bda, Fsh, M);
         } else {
             pc_moe_reduce_t pm1 = {
@@ -3034,8 +3064,8 @@ static void cmd_dispatch_expert_batch(
 
     /* Pass 3: Shared expert down + ONE batched Stage 1 dispatch (2 rows/Wave32) for ALL routed experts! */
     if (do_shexp) {
-        if (shexp_is_q8) {
-            const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[2][1];
+        if (sh_ec >= 0) {
+            const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[sh_ec][1][ms];
             uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
             uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (256U / ssg1) : (128U / ssg1);
             pc_moe_swiglu_t pc = {
@@ -4392,8 +4422,8 @@ static void cmd_dispatch_pf_descs(
     const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (F > 512U ? F : 512U) * 4ULL;
     const uint64_t inter_q8_stride   = (uint64_t)SC_MAX_BATCH_GPU * ((F > 512U ? F : 512U) / 32ULL) * 36ULL;
 
-    const sc_vk_pipeline_t *p0 = &eng->p_moe_swiglu[exp_class][0];
-    const sc_vk_pipeline_t *p1 = &eng->p_moe_swiglu[exp_class][1];
+    const sc_vk_pipeline_t *p0 = &eng->p_moe_swiglu[exp_class][0][2];
+    const sc_vk_pipeline_t *p1 = &eng->p_moe_swiglu[exp_class][1][2];
     uint32_t sg0  = p0->subgroup_size ? p0->subgroup_size : 32U;
     uint32_t sg1  = p1->subgroup_size ? p1->subgroup_size : 32U;
     uint32_t rpw0 = 128U / sg0;
@@ -4499,10 +4529,8 @@ static int forward_prefill_chunk_gpu(
         const sc_gpu_layer_t *L = &eng->layers[il];
         const uint32_t cl       = cache_layer_id(eng, il);
         const bool is_recr      = (hp->recurrent_layers[il] != 0U);
-        const bool shexp_is_q8  = (L->ffn_gate_shexp.bda != 0 &&
-                                   L->ffn_gate_shexp.type == SC_TYPE_Q8_0 &&
-                                   L->ffn_up_shexp.type == SC_TYPE_Q8_0 &&
-                                   L->ffn_down_shexp.type == SC_TYPE_Q8_0);
+        const int  sh_ec        = shexp_fused_ec(L);
+        const bool shexp_fused  = (sh_ec >= 0);
 
         /* Optional PLE pass (Layer 1 only): process in M=4 sub-batches reusing SC_STAGING_PLE_SLOT */
         if (L->has_ple && ple_rows) {
@@ -4779,8 +4807,8 @@ static int forward_prefill_chunk_gpu(
             };
             sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt, sm, 1U, 1U);
 
-            /* Hybrid-Q4 shared expert runs inline inside Phase A with zero extra submit! */
-            if (!shexp_is_q8 && L->ffn_gate_shexp.bda != 0ULL) {
+            /* Non-fused shared expert fallback runs inline inside Phase A */
+            if (!shexp_fused && L->ffn_gate_shexp.bda != 0ULL) {
                 const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (hp->moe_ff_dim > 512U ? hp->moe_ff_dim : 512U) * 4ULL;
                 const uint64_t inter_q8_stride   = (uint64_t)SC_MAX_BATCH_GPU * ((hp->moe_ff_dim > 512U ? hp->moe_ff_dim : 512U) / 32ULL) * 36ULL;
                 const VkDeviceAddress shexp_inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_q8_stride;
@@ -4926,20 +4954,21 @@ static int forward_prefill_chunk_gpu(
         }
         uint32_t wa_cnt = desc_used - wa_off;
         uint64_t comp_tail = 0ULL;
-        if (wa_cnt > 0U || (shexp_is_q8 && L->ffn_gate_shexp.bda != 0ULL)) {
+        if (wa_cnt > 0U || shexp_fused) {
             cmd = comp_begin(eng);
-            if (shexp_is_q8 && L->ffn_gate_shexp.bda != 0ULL) {
+            if (shexp_fused) {
                 const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (hp->moe_ff_dim > 512U ? hp->moe_ff_dim : 512U) * 4ULL;
                 const uint64_t inter_q8_stride   = (uint64_t)SC_MAX_BATCH_GPU * ((hp->moe_ff_dim > 512U ? hp->moe_ff_dim : 512U) / 32ULL) * 36ULL;
                 const VkDeviceAddress sh_inter    = eng->bda_moe_inter    + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_slot_stride;
                 const VkDeviceAddress sh_inter_q8 = eng->bda_moe_inter_q8 + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_q8_stride;
-                const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[2][0];
-                const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[2][1];
-                uint32_t srpw0 = 128U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
-                uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
-                uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (256U / ssg1) : (128U / ssg1);
                 for (uint32_t sub = 0U; sub < P; sub += SC_MAX_BATCH_GPU) {
                     uint32_t sm = P - sub; if (sm > SC_MAX_BATCH_GPU) sm = SC_MAX_BATCH_GPU;
+                    uint32_t sms = m_spec_idx(sm);
+                    const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][sms];
+                    const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[sh_ec][1][sms];
+                    uint32_t srpw0 = 128U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
+                    uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
+                    uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (256U / ssg1) : (128U / ssg1);
                     if (sub > 0U) sc_vk_cmd_barrier_compute(cmd);
                     float sgv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                     for (uint32_t m = 0U; m < sm; ++m) sgv[m] = eng->rb_shexp_gate[sub + m];
