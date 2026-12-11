@@ -2,6 +2,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,6 +10,30 @@ typedef struct {
     float    p;
     uint32_t id;
 } sc_prob_item_t;
+
+#define SC_PLD_HT_BITS     11U
+#define SC_PLD_HT_SIZE     (1U << SC_PLD_HT_BITS) /* 2048 entries x 4B x 2 tables = 16 KB (L1-resident) */
+#define SC_PLD_HT_MASK     (SC_PLD_HT_SIZE - 1U)
+#define SC_PLD_CORPUS_HALF 32768U /* 32768 4-grams + 32768 3-grams = 65536 entries (2.0 MiB) */
+#define SC_PLD_CORPUS_CAP  (2U * SC_PLD_CORPUS_HALF)
+#define SC_PLD_CORPUS_MASK (SC_PLD_CORPUS_HALF - 1U)
+#define SC_PLD_FILE_MAGIC  0x444C5053U /* "SPLD" */
+#define SC_PLD_FILE_VER    1U
+
+typedef struct {
+    uint64_t key;                 /* 64-bit hash of exact 3- or 4-gram (0 = empty) */
+    int32_t  next[SC_MTP_MAX_K];  /* up to 5 continuation tokens */
+    uint8_t  len;                 /* valid continuation count 1..SC_MTP_MAX_K, 0 = empty */
+    uint8_t  ngram;               /* 3 or 4 */
+    uint16_t hits;                /* frequency/aging counter for LRU eviction */
+} sc_pld_corpus_entry_t;          /* 32 bytes */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_slots;
+    uint32_t n_valid;
+} sc_pld_file_hdr_t;
 
 struct sc_spec_ctx {
     sc_spec_backend_t be;
@@ -19,16 +44,13 @@ struct sc_spec_ctx {
     float     ema_accept;
     uint64_t  rng;
 
-#define SC_PLD_HT_BITS 11U
-#define SC_PLD_HT_SIZE (1U << SC_PLD_HT_BITS) /* 2048 entries x 4B x 2 tables = 16 KB (L1-resident) */
-#define SC_PLD_HT_MASK (SC_PLD_HT_SIZE - 1U)
-
-    /* Token history + O(1) 3-gram/4-gram hash tables for Prompt-Lookup drafting (G7) */
+    /* Token history + O(1) 3-gram/4-gram hash tables for Prompt-Lookup drafting (G7 + LL8) */
     int32_t  *hist;
     size_t    hist_len;
     size_t    hist_cap;
     uint32_t  pld_h3[SC_PLD_HT_SIZE];
     uint32_t  pld_h4[SC_PLD_HT_SIZE];
+    sc_pld_corpus_entry_t *pld_corpus; /* optional 65536-entry persistent cross-session table */
 
     /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
     float    *last_h;
@@ -97,6 +119,87 @@ static inline uint32_t pld_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
     return h & SC_PLD_HT_MASK;
 }
 
+static inline uint64_t splitmix64_mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t pld_key3(int32_t a, int32_t b, int32_t c) {
+    uint64_t h = splitmix64_mix((uint64_t)(uint32_t)a ^ 0x3333333333333333ULL);
+    h = splitmix64_mix(h ^ (uint64_t)(uint32_t)b);
+    h = splitmix64_mix(h ^ (uint64_t)(uint32_t)c);
+    return h ? h : 1ULL;
+}
+
+static inline uint64_t pld_key4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    uint64_t h = splitmix64_mix((uint64_t)(uint32_t)a ^ 0x4444444444444444ULL);
+    h = splitmix64_mix(h ^ (uint64_t)(uint32_t)b);
+    h = splitmix64_mix(h ^ (uint64_t)(uint32_t)c);
+    h = splitmix64_mix(h ^ (uint64_t)(uint32_t)d);
+    return h ? h : 1ULL;
+}
+
+static inline void pld_corpus_insert_head(sc_pld_corpus_entry_t *e, uint64_t key, uint8_t ngram, int32_t tok) {
+    if (e->len == 0U) {
+        e->key     = key;
+        e->next[0] = tok;
+        e->len     = 1U;
+        e->ngram   = ngram;
+        e->hits    = 1U;
+    } else if (e->key == key) {
+        if (e->next[0] == tok) {
+            if (e->hits < 65535U) e->hits++;
+        } else {
+            e->next[0] = tok;
+            e->len     = 1U;
+            e->hits    = (e->hits > 1U) ? (uint16_t)(e->hits >> 1) : 1U;
+        }
+    } else {
+        if (e->hits <= 1U) {
+            e->key     = key;
+            e->next[0] = tok;
+            e->len     = 1U;
+            e->ngram   = ngram;
+            e->hits    = 1U;
+        } else {
+            e->hits >>= 1;
+        }
+    }
+}
+
+static inline void pld_corpus_index_at(sc_spec_ctx_t *ctx, size_t idx) {
+    sc_pld_corpus_entry_t *corp = ctx->pld_corpus;
+    if (!corp) return;
+    const int32_t *h = ctx->hist;
+    const int32_t tok = h[idx];
+    for (uint32_t j = 0U; j < SC_MTP_MAX_K; ++j) {
+        if (idx >= (size_t)(4U + j)) {
+            size_t s4 = idx - (size_t)(4U + j);
+            uint64_t k4 = pld_key4(h[s4], h[s4 + 1U], h[s4 + 2U], h[s4 + 3U]);
+            sc_pld_corpus_entry_t *e4 = &corp[(uint32_t)(k4 & SC_PLD_CORPUS_MASK)];
+            if (j == 0U) {
+                pld_corpus_insert_head(e4, k4, 4U, tok);
+            } else if (e4->key == k4 && e4->len == (uint8_t)j) {
+                e4->next[j] = tok;
+                e4->len     = (uint8_t)(j + 1U);
+            }
+        }
+        if (idx >= (size_t)(3U + j)) {
+            size_t s3 = idx - (size_t)(3U + j);
+            uint64_t k3 = pld_key3(h[s3], h[s3 + 1U], h[s3 + 2U]);
+            sc_pld_corpus_entry_t *e3 = &corp[SC_PLD_CORPUS_HALF + (uint32_t)(k3 & SC_PLD_CORPUS_MASK)];
+            if (j == 0U) {
+                pld_corpus_insert_head(e3, k3, 3U, tok);
+            } else if (e3->key == k3 && e3->len == (uint8_t)j) {
+                e3->next[j] = tok;
+                e3->len     = (uint8_t)(j + 1U);
+            }
+        }
+    }
+}
+
 static inline void pld_index_at(sc_spec_ctx_t *ctx, size_t idx) {
     const int32_t *h = ctx->hist;
     if (idx >= 3U) {
@@ -107,14 +210,48 @@ static inline void pld_index_at(sc_spec_ctx_t *ctx, size_t idx) {
         size_t s4 = idx - 4U;
         ctx->pld_h4[pld_hash4(h[s4], h[s4 + 1U], h[s4 + 2U], h[s4 + 3U])] = (uint32_t)(s4 + 1U);
     }
+    if (ctx->pld_corpus) pld_corpus_index_at(ctx, idx);
 }
 
 static int hist_push(sc_spec_ctx_t *ctx, int32_t tok) {
     if (hist_reserve(ctx, ctx->hist_len + 1U) != 0) return -1;
     size_t idx = ctx->hist_len++;
     ctx->hist[idx] = tok;
-    if (ctx->cfg.enable_prompt_lookup) pld_index_at(ctx, idx);
+    if (ctx->cfg.enable_prompt_lookup) {
+        pld_index_at(ctx, idx);
+    } else if (ctx->pld_corpus) {
+        pld_corpus_index_at(ctx, idx);
+    }
     return 0;
+}
+
+static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft) {
+    const sc_pld_corpus_entry_t *corp = ctx->pld_corpus;
+    const size_t hl = ctx->hist_len;
+    if (!corp || !ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
+    if (max_k > SC_MTP_MAX_K) max_k = SC_MTP_MAX_K;
+    const int32_t *h = ctx->hist;
+    if (hl >= 4U) {
+        const int32_t *suf = h + (hl - 4U);
+        uint64_t k4 = pld_key4(suf[0], suf[1], suf[2], suf[3]);
+        const sc_pld_corpus_entry_t *e = &corp[(uint32_t)(k4 & SC_PLD_CORPUS_MASK)];
+        if (e->len > 0U && e->key == k4) {
+            uint32_t take = (e->len < max_k) ? (uint32_t)e->len : max_k;
+            for (uint32_t j = 0U; j < take; ++j) out_draft[j] = e->next[j];
+            return take;
+        }
+    }
+    {
+        const int32_t *suf = h + (hl - 3U);
+        uint64_t k3 = pld_key3(suf[0], suf[1], suf[2]);
+        const sc_pld_corpus_entry_t *e = &corp[SC_PLD_CORPUS_HALF + (uint32_t)(k3 & SC_PLD_CORPUS_MASK)];
+        if (e->len > 0U && e->key == k3) {
+            uint32_t take = (e->len < max_k) ? (uint32_t)e->len : max_k;
+            for (uint32_t j = 0U; j < take; ++j) out_draft[j] = e->next[j];
+            return take;
+        }
+    }
+    return 0U;
 }
 
 static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft) {
@@ -157,7 +294,12 @@ static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_
     }
     /* 3. Short-history bigram fallback (unit tests / tiny prompts <= 16 toks) */
     if (hl <= 16U) {
-        return sc_spec_prompt_lookup(h, hl, ctx->cfg.pld_window, max_k, out_draft);
+        uint32_t k = sc_spec_prompt_lookup(h, hl, ctx->cfg.pld_window, max_k, out_draft);
+        if (k > 0U) return k;
+    }
+    /* 4. LL8 persistent cross-session 4-gram/3-gram corpus fallback (before blk.40 MTP) */
+    if (ctx->pld_corpus) {
+        return pld_corpus_lookup(ctx, max_k, out_draft);
     }
     return 0U;
 }
@@ -390,6 +532,7 @@ int sc_spec_create(
 void sc_spec_free(sc_spec_ctx_t *ctx) {
     if (!ctx) return;
     free(ctx->hist);
+    free(ctx->pld_corpus);
     free(ctx->last_h);
     free(ctx->h_all);
     free(ctx->h_mtp[0]);
@@ -442,6 +585,8 @@ int sc_spec_reset(
         ctx->hist_len = n_prompt;
         if (ctx->cfg.enable_prompt_lookup) {
             for (size_t i = 3U; i < n_prompt; ++i) pld_index_at(ctx, i);
+        } else if (ctx->pld_corpus) {
+            for (size_t i = 3U; i < n_prompt; ++i) pld_corpus_index_at(ctx, i);
         }
     }
     ctx->pos         = start_pos;
@@ -787,4 +932,58 @@ verify_done:
         out_info->new_pos      = new_pos;
     }
     return (int)n_emitted;
+}
+
+int sc_spec_pld_cache_load(sc_spec_ctx_t *ctx, const char *path) {
+    if (!ctx || !path || !path[0]) return -1;
+    if (!ctx->pld_corpus) {
+        ctx->pld_corpus = (sc_pld_corpus_entry_t *)calloc(SC_PLD_CORPUS_CAP, sizeof(sc_pld_corpus_entry_t));
+        if (!ctx->pld_corpus) return -2;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0; /* new file: start empty recording table */
+    sc_pld_file_hdr_t hdr;
+    if (fread(&hdr, sizeof(hdr), 1U, fp) != 1U ||
+        hdr.magic != SC_PLD_FILE_MAGIC || hdr.version != SC_PLD_FILE_VER ||
+        hdr.n_slots != SC_PLD_CORPUS_CAP) {
+        fclose(fp);
+        memset(ctx->pld_corpus, 0, SC_PLD_CORPUS_CAP * sizeof(sc_pld_corpus_entry_t));
+        return 0;
+    }
+    size_t got = fread(ctx->pld_corpus, sizeof(sc_pld_corpus_entry_t), SC_PLD_CORPUS_CAP, fp);
+    fclose(fp);
+    if (got != SC_PLD_CORPUS_CAP) {
+        memset(ctx->pld_corpus, 0, SC_PLD_CORPUS_CAP * sizeof(sc_pld_corpus_entry_t));
+        return 0;
+    }
+    int valid = 0;
+    for (uint32_t i = 0U; i < SC_PLD_CORPUS_CAP; ++i) {
+        if (ctx->pld_corpus[i].len > SC_MTP_MAX_K) {
+            ctx->pld_corpus[i].len = 0U;
+            ctx->pld_corpus[i].key = 0ULL;
+        } else if (ctx->pld_corpus[i].len > 0U) {
+            valid++;
+        }
+    }
+    return valid;
+}
+
+int sc_spec_pld_cache_save(const sc_spec_ctx_t *ctx, const char *path) {
+    if (!ctx || !ctx->pld_corpus || !path || !path[0]) return -1;
+    uint32_t valid = 0U;
+    for (uint32_t i = 0U; i < SC_PLD_CORPUS_CAP; ++i) {
+        if (ctx->pld_corpus[i].len > 0U) valid++;
+    }
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -2;
+    sc_pld_file_hdr_t hdr = {
+        .magic   = SC_PLD_FILE_MAGIC,
+        .version = SC_PLD_FILE_VER,
+        .n_slots = SC_PLD_CORPUS_CAP,
+        .n_valid = valid
+    };
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1U, fp) == 1U) &&
+              (fwrite(ctx->pld_corpus, sizeof(sc_pld_corpus_entry_t), SC_PLD_CORPUS_CAP, fp) == SC_PLD_CORPUS_CAP);
+    fclose(fp);
+    return ok ? (int)valid : -3;
 }

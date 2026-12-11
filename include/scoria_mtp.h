@@ -168,4 +168,14 @@ int sc_spec_step(
     sc_spec_step_info_t           *out_info
 );
 
+/*
+ * Persistent cross-session 3/4-gram suffix cache for Prompt-Lookup Decoding (LL8).
+ * load() allocates the bounded 65,536-entry (~2 MiB) corpus table and populates it
+ * if `path` exists (missing file is non-fatal and starts an empty recording table).
+ * save() writes the corpus table to `path` on clean exit.
+ * Returns >= 0 (number of loaded/saved valid entries) on success, < 0 on error.
+ */
+int sc_spec_pld_cache_load(sc_spec_ctx_t *ctx, const char *path);
+int sc_spec_pld_cache_save(const sc_spec_ctx_t *ctx, const char *path);
+
 #endif /* SCORIA_MTP_H */

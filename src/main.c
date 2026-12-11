@@ -256,6 +256,7 @@ static void print_usage(void) {
         "  --warm-cache <path>      Pre-warm cache sequentially from ~42 KB hot-expert file\n"
         "  --save-hot-cache <path>  Merge & save observed expert frequencies on exit\n"
         "  --hot-cache <path>       Shorthand: both --warm-cache and --save-hot-cache\n"
+        "  --pld-cache <path>       Persistent 3/4-gram suffix cache (~2 MB) for --prompt-lookup\n"
     );
 }
 
@@ -270,6 +271,7 @@ int main(int argc, char **argv) {
     const char *prompt    = NULL;
     const char *bind_host = "127.0.0.1";
     const char *save_hot_path = NULL;
+    const char *pld_cache_path = NULL;
     int32_t     max_tok   = 256;
     bool        max_tok_set = false;
     uint16_t    serve_port = 0;
@@ -356,6 +358,8 @@ int main(int argc, char **argv) {
             const char *hp_arg = argv[++i];
             ecfg.warm_cache_path = hp_arg;
             save_hot_path        = hp_arg;
+        } else if (strcmp(argv[i], "--pld-cache") == 0 && i + 1 < argc) {
+            pld_cache_path = argv[++i];
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
@@ -427,6 +431,12 @@ int main(int argc, char **argv) {
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");
         goto cleanup;
+    }
+    if (pld_cache_path) {
+        int n_ld = sc_spec_pld_cache_load(app.spec, pld_cache_path);
+        if (n_ld >= 0) {
+            fprintf(stderr, "[scoria] loaded %d PLD corpus n-grams from %s\n", n_ld, pld_cache_path);
+        }
     }
 
     if (serve_port > 0) {
@@ -627,7 +637,7 @@ int main(int argc, char **argv) {
         if (rc != 0) fprintf(stderr, "[scoria] generation error: %d\n", rc);
 
         sc_engine_print_telemetry(app.eng, stderr);
-        if (scfg.max_draft_k > 0U) {
+        if (scfg.max_draft_k > 0U || scfg.enable_prompt_lookup) {
             sc_spec_stats_t ss;
             sc_spec_get_stats(app.spec, &ss);
             fprintf(stderr,
@@ -641,6 +651,12 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    if (pld_cache_path && app.spec) {
+        int n_saved = sc_spec_pld_cache_save(app.spec, pld_cache_path);
+        if (n_saved >= 0) {
+            fprintf(stderr, "[scoria] saved %d PLD corpus n-grams to %s\n", n_saved, pld_cache_path);
+        }
+    }
     if (save_hot_path && app.eng) {
         sc_engine_save_hot_cache(app.eng, save_hot_path);
     }

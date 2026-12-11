@@ -996,12 +996,117 @@ static void test_stochastic_distribution(void) {
     }
 }
 
+static void test_pld_persistent_corpus(void) {
+    const char *cache_path = "scoria_test_pld_corpus.bin";
+    remove(cache_path);
+
+    const int32_t prompt[] = { 4, 8, 12, 16, 20, 24, 28, 31, 5, 9, 13, 17 };
+    const size_t  n_prompt = sizeof(prompt) / sizeof(prompt[0]);
+    const size_t  n_gen    = 36U;
+
+    int32_t base_toks[36];
+    mock_model_t *m_base = mock_create();
+    run_mock_seq(m_base, 0U, false, false, prompt, n_prompt, n_gen, base_toks, NULL);
+    mock_destroy(m_base);
+
+    /* Session 1: record prompt + generated tokens into persistent PLD corpus cache */
+    int n_saved = 0;
+    {
+        mock_model_t *m = mock_create();
+        mock_reset(m);
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m; be.vocab_size = MOCK_VOCAB; be.h_dim = MOCK_DIM; be.snap = &snap;
+        be.forward_batch = mock_forward_batch; be.state_capture = mock_state_capture;
+        be.state_restore = mock_state_restore; be.state_truncate = mock_state_truncate;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 0U; cfg.pld_max_k = 3U; cfg.enable_prompt_lookup = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "pld corpus s1 create");
+        CHECK(sc_spec_pld_cache_load(spec, cache_path) == 0, "pld corpus s1 empty load");
+
+        float logits[MOCK_VOCAB], h_last[MOCK_DIM];
+        for (size_t i = 0; i < n_prompt; ++i)
+            mock_step_one(m, prompt[i], (i + 1U == n_prompt) ? logits : NULL, (i + 1U == n_prompt) ? h_last : NULL);
+        CHECK(sc_spec_reset(spec, prompt, n_prompt, (uint32_t)n_prompt, h_last) == 0, "pld corpus s1 reset");
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t got[36];
+        size_t prod = 0U;
+        int32_t cur = sc_spec_sample_logits(spec, logits, &sp);
+        got[prod++] = cur;
+        while (prod < n_gen) {
+            int32_t em[1U + SC_MTP_MAX_K];
+            int ne = sc_spec_step(spec, cur, &sp, em, NULL);
+            CHECK(ne >= 1, "pld corpus s1 step");
+            for (int j = 0; j < ne && prod < n_gen; ++j) got[prod++] = em[j];
+            cur = em[ne - 1];
+        }
+        CHECK(memcmp(got, base_toks, sizeof(base_toks)) == 0, "pld corpus s1 greedy mismatch");
+        n_saved = sc_spec_pld_cache_save(spec, cache_path);
+        CHECK(n_saved > 20, "pld corpus s1 saved too few entries (%d)", n_saved);
+        sc_spec_free(spec);
+        mock_destroy(m);
+    }
+
+    /* Session 2 (fresh context): load saved corpus and verify cross-session PLD hits + exact match */
+    {
+        mock_model_t *m = mock_create();
+        mock_reset(m);
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m; be.vocab_size = MOCK_VOCAB; be.h_dim = MOCK_DIM; be.snap = &snap;
+        be.forward_batch = mock_forward_batch; be.state_capture = mock_state_capture;
+        be.state_restore = mock_state_restore; be.state_truncate = mock_state_truncate;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 0U; cfg.pld_max_k = 3U; cfg.enable_prompt_lookup = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "pld corpus s2 create");
+        int n_ld = sc_spec_pld_cache_load(spec, cache_path);
+        CHECK(n_ld == n_saved, "pld corpus s2 loaded=%d != saved=%d", n_ld, n_saved);
+
+        float logits[MOCK_VOCAB], h_last[MOCK_DIM];
+        for (size_t i = 0; i < n_prompt; ++i)
+            mock_step_one(m, prompt[i], (i + 1U == n_prompt) ? logits : NULL, (i + 1U == n_prompt) ? h_last : NULL);
+        CHECK(sc_spec_reset(spec, prompt, n_prompt, (uint32_t)n_prompt, h_last) == 0, "pld corpus s2 reset");
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t got[36];
+        size_t prod = 0U;
+        int32_t cur = sc_spec_sample_logits(spec, logits, &sp);
+        got[prod++] = cur;
+        while (prod < n_gen) {
+            int32_t em[1U + SC_MTP_MAX_K];
+            int ne = sc_spec_step(spec, cur, &sp, em, NULL);
+            CHECK(ne >= 1, "pld corpus s2 step");
+            for (int j = 0; j < ne && prod < n_gen; ++j) got[prod++] = em[j];
+            cur = em[ne - 1];
+        }
+        sc_spec_stats_t st;
+        sc_spec_get_stats(spec, &st);
+        CHECK(memcmp(got, base_toks, sizeof(base_toks)) == 0, "pld corpus s2 greedy mismatch");
+        CHECK(st.pld_drafted >= 20U && st.pld_accepted >= 20U,
+              "pld corpus s2 expected cross-session hits (drafted=%llu accepted=%llu)",
+              (unsigned long long)st.pld_drafted, (unsigned long long)st.pld_accepted);
+        printf("PASS: LL8 persistent PLD corpus (saved=%d, s2 pld=%llu/%llu, avg=%.2f tok/step)\n",
+               n_saved, (unsigned long long)st.pld_accepted, (unsigned long long)st.pld_drafted,
+               st.avg_tokens_per_step);
+        sc_spec_free(spec);
+        mock_destroy(m);
+    }
+
+    remove(cache_path);
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
     test_mock_greedy_and_rollback();
     test_real_cpu_ref_4l_mtp();
     test_stochastic_distribution();
+    test_pld_persistent_corpus();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);
