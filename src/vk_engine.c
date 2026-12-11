@@ -26,7 +26,8 @@
 /* ---- Constants & Push Constant Structs (1:1 with shaders/*.glsl) ---- */
 
 #define SC_MAX_BATCH_GPU        4U
-#define SC_PF_SUB               16U
+#define SC_PF_SUB               64U
+#define SC_PF_GEMM_RPT          2U
 #define SC_PREFILL_MAX_P        512U
 #define SC_MAX_RES_SLABS        6U
 #define SC_MAX_KV_SLABS         4U
@@ -525,12 +526,20 @@ struct sc_engine {
     sc_vk_pipeline_t   p_mv_q8_0[3], p_mv_q4_k[3], p_mv_q5_k[3]; /* MAX_M = 1, 2, 4 (Wave32) */
     sc_vk_pipeline_t   p_mv_q8_0_w64[3], p_mv_q4_k_w64[3], p_mv_q5_k_w64[3]; /* Wave64 (K >= 2048) */
     sc_vk_pipeline_t   p_mv_q4_k_soa[3], p_mv_q4_k_soa_w64[3];               /* Q4_K 64B-aligned SOA */
-    sc_vk_pipeline_t   p_gemm_q4_k, p_gemm_q8_0;                 /* M = 1..16 prefill GEMM (Wave32) */
-    sc_vk_pipeline_t   p_gemm_q4_k_w64, p_gemm_q8_0_w64;         /* M = 1..16 prefill GEMM (Wave64, K >= 2048) */
-    sc_vk_pipeline_t   p_gemm_q4_k_soa, p_gemm_q4_k_soa_w64;     /* M = 1..16 Q4_K SOA GEMM */
+    sc_vk_pipeline_t   p_gemm_q4_k, p_gemm_q8_0;                 /* M = 5..16 prefill GEMM (Wave32) */
+    sc_vk_pipeline_t   p_gemm_q4_k_w64, p_gemm_q8_0_w64;         /* M = 5..16 prefill GEMM (Wave64) */
+    sc_vk_pipeline_t   p_gemm_q4_k_soa, p_gemm_q4_k_soa_w64;     /* M = 5..16 Q4_K SOA GEMM */
+    sc_vk_pipeline_t   p_gemm_q4_k_m64, p_gemm_q8_0_m64;         /* M = 17..64 4-Wave shared-weight (Wave32) */
+    sc_vk_pipeline_t   p_gemm_q4_k_m64_w64, p_gemm_q8_0_m64_w64; /* M = 17..64 4-Wave shared-weight (Wave64) */
+    sc_vk_pipeline_t   p_gemm_q4_k_soa_m64, p_gemm_q4_k_soa_m64_w64; /* M = 17..64 Q4_K SOA */
+    sc_vk_pipeline_t   p_gemm_q4_k_lds, p_gemm_q4_k_lds_w64;         /* M = 5..64 LDS-streaming Q4_K AoS */
+    sc_vk_pipeline_t   p_gemm_q4_k_soa_lds, p_gemm_q4_k_soa_lds_w64; /* M = 5..64 LDS-streaming Q4_K SOA */
+    sc_vk_pipeline_t   p_gemm_q8_0_lds_w64;                          /* M = 5..64 LDS-streaming Q8_0 (W64) */
+    sc_vk_pipeline_t   p_gemm_f32_m64;                               /* M = 5..64 F32 4-Wave shared-weight */
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
     sc_vk_pipeline_t   p_hc_up_mix[3];                           /* MAX_M = 1, 2, 4 */
+    sc_vk_pipeline_t   p_hc_up_mix_pf;                           /* M = 5..64 fused HC up + mix */
     sc_vk_pipeline_t   p_hc_combine_norm;
     sc_vk_pipeline_t   p_ple;
     sc_vk_pipeline_t   p_deltanet;
@@ -1354,13 +1363,12 @@ static void cmd_matvec_rows(
         w_bda = mat->bda + (uint64_t)row_start * mat->row_bytes;
     }
     if (M > SC_MAX_BATCH_GPU) {
-        if ((mat->type == SC_TYPE_Q4_K || mat->type == SC_TYPE_Q8_0) && M <= SC_PF_SUB) {
-            bool w64 = (mat->ne0 >= 2048U) && (eng->vk.max_subgroup_size >= 64U);
-            const sc_vk_pipeline_t *pg = (mat->type == SC_TYPE_Q4_K)
-                ? (mat->is_q4k_soa
-                    ? (w64 ? &eng->p_gemm_q4_k_soa_w64 : &eng->p_gemm_q4_k_soa)
-                    : (w64 ? &eng->p_gemm_q4_k_w64     : &eng->p_gemm_q4_k))
-                : (w64 ? &eng->p_gemm_q8_0_w64 : &eng->p_gemm_q8_0);
+        if (mat->type == SC_TYPE_Q4_K && M <= SC_PF_SUB &&
+            (mat->ne0 == 2048U || (mat->ne0 == 4096U && eng->vk.max_subgroup_size >= 64U))) {
+            bool w64 = (mat->ne0 == 4096U);
+            const sc_vk_pipeline_t *pg = mat->is_q4k_soa
+                ? (w64 ? &eng->p_gemm_q4_k_soa_lds_w64 : &eng->p_gemm_q4_k_soa_lds)
+                : (w64 ? &eng->p_gemm_q4_k_lds_w64     : &eng->p_gemm_q4_k_lds);
             pc_matvec_t pc = {
                 .w_bda = w_bda,
                 .x_bda = x_use,
@@ -1372,9 +1380,77 @@ static void cmd_matvec_rows(
                 .scale = scale,
                 .pad   = pad
             };
-            uint32_t rows_per_wg = 128U / (pg->subgroup_size ? pg->subgroup_size : 32U);
+            uint32_t rows_per_wg = w64 ? 8U : 16U;
             uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
             sc_vk_cmd_dispatch(cmd, pg, &pc, gx, 1U, 1U);
+            return;
+        }
+        if (mat->type == SC_TYPE_Q8_0 && M <= SC_PF_SUB &&
+            mat->ne0 >= 2048U && (mat->ne0 % 2048U) == 0U && eng->vk.max_subgroup_size >= 64U) {
+            pc_matvec_t pc = {
+                .w_bda = w_bda,
+                .x_bda = x_use,
+                .y_bda = y_f32,
+                .N     = row_count,
+                .K     = mat->ne0,
+                .M     = M,
+                .accum = accum,
+                .scale = scale,
+                .pad   = pad
+            };
+            uint32_t gx = (row_count + 7U) / 8U;
+            sc_vk_cmd_dispatch(cmd, &eng->p_gemm_q8_0_lds_w64, &pc, gx, 1U, 1U);
+            return;
+        }
+        if ((mat->type == SC_TYPE_Q4_K || mat->type == SC_TYPE_Q8_0) && M <= SC_PF_SUB) {
+            /* Q4_K processes 2 subblocks/lane (n_pairs = K/64): Wave32 has 100% active lanes at K=2048
+             * (2x compute vs Wave64 with 32 dead lanes) and stays bit-exact with W64; K>=4096 uses W64. */
+            bool w64 = (eng->vk.max_subgroup_size >= 64U) &&
+                       ((mat->type == SC_TYPE_Q4_K) ? (mat->ne0 >= 4096U) : (mat->ne0 >= 2048U));
+            bool m64 = (M > 16U);
+            const sc_vk_pipeline_t *pg;
+            if (m64) {
+                pg = (mat->type == SC_TYPE_Q4_K)
+                    ? (mat->is_q4k_soa
+                        ? (w64 ? &eng->p_gemm_q4_k_soa_m64_w64 : &eng->p_gemm_q4_k_soa_m64)
+                        : (w64 ? &eng->p_gemm_q4_k_m64_w64     : &eng->p_gemm_q4_k_m64))
+                    : (w64 ? &eng->p_gemm_q8_0_m64_w64 : &eng->p_gemm_q8_0_m64);
+            } else {
+                pg = (mat->type == SC_TYPE_Q4_K)
+                    ? (mat->is_q4k_soa
+                        ? (w64 ? &eng->p_gemm_q4_k_soa_w64 : &eng->p_gemm_q4_k_soa)
+                        : (w64 ? &eng->p_gemm_q4_k_w64     : &eng->p_gemm_q4_k))
+                    : (w64 ? &eng->p_gemm_q8_0_w64 : &eng->p_gemm_q8_0);
+            }
+            pc_matvec_t pc = {
+                .w_bda = w_bda,
+                .x_bda = x_use,
+                .y_bda = y_f32,
+                .N     = row_count,
+                .K     = mat->ne0,
+                .M     = M,
+                .accum = accum,
+                .scale = scale,
+                .pad   = pad
+            };
+            uint32_t rows_per_wg = m64 ? SC_PF_GEMM_RPT : (128U / (pg->subgroup_size ? pg->subgroup_size : 32U));
+            uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
+            sc_vk_cmd_dispatch(cmd, pg, &pc, gx, 1U, 1U);
+            return;
+        }
+        if (mat->type == SC_TYPE_F32 && M <= SC_PF_SUB) {
+            pc_matvec_t pc = {
+                .w_bda = w_bda,
+                .x_bda = x_use,
+                .y_bda = y_f32,
+                .N     = row_count,
+                .K     = mat->ne0,
+                .M     = M,
+                .accum = accum,
+                .scale = scale,
+                .pad   = pad
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_gemm_f32_m64, &pc, row_count, 1U, 1U);
             return;
         }
         const uint64_t x_stride = mat_needs_q8_1(mat->type)
@@ -1515,7 +1591,7 @@ static void cmd_hc_mix_ex(
     sc_vk_cmd_barrier_compute(cmd);
 
     /* 3. Fused SiLU(lo) + inject + W_up(Q8_0 SOA, 0 dead lanes) + Pre-gated mean + Q8_1 in ONE dispatch! */
-    if (w_up->type == SC_TYPE_Q8_0 && w_up->is_q8_soa && hc_lr == 256U && (D & 31U) == 0U && hc <= 4U) {
+    if (w_up->type == SC_TYPE_Q8_0 && w_up->is_q8_soa && hc_lr == 256U && (D & 31U) == 0U && hc <= 4U && M <= SC_PF_SUB) {
         pc_hc_up_mix_t pum = {
             .lo_bda     = lo,
             .w_up_bda   = w_up->bda,
@@ -1528,7 +1604,10 @@ static void cmd_hc_mix_ex(
             .M          = M,
             .lo_stride  = down_rows
         };
-        sc_vk_cmd_dispatch(cmd, &eng->p_hc_up_mix[m_spec_idx(M)], &pum, D >> 5U, 1U, 1U);
+        const sc_vk_pipeline_t *pup = (M <= SC_MAX_BATCH_GPU)
+            ? &eng->p_hc_up_mix[m_spec_idx(M)]
+            : &eng->p_hc_up_mix_pf;
+        sc_vk_cmd_dispatch(cmd, pup, &pum, D >> 5U, 1U, 1U);
         return;
     }
 
@@ -2582,6 +2661,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         }
         LOAD_PIPE(eng->p_hc_up_mix[ms], "hc_up_mix.spv",   sizeof(pc_hc_up_mix_t), 32U, &sim);
     }
+    LOAD_PIPE(eng->p_hc_up_mix_pf, "hc_up_mix_prefill.spv", sizeof(pc_hc_up_mix_t), 32U, NULL);
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q4_k,   "gemm_q4_k.spv",      sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q8_0,   "gemm_q8_0.spv",      sizeof(pc_matvec_t),       32U, NULL);
@@ -2590,13 +2670,58 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         VkSpecializationMapEntry e_soa = { 3, 0, sizeof(uint32_t) };
         VkSpecializationInfo si_soa = { 1, &e_soa, sizeof(uint32_t), &soa1 };
         LOAD_PIPE(eng->p_gemm_q4_k_soa, "gemm_q4_k.spv", sizeof(pc_matvec_t),      32U, &si_soa);
+        LOAD_PIPE(eng->p_gemm_q4_k_lds,     "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 32U, NULL);
+        LOAD_PIPE(eng->p_gemm_q4_k_soa_lds, "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 32U, &si_soa);
         if (build_w64) {
-            LOAD_PIPE(eng->p_gemm_q4_k_soa_w64, "gemm_q4_k.spv", sizeof(pc_matvec_t), 64U, &si_soa);
+            LOAD_PIPE(eng->p_gemm_q4_k_soa_w64,     "gemm_q4_k.spv",     sizeof(pc_matvec_t), 64U, &si_soa);
+            LOAD_PIPE(eng->p_gemm_q4_k_lds_w64,     "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 64U, NULL);
+            LOAD_PIPE(eng->p_gemm_q4_k_soa_lds_w64, "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 64U, &si_soa);
+            LOAD_PIPE(eng->p_gemm_q8_0_lds_w64,     "gemm_q8_0_lds.spv", sizeof(pc_matvec_t), 64U, NULL);
         }
     }
     if (build_w64) {
         LOAD_PIPE(eng->p_gemm_q4_k_w64, "gemm_q4_k.spv", sizeof(pc_matvec_t),      64U, NULL);
         LOAD_PIPE(eng->p_gemm_q8_0_w64, "gemm_q8_0.spv", sizeof(pc_matvec_t),      64U, NULL);
+    }
+    {
+        /* M = 17..64 4-Wave shared-weight GEMM: W32 uses lsz=128 (4xW32), W64 uses lsz=256 (4xW64) */
+        VkSpecializationMapEntry e_q4[4] = {
+            { 3, 0U * sizeof(uint32_t), sizeof(uint32_t) }, /* SOA_Q4K */
+            { 4, 1U * sizeof(uint32_t), sizeof(uint32_t) }, /* local_size_x */
+            { 5, 2U * sizeof(uint32_t), sizeof(uint32_t) }, /* TILE_M64 */
+            { 6, 3U * sizeof(uint32_t), sizeof(uint32_t) }  /* ROWS_PER_TILE */
+        };
+        VkSpecializationMapEntry e_q8[3] = {
+            { 4, 0U * sizeof(uint32_t), sizeof(uint32_t) }, /* local_size_x */
+            { 5, 1U * sizeof(uint32_t), sizeof(uint32_t) }, /* TILE_M64 */
+            { 6, 2U * sizeof(uint32_t), sizeof(uint32_t) }  /* ROWS_PER_TILE */
+        };
+        uint32_t v_q4_a32[4] = { 0U, 128U, 1U, SC_PF_GEMM_RPT };
+        uint32_t v_q4_s32[4] = { 1U, 128U, 1U, SC_PF_GEMM_RPT };
+        uint32_t v_q8_32[3]  = {     128U, 1U, SC_PF_GEMM_RPT };
+        VkSpecializationInfo si_q4_a32 = { 4, e_q4, sizeof(v_q4_a32), v_q4_a32 };
+        VkSpecializationInfo si_q4_s32 = { 4, e_q4, sizeof(v_q4_s32), v_q4_s32 };
+        VkSpecializationInfo si_q8_32  = { 3, e_q8, sizeof(v_q8_32),  v_q8_32  };
+        LOAD_PIPE(eng->p_gemm_q4_k_m64,     "gemm_q4_k.spv", sizeof(pc_matvec_t), 32U, &si_q4_a32);
+        LOAD_PIPE(eng->p_gemm_q4_k_soa_m64, "gemm_q4_k.spv", sizeof(pc_matvec_t), 32U, &si_q4_s32);
+        LOAD_PIPE(eng->p_gemm_q8_0_m64,     "gemm_q8_0.spv", sizeof(pc_matvec_t), 32U, &si_q8_32);
+        {
+            uint32_t tm64 = 1U;
+            VkSpecializationMapEntry e_tm = { 5, 0, sizeof(uint32_t) };
+            VkSpecializationInfo si_tm = { 1, &e_tm, sizeof(uint32_t), &tm64 };
+            LOAD_PIPE(eng->p_gemm_f32_m64, "matvec_f32.spv", sizeof(pc_matvec_t), 32U, &si_tm);
+        }
+        if (build_w64) {
+            uint32_t v_q4_a64[4] = { 0U, 256U, 1U, SC_PF_GEMM_RPT };
+            uint32_t v_q4_s64[4] = { 1U, 256U, 1U, SC_PF_GEMM_RPT };
+            uint32_t v_q8_64[3]  = {     256U, 1U, SC_PF_GEMM_RPT };
+            VkSpecializationInfo si_q4_a64 = { 4, e_q4, sizeof(v_q4_a64), v_q4_a64 };
+            VkSpecializationInfo si_q4_s64 = { 4, e_q4, sizeof(v_q4_s64), v_q4_s64 };
+            VkSpecializationInfo si_q8_64  = { 3, e_q8, sizeof(v_q8_64),  v_q8_64  };
+            LOAD_PIPE(eng->p_gemm_q4_k_m64_w64,     "gemm_q4_k.spv", sizeof(pc_matvec_t), 64U, &si_q4_a64);
+            LOAD_PIPE(eng->p_gemm_q4_k_soa_m64_w64, "gemm_q4_k.spv", sizeof(pc_matvec_t), 64U, &si_q4_s64);
+            LOAD_PIPE(eng->p_gemm_q8_0_m64_w64,     "gemm_q8_0.spv", sizeof(pc_matvec_t), 64U, &si_q8_64);
+        }
     }
     LOAD_PIPE(eng->p_rmsnorm_rope,"rmsnorm_rope.spv",   sizeof(pc_rmsnorm_rope_t), 32U, NULL);
     LOAD_PIPE(eng->p_hc,              "hc_mix_combine.spv",  sizeof(pc_hc_t),              32U, NULL);
@@ -2764,25 +2889,44 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         }
     }
 
-    /* 4. Allocate Compute Scratch slab (heap[0], 68 MiB for P=512 batched expert-grouped prefill) */
-    uint64_t scratch_sz = 68ULL * 1024ULL * 1024ULL;
+    /* 4. Allocate Compute Scratch slab (heap[0], 72 MiB for P=512 + SC_PF_SUB=64 Phase A) */
+    uint64_t scratch_sz = 72ULL * 1024ULL * 1024ULL;
     if (!sc_vk_slab_alloc(&eng->vk, scratch_sz, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->scratch_slab)) {
         set_err(err_buf, err_cap, "scratch_slab alloc failed");
         return -4;
     }
-    uint64_t max_act = (uint64_t)SC_MAX_BATCH_GPU * 16384ULL * 4ULL; /* 256 KiB */
-    uint64_t pf_act  = (uint64_t)SC_PF_SUB * 12288ULL * 4ULL;        /* 768 KiB (M=16 qkv_gate / conv) */
-    sc_vk_slab_suballoc(&eng->scratch_slab, max_act, 64, &eng->off_res_hc, &eng->bda_res_hc, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, pf_act,  64, NULL, &eng->bda_b0, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, pf_act,  64, NULL, &eng->bda_b1, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, pf_act,  64, NULL, &eng->bda_b2, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, pf_act,  64, NULL, &eng->bda_b3, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, pf_act,  64, NULL, &eng->bda_b4, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, max_act, 64, NULL, &eng->bda_b5, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, max_act, 64, NULL, &eng->bda_cur, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, max_act, 64, NULL, &eng->bda_out, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, max_act, 64, NULL, &eng->bda_cur_q8, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, max_act, 64, NULL, &eng->bda_tmp_q8, NULL);
+    uint64_t max_act   = (uint64_t)SC_MAX_BATCH_GPU * 16384ULL * 4ULL; /* 256 KiB */
+    uint64_t qsa_od    = (uint64_t)hp->n_heads_q * (uint64_t)hp->key_length;
+    uint64_t b2_dim    = (qsa_od > hc_dim) ? qsa_od : hc_dim;
+    if (b2_dim < 4096ULL) b2_dim = 4096ULL;
+    uint64_t tq8_dim   = (hc_dim > 4096ULL) ? hc_dim : 4096ULL;
+    if (qsa_od > tq8_dim) tq8_dim = qsa_od;
+    uint64_t pf_b0_sz  = (uint64_t)SC_PF_SUB * 12288ULL * 4ULL; /* 3 MiB (M=64 qkv_gate / attn_q / hc xn) */
+    uint64_t pf_b1_sz  = (uint64_t)SC_PF_SUB * 2048ULL * 4ULL;  /* 512 KiB (M=64 idx_q / hc lo) */
+    uint64_t pf_b2_sz  = (uint64_t)SC_PF_SUB * b2_dim * 4ULL;   /* 2 MiB (M=64 qsa_attn / hc gate) */
+    uint64_t pf_b3_sz  = (uint64_t)SC_PF_SUB * 8192ULL * 4ULL;  /* 2 MiB (M=64 deltanet conv) */
+    uint64_t pf_b4_sz  = (uint64_t)SC_PF_SUB * 4096ULL * 4ULL;  /* 1 MiB (M=64 deltanet out_j) */
+    uint64_t pf_cur_sz = (uint64_t)SC_PF_SUB * D * 4ULL;
+    uint64_t pf_q8_sz  = (uint64_t)SC_PF_SUB * (D >> 5U) * 36ULL;
+    uint64_t pf_tq8_sz = (uint64_t)SC_PF_SUB * (tq8_dim >> 5U) * 36ULL;
+    if (pf_b1_sz  < max_act) pf_b1_sz  = max_act;
+    if (pf_b2_sz  < max_act) pf_b2_sz  = max_act;
+    if (pf_b3_sz  < max_act) pf_b3_sz  = max_act;
+    if (pf_b4_sz  < max_act) pf_b4_sz  = max_act;
+    if (pf_cur_sz < max_act) pf_cur_sz = max_act;
+    if (pf_q8_sz  < max_act) pf_q8_sz  = max_act;
+    if (pf_tq8_sz < max_act) pf_tq8_sz = max_act;
+    sc_vk_slab_suballoc(&eng->scratch_slab, max_act,   64, &eng->off_res_hc, &eng->bda_res_hc, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_b0_sz,  64, NULL, &eng->bda_b0, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_b1_sz,  64, NULL, &eng->bda_b1, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_b2_sz,  64, NULL, &eng->bda_b2, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_b3_sz,  64, NULL, &eng->bda_b3, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_b4_sz,  64, NULL, &eng->bda_b4, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, max_act,   64, NULL, &eng->bda_b5, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_cur_sz, 64, NULL, &eng->bda_cur, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_cur_sz, 64, NULL, &eng->bda_out, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_q8_sz,  64, NULL, &eng->bda_cur_q8, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_tq8_sz, 64, NULL, &eng->bda_tmp_q8, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, 4096ULL, 64, NULL, &eng->bda_inject, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, max_act, 64, NULL, &eng->bda_ple_emb, NULL);
     uint64_t scores_sz = (uint64_t)SC_MAX_BATCH_GPU * ((eng->max_ctx + 3U) / 4U) * 4ULL + 4096ULL;
@@ -2819,7 +2963,10 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)hc * 2ULL * D * 4ULL, 64, NULL, &eng->bda_mtp_cat, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_BATCH_GPU * 256ULL * 4ULL, 64, NULL, &eng->bda_argmax_val, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_BATCH_GPU * 256ULL * 4ULL, 64, NULL, &eng->bda_argmax_idx, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, 1572864ULL + 16384ULL, 64, NULL, &eng->bda_qsa_split, NULL);
+    if (!sc_vk_slab_suballoc(&eng->scratch_slab, 1572864ULL + 16384ULL, 64, NULL, &eng->bda_qsa_split, NULL)) {
+        set_err(err_buf, err_cap, "scratch_slab suballoc overflow");
+        return -4;
+    }
 
     /* 5. Allocate Control/Upload slab in coherent HOST_CACHED (heap[1], 20 MiB for P=512 prefill) */
     sc_vk_mem_kind_t bar_kind = (eng->vk.mem_type_idx[SC_VK_MEM_HOST_CACHED] >= 0) ? SC_VK_MEM_HOST_CACHED : SC_VK_MEM_BAR;
@@ -2856,8 +3003,10 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->rb_slab, 4096ULL,  64, NULL, &eng->rb_shexp_gate_bda, &p_tmp); eng->rb_shexp_gate = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_g_bda, &p_tmp);   eng->rb_shexp_g    = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_u_bda, &p_tmp);   eng->rb_shexp_u    = (float *)p_tmp;
-    sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_k_cur_bda, &p_tmp);     eng->rb_k_cur      = (float *)p_tmp;
-    sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_v_cur_bda, &p_tmp);     eng->rb_v_cur      = (float *)p_tmp;
+    uint64_t kv_cur_sz = (uint64_t)SC_PF_SUB * (uint64_t)hp->n_heads_kv * (uint64_t)hp->key_length * 4ULL;
+    if (kv_cur_sz < 131072ULL) kv_cur_sz = 131072ULL;
+    sc_vk_slab_suballoc(&eng->rb_slab, kv_cur_sz, 64, NULL, &eng->rb_k_cur_bda, &p_tmp);    eng->rb_k_cur      = (float *)p_tmp;
+    sc_vk_slab_suballoc(&eng->rb_slab, kv_cur_sz, 64, NULL, &eng->rb_v_cur_bda, &p_tmp);    eng->rb_v_cur      = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, max_act, 64, &eng->rb_h_nextn_off, &eng->rb_h_nextn_bda, &p_tmp);
     eng->rb_h_nextn = (float *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, moe_one_sz, 64, NULL, &eng->rb_moe_shexp_bda, &p_tmp); eng->rb_moe_shexp = (float *)p_tmp;
@@ -3745,6 +3894,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_soa_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
     }
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix_pf);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa);
@@ -3752,6 +3902,18 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_m64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_m64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_m64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_m64_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_m64_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_m64_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_lds);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_lds);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_lds_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_lds_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_lds_w64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_f32_m64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_combine_norm);
@@ -5824,7 +5986,7 @@ static int forward_prefill_chunk_gpu(
             if (rc != 0) break;
         }
 
-        /* ---- Phase A (LL6 M=16 + LL7 chained reduce): Tiled GEMM + Streaming M=16 DeltaNet + QSA + Router ---- */
+        /* ---- Phase A (P3-5 M=64 + LL7 chained reduce): LDS-Streaming GEMM + Split-J M=64 DeltaNet + QSA + Router ---- */
         double t_pa = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
         if (chained_cmd != VK_NULL_HANDLE) {
             cmd = chained_cmd;
@@ -5842,16 +6004,8 @@ static int forward_prefill_chunk_gpu(
             VkDeviceAddress shexp_sub  = eng->bda_pf_shexp  + (uint64_t)sub * D * 4ULL;
 
             if (sb > 0U) sc_vk_cmd_barrier_compute(cmd);
-            for (uint32_t h0 = 0U; h0 < sm; h0 += SC_MAX_BATCH_GPU) {
-                uint32_t hm = sm - h0;
-                if (hm > SC_MAX_BATCH_GPU) hm = SC_MAX_BATCH_GPU;
-                if (h0 > 0U) sc_vk_cmd_barrier_compute(cmd);
-                cmd_hc_mix(eng, cmd, res_sub + (uint64_t)h0 * hc_dim * 4ULL,
-                           L->hc_attn_norm, &L->hc_attn_down_inj, NULL, &L->hc_attn_up,
-                           eng->bda_cur    + (uint64_t)h0 * D * 4ULL,
-                           eng->bda_cur_q8 + (uint64_t)h0 * (D >> 5U) * 36ULL,
-                           eng->bda_inject + (uint64_t)h0 * hc * 4ULL, hm);
-            }
+            cmd_hc_mix(eng, cmd, res_sub, L->hc_attn_norm, &L->hc_attn_down_inj, NULL, &L->hc_attn_up,
+                       eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, sm);
             sc_vk_cmd_barrier_compute(cmd);
 
             if (is_recr) {
@@ -5873,16 +6027,33 @@ static int forward_prefill_chunk_gpu(
                 sc_vk_cmd_barrier_compute(cmd);
 
                 const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
-                pc_deltanet_ckpt_t dn1 = {
-                    .qkv_in_bda = eng->bda_b3, .qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
-                    .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
-                    .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
-                    .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
-                    .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
-                    .out_q8 = ssm_q8 ? 1U : 0U
-                };
-                sc_vk_cmd_dispatch(cmd, (sm > SC_MAX_BATCH_GPU) ? &eng->p_deltanet_prefill : &eng->p_deltanet_ckpt,
-                                   &dn1, hp->ssm_time_step_rank, 1U, 1U);
+                if (sm > SC_MAX_BATCH_GPU) {
+                    pc_deltanet_ckpt_t dn1 = {
+                        .qkv_in_bda = eng->bda_b3, .qkv_out_bda = eng->bda_b4,
+                        .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
+                        .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
+                        .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
+                        .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                        .out_q8 = ssm_q8 ? 1U : 0U
+                    };
+                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_prefill, &dn1, hp->ssm_time_step_rank, 8U, 1U);
+                    sc_vk_cmd_barrier_compute(cmd);
+                    pc_deltanet_ckpt_t dn2 = dn1;
+                    dn2.qkv_in_bda  = eng->bda_b4;
+                    dn2.qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4;
+                    dn2.mode        = 2U;
+                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_prefill, &dn2, hp->ssm_time_step_rank, (sm + 1U) >> 1U, 1U);
+                } else {
+                    pc_deltanet_ckpt_t dn1 = {
+                        .qkv_in_bda = eng->bda_b3, .qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
+                        .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
+                        .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
+                        .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
+                        .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                        .out_q8 = ssm_q8 ? 1U : 0U
+                    };
+                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn1, hp->ssm_time_step_rank, 1U, 1U);
+                }
                 sc_vk_cmd_barrier_compute(cmd);
 
                 cmd_matvec(eng, cmd, &L->ssm_out, eng->bda_b4, ssm_q8 ? eng->bda_tmp_q8 : 0ULL, eng->bda_out, sm, 0U, 1.0f);
@@ -5893,7 +6064,7 @@ static int forward_prefill_chunk_gpu(
                 const uint32_t n_hkv = hp->n_heads_kv;
                 const uint32_t hdim  = hp->key_length;
                 const uint32_t kpool = (uint32_t)hp->compress_ratios[il];
-                const uint64_t qoff0 = 573440ULL + (uint64_t)sb * 1024ULL;
+                const uint64_t qoff0 = 573440ULL + (uint64_t)sb * 4096ULL;
                 uint8_t       *qptr0 = eng->bar_pf_ctrl_ptr + qoff0;
                 VkDeviceAddress qbda0 = eng->bar_pf_ctrl_bda + qoff0;
 
@@ -5903,8 +6074,8 @@ static int forward_prefill_chunk_gpu(
 
                 uint32_t n_pool_total = (kpool > 0U) ? ((pos + sm) / kpool) : 0U;
                 uint32_t top_k_pools  = (kpool > 0U) ? (hp->idx_top_k / kpool) : 0U;
-                uint32_t new_pools[16], n_new_pools = 0U;
-                int32_t  new_ppos[16];
+                uint32_t new_pools[64], n_new_pools = 0U;
+                int32_t  new_ppos[64];
                 if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda) {
                     VkDeviceAddress kraw_dst = qc->idx_raw_bda + (uint64_t)pos * hp->idx_key_length * 4ULL;
                     cmd_matvec(eng, cmd, &L->idx_k_proj, eng->bda_cur, eng->bda_cur_q8, kraw_dst, sm, 0U, 1.0f);
@@ -5913,7 +6084,7 @@ static int forward_prefill_chunk_gpu(
                     }
                     for (uint32_t m = 0U; m < sm; ++m) {
                         uint32_t pt = pos + m;
-                        if (((pt + 1U) % kpool) == 0U && n_new_pools < 16U) {
+                        if (((pt + 1U) % kpool) == 0U && n_new_pools < 64U) {
                             new_pools[n_new_pools] = pt / kpool;
                             new_ppos[n_new_pools]  = (int32_t)((pt / kpool) * kpool);
                             n_new_pools++;
@@ -5937,11 +6108,11 @@ static int forward_prefill_chunk_gpu(
                 sc_vk_cmd_dispatch(cmd, &eng->p_rmsnorm_rope, &pr_k, n_hkv, sm, 1U);
 
                 if (n_new_pools > 0U) {
-                    memcpy(qptr0 + 0U,  new_pools, n_new_pools * sizeof(uint32_t));
-                    memcpy(qptr0 + 64U, new_ppos,  n_new_pools * sizeof(int32_t));
+                    memcpy(qptr0 + 0U,   new_pools, n_new_pools * sizeof(uint32_t));
+                    memcpy(qptr0 + 256U, new_ppos,  n_new_pools * sizeof(int32_t));
                     pc_qsa_idx_t pi0 = {
                         .a_bda = qc->idx_raw_bda, .b_bda = qc->idx_pool_bda, .c_bda = L->idx_k_norm,
-                        .d_bda = qbda0 + 0ULL, .e_bda = qbda0 + 64ULL,
+                        .d_bda = qbda0 + 0ULL, .e_bda = qbda0 + 256ULL,
                         .n_pool = n_new_pools, .top_k_pools = hp->idx_top_k / kpool, .max_sel = 2051U,
                         .M = sm, .mode = 0U, .eps = hp->rms_eps, .theta_base = hp->rope_freq_base,
                         .rope_dim = hp->rope_dim,
@@ -5966,8 +6137,8 @@ static int forward_prefill_chunk_gpu(
                     uint32_t qm   = sm - qsub;
                     if (qm > SC_MAX_BATCH_GPU) qm = SC_MAX_BATCH_GPU;
                     uint32_t qpos = pos + qsub;
-                    uint8_t        *qptr = qptr0 + 128U + qi * 192U;
-                    VkDeviceAddress qbda = qbda0 + 128ULL + (uint64_t)qi * 192ULL;
+                    uint8_t        *qptr = qptr0 + 512U + qi * 192U;
+                    VkDeviceAddress qbda = qbda0 + 512ULL + (uint64_t)qi * 192ULL;
                     VkDeviceAddress qb_s = eng->bda_b0 + (uint64_t)qsub * n_hq * hdim * 2ULL * 4ULL;
                     VkDeviceAddress b1_s = eng->bda_b1 + (uint64_t)qsub * hp->idx_head_count * hp->idx_key_length * 4ULL;
                     VkDeviceAddress b2_s = eng->bda_b2 + (uint64_t)qsub * n_hq * hdim * 4ULL;
@@ -6056,21 +6227,12 @@ static int forward_prefill_chunk_gpu(
             }
 
             /* Fused HC Attn Combine + HC FFN Mix -> writes directly into bda_pf_cur_q8 & bda_pf_inject */
-            for (uint32_t h0 = 0U; h0 < sm; h0 += SC_MAX_BATCH_GPU) {
-                uint32_t hm = sm - h0;
-                if (hm > SC_MAX_BATCH_GPU) hm = SC_MAX_BATCH_GPU;
-                if (h0 > 0U) sc_vk_cmd_barrier_compute(cmd);
-                cmd_hc_mix_ex(eng, cmd, res_sub + (uint64_t)h0 * hc_dim * 4ULL,
-                              eng->bda_out    + (uint64_t)h0 * D * 4ULL,
-                              eng->bda_inject + (uint64_t)h0 * hc * 4ULL,
-                              L->hc_ffn_norm, &L->hc_ffn_down_inj, NULL, &L->hc_ffn_up,
-                              eng->bda_cur + (uint64_t)h0 * D * 4ULL,
-                              cur_q8_sub   + (uint64_t)h0 * (D >> 5U) * 36ULL,
-                              inj_sub      + (uint64_t)h0 * hc * 4ULL, hm);
-            }
+            cmd_hc_mix_ex(eng, cmd, res_sub, eng->bda_out, eng->bda_inject,
+                          L->hc_ffn_norm, &L->hc_ffn_down_inj, NULL, &L->hc_ffn_up,
+                          eng->bda_cur, cur_q8_sub, inj_sub, sm);
             sc_vk_cmd_barrier_compute(cmd);
 
-            /* Router -> writes directly into rb_router_* + sub offsets (M <= 16!) */
+            /* Router -> writes directly into rb_router_* + sub offsets (M <= 64!) */
             cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, cur_q8_sub, eng->bda_b0, sm, 0U, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
             pc_router_t prt = {
