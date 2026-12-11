@@ -2000,7 +2000,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
                     { 2, 2U * sizeof(uint32_t), sizeof(uint32_t) }
                 };
                 VkSpecializationInfo si = { 3, entries, sizeof(vals), vals };
-                LOAD_PIPE(eng->p_moe_swiglu[ec][stg][ms], "moe_expert_swiglu.spv", sizeof(pc_moe_swiglu_t), 32U, &si);
+                LOAD_PIPE(eng->p_moe_swiglu[ec][stg][ms], "moe_expert_swiglu_fast.spv", sizeof(pc_moe_swiglu_t), 32U, &si);
             }
         }
     }
@@ -3098,8 +3098,8 @@ static void cmd_dispatch_expert_batch(
     const sc_vk_pipeline_t *p1 = &eng->p_moe_swiglu[exp_class][1][ms];
     uint32_t sg0  = p0->subgroup_size ? p0->subgroup_size : 32U;
     uint32_t sg1  = p1->subgroup_size ? p1->subgroup_size : 32U;
-    uint32_t rpw0 = 128U / sg0;
-    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (256U / sg1) : (128U / sg1);
+    uint32_t rpw0 = 64U / sg0;
+    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (128U / sg1) : (64U / sg1);
     uint32_t gx0  = (F + rpw0 - 1U) / rpw0;
     uint32_t gx1  = (H + rpw1 - 1U) / rpw1;
 
@@ -3154,7 +3154,7 @@ static void cmd_dispatch_expert_batch(
     if (do_shexp) {
         if (sh_ec >= 0) {
             const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][ms];
-            uint32_t srpw0 = 128U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
+            uint32_t srpw0 = 64U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
             pc_moe_swiglu_t pc = {
                 .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
                 .x_q8_bda = eng->bda_cur_q8, .out_bda = shexp_inter_bda,
@@ -3206,7 +3206,7 @@ static void cmd_dispatch_expert_batch(
         if (sh_ec >= 0) {
             const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[sh_ec][1][ms];
             uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
-            uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (256U / ssg1) : (128U / ssg1);
+            uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (128U / ssg1) : (64U / ssg1);
             pc_moe_swiglu_t pc = {
                 .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
                 .x_q8_bda = shexp_inter_q8_bda, .out_bda = eng->bda_moe_shexp,
@@ -4671,8 +4671,8 @@ static void cmd_dispatch_pf_descs(
     const sc_vk_pipeline_t *p1 = &eng->p_moe_swiglu[exp_class][1][2];
     uint32_t sg0  = p0->subgroup_size ? p0->subgroup_size : 32U;
     uint32_t sg1  = p1->subgroup_size ? p1->subgroup_size : 32U;
-    uint32_t rpw0 = 128U / sg0;
-    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (256U / sg1) : (128U / sg1);
+    uint32_t rpw0 = 64U / sg0;
+    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (128U / sg1) : (64U / sg1);
     uint32_t gx0  = (F + rpw0 - 1U) / rpw0;
     uint32_t gx1  = (H + rpw1 - 1U) / rpw1;
 
@@ -5277,9 +5277,9 @@ static int forward_prefill_chunk_gpu(
                     uint32_t sms = m_spec_idx(sm);
                     const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][sms];
                     const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[sh_ec][1][sms];
-                    uint32_t srpw0 = 128U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
+                    uint32_t srpw0 = 64U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
                     uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
-                    uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (256U / ssg1) : (128U / ssg1);
+                    uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (128U / ssg1) : (64U / ssg1);
                     if (sub > 0U) sc_vk_cmd_barrier_compute(cmd);
                     float sgv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                     for (uint32_t m = 0U; m < sm; ++m) sgv[m] = eng->rb_shexp_gate[sub + m];
