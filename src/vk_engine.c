@@ -3425,13 +3425,13 @@ static int run_gpu_layer(
         const uint32_t val_dim  = hp->ssm_state_size * hp->ssm_time_step_rank;
         const VkDeviceAddress cur_q8 = eng->bda_cur_q8;
 
-        /* Split attn_qkv_gate rows into contiguous qkv_in (b0) and z_in (b1) */
-        cmd_matvec_rows(eng, cmd, &L->attn_qkv_gate, 0U, conv_dim, eng->bda_cur, cur_q8, eng->bda_b0, M, 0U, 1.0f);
-        cmd_matvec_rows(eng, cmd, &L->attn_qkv_gate, conv_dim, val_dim, eng->bda_cur, cur_q8, eng->bda_b1, M, 0U, 1.0f);
+        /* Merged attn_qkv_gate (12,288 rows -> b0 [M, 12288]: 0..8191 qkv, 8192..12287 z) */
+        (void)val_dim;
+        cmd_matvec(eng, cmd, &L->attn_qkv_gate, eng->bda_cur, cur_q8, eng->bda_b0, M, 0U, 1.0f);
         cmd_matvec(eng, cmd, &L->ssm_beta_alpha, eng->bda_cur, cur_q8, eng->bda_b2, M, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
-        /* Coalesced Wave32 DeltaNet mode 0 + mode 1 with inline register checkpointing & Q8_1 output! */
+        /* Coalesced 256-thread Wave32 DeltaNet mode 0 + mode 1 with inline register checkpointing & Q8_1 output! */
         const uint32_t dn_save = (save_ckpts && n_save > 0U) ? n_save : 0U;
         const uint64_t ck_base_bda = dn_save ? (eng->ckpt_slab.bda + (uint64_t)ckpt_base * eng->state_slab.size) : 0ULL;
 
@@ -3442,7 +3442,7 @@ static int run_gpu_layer(
             .ckpt_bda = dn_save ? (ck_base_bda + rs->conv_off) : 0ULL,
             .ckpt_stride = eng->state_slab.size, .n_save = dn_save, .out_q8 = 0U
         };
-        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 128U, 1U, 1U);
+        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
         sc_vk_cmd_barrier_compute(cmd);
 
         const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
@@ -3450,7 +3450,7 @@ static int run_gpu_layer(
             .qkv_in_bda   = eng->bda_b3,
             .qkv_out_bda  = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
             .state_bda    = rs->ssm_bda,
-            .w_conv_or_z  = eng->bda_b1,
+            .w_conv_or_z  = eng->bda_b0,
             .ba_bda       = eng->bda_b2,
             .ssm_dt_bda   = L->ssm_dt,
             .ssm_a_bda    = L->ssm_a,
@@ -4591,8 +4591,8 @@ static int forward_prefill_chunk_gpu(
                 const uint32_t conv_dim = hp->ssm_state_size * hp->ssm_group_count * 2U +
                                           hp->ssm_state_size * hp->ssm_time_step_rank;
                 const uint32_t val_dim  = hp->ssm_state_size * hp->ssm_time_step_rank;
-                cmd_matvec_rows(eng, cmd, &L->attn_qkv_gate, 0U, conv_dim, eng->bda_cur, eng->bda_cur_q8, eng->bda_b0, sm, 0U, 1.0f);
-                cmd_matvec_rows(eng, cmd, &L->attn_qkv_gate, conv_dim, val_dim, eng->bda_cur, eng->bda_cur_q8, eng->bda_b1, sm, 0U, 1.0f);
+                (void)val_dim;
+                cmd_matvec(eng, cmd, &L->attn_qkv_gate, eng->bda_cur, eng->bda_cur_q8, eng->bda_b0, sm, 0U, 1.0f);
                 cmd_matvec(eng, cmd, &L->ssm_beta_alpha, eng->bda_cur, eng->bda_cur_q8, eng->bda_b2, sm, 0U, 1.0f);
                 sc_vk_cmd_barrier_compute(cmd);
 
@@ -4601,13 +4601,13 @@ static int forward_prefill_chunk_gpu(
                     .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
                     .M = sm, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count
                 };
-                sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 128U, 1U, 1U);
+                sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
                 sc_vk_cmd_barrier_compute(cmd);
 
                 const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
                 pc_deltanet_ckpt_t dn1 = {
                     .qkv_in_bda = eng->bda_b3, .qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
-                    .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b1,
+                    .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
                     .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
                     .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
                     .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
