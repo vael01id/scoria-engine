@@ -232,7 +232,8 @@ static void print_usage(void) {
         "  -p, --prompt <text>      Single-shot prompt text (omit for interactive chat)\n"
         "  -i, --interactive        Interactive multi-turn terminal chat (default if no -p/--serve)\n"
         "  --chat                   Wrap single-shot -p prompt in Qwen4 ChatML template\n"
-        "  -n, --max-tokens <n>     Max generated tokens (default 256)\n"
+        "  --no-think               Skip <think> reasoning block (direct answer; toggle via /think)\n"
+        "  -n, --max-tokens <n>     Max generated tokens (default 256 single-shot, 2048 interactive)\n"
         "  --ctx <n>                Context length (default 16384 Q8_0 / 8192 F16)\n"
         "  --kv-f16                 Use FP16 KV cache instead of Q8_0\n"
         "  --backbone-exact         Keep Q8_0 backbone (default)\n"
@@ -270,10 +271,12 @@ int main(int argc, char **argv) {
     const char *bind_host = "127.0.0.1";
     const char *save_hot_path = NULL;
     int32_t     max_tok   = 256;
+    bool        max_tok_set = false;
     uint16_t    serve_port = 0;
     size_t      prefix_slots = SC_HTTP_DEFAULT_CACHE_SLOTS;
     bool        wrap_chat = false;
     bool        interactive = false;
+    bool        no_think = false;
     sc_spec_sample_params_t sp = { .temperature = 0.0f, .top_k = 40, .top_p = 0.95f };
 
     for (int i = 1; i < argc; ++i) {
@@ -295,8 +298,11 @@ int main(int argc, char **argv) {
             interactive = true;
         } else if (strcmp(argv[i], "--chat") == 0) {
             wrap_chat = true;
+        } else if (strcmp(argv[i], "--no-think") == 0) {
+            no_think = true;
         } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--max-tokens") == 0) && i + 1 < argc) {
             max_tok = (int32_t)strtol(argv[++i], NULL, 10);
+            max_tok_set = true;
         } else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) {
             ecfg.max_ctx = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--kv-f16") == 0) {
@@ -450,6 +456,7 @@ int main(int argc, char **argv) {
     } else if (interactive || !prompt) {
         SetConsoleOutputCP(CP_UTF8);
         SetConsoleCP(CP_UTF8);
+        if (!max_tok_set) max_tok = 2048;
         const uint32_t eff_ctx  = ecfg.max_ctx ? ecfg.max_ctx : (ecfg.kv_f16 ? 8192U : 16384U);
         const size_t   hist_cap = (size_t)eff_ctx + 64U;
         int32_t       *hist     = (int32_t *)malloc(hist_cap * sizeof(int32_t));
@@ -457,8 +464,9 @@ int main(int argc, char **argv) {
         char           line[8192];
 
         fprintf(stderr,
-                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d). Commands: /reset, /exit\n",
-                eff_ctx, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0, max_tok);
+                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d, think=%s). Commands: /think, /reset, /exit\n",
+                eff_ctx, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0, max_tok,
+                no_think ? "off" : "on");
         sc_engine_reset_state(app.eng);
 
         for (;;) {
@@ -473,6 +481,11 @@ int main(int argc, char **argv) {
             while (llen > 0U && (line[llen - 1U] == '\n' || line[llen - 1U] == '\r')) line[--llen] = '\0';
             if (llen == 0U) continue;
             if (strcmp(line, "/exit") == 0 || strcmp(line, "/quit") == 0) break;
+            if (strcmp(line, "/think") == 0) {
+                no_think = !no_think;
+                fprintf(stderr, "[scoria] thinking mode: %s\n", no_think ? "OFF (direct answer)" : "ON");
+                continue;
+            }
             if (strcmp(line, "/reset") == 0) {
                 sc_engine_reset_state(app.eng);
                 hist_len = 0U;
@@ -480,12 +493,14 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            size_t msg_cap = llen + 128U;
+            const char *asst_open = no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                             : "<|im_start|>assistant\n";
+            size_t msg_cap = llen + 160U;
             char  *msg_buf = (char *)malloc(msg_cap);
             if (hist_len == 0U) {
-                snprintf(msg_buf, msg_cap, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", line);
+                snprintf(msg_buf, msg_cap, "<|im_start|>user\n%s<|im_end|>\n%s", line, asst_open);
             } else {
-                snprintf(msg_buf, msg_cap, "\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", line);
+                snprintf(msg_buf, msg_cap, "\n<|im_start|>user\n%s<|im_end|>\n%s", line, asst_open);
             }
             int need_ids = sc_tok_encode(&app.tok, msg_buf, strlen(msg_buf), NULL, 0U, true);
             if (need_ids < 0) need_ids = -need_ids;
@@ -493,7 +508,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[scoria] context limit reached, resetting conversation.\n");
                 sc_engine_reset_state(app.eng);
                 hist_len = 0U;
-                snprintf(msg_buf, msg_cap, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", line);
+                snprintf(msg_buf, msg_cap, "<|im_start|>user\n%s<|im_end|>\n%s", line, asst_open);
             }
             int n_new = sc_tok_encode(&app.tok, msg_buf, strlen(msg_buf),
                                       hist + hist_len, hist_cap - hist_len, true);
@@ -581,10 +596,11 @@ int main(int argc, char **argv) {
         char *chat_buf = NULL;
         const char *text_in = prompt;
         if (wrap_chat) {
-            size_t need = strlen(prompt) + 128U;
+            const char *asst_open = no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                             : "<|im_start|>assistant\n";
+            size_t need = strlen(prompt) + 160U;
             chat_buf = (char *)malloc(need);
-            snprintf(chat_buf, need,
-                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", prompt);
+            snprintf(chat_buf, need, "<|im_start|>user\n%s<|im_end|>\n%s", prompt, asst_open);
             text_in = chat_buf;
         }
         size_t text_len = strlen(text_in);
