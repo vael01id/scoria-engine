@@ -302,6 +302,7 @@ typedef struct {
     uint32_t        ne0;  /* K */
     uint32_t        ne1;  /* N */
     uint64_t        row_bytes;
+    bool            is_q8_soa;
 } sc_gpu_mat_t;
 
 typedef struct {
@@ -904,7 +905,7 @@ static void cmd_matvec_rows(
         .M     = M,
         .accum = accum,
         .scale = scale,
-        .pad   = 0U
+        .pad   = mat->is_q8_soa ? 1U : 0U
     };
     uint32_t rows_per_wg = 128U / (p->subgroup_size ? p->subgroup_size : 32U);
     uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
@@ -978,8 +979,8 @@ static void cmd_hc_mix_ex(
     cmd_matvec_rows(eng, cmd, wd, 0U, down_rows, xn, xn_q8, lo, M, 0U, inv_hc);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 3. Fused SiLU(lo) + inject + W_up(Q8_0, 0 dead lanes) + Pre-gated mean + Q8_1 in ONE dispatch! */
-    if (w_up->type == SC_TYPE_Q8_0 && hc_lr == 256U && (D & 31U) == 0U && hc <= 4U) {
+    /* 3. Fused SiLU(lo) + inject + W_up(Q8_0 SOA, 0 dead lanes) + Pre-gated mean + Q8_1 in ONE dispatch! */
+    if (w_up->type == SC_TYPE_Q8_0 && w_up->is_q8_soa && hc_lr == 256U && (D & 31U) == 0U && hc <= 4U) {
         pc_hc_up_mix_t pum = {
             .lo_bda     = lo,
             .w_up_bda   = w_up->bda,
@@ -1477,6 +1478,7 @@ typedef struct {
     uint32_t        slab_idx;
     uint64_t        slab_off;
     VkDeviceAddress bda;
+    bool            is_q8_soa;
 } sc_res_loc_t;
 
 static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap) {
@@ -1593,31 +1595,75 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         }
 
         if (locs[i].src_type == locs[i].dst_type) {
-            /* Direct chunked copy via staging_slab (128 MiB -> 64 MiB chunks) */
-            uint64_t done = 0;
-            while (done < t->nbytes) {
-                uint64_t chunk = t->nbytes - done;
-                if (chunk > SC_UPLOAD_CHUNK_BYTES) chunk = SC_UPLOAD_CHUNK_BYTES;
-                if (fread(eng->staging_slab.mapped, 1U, (size_t)chunk, fp1) != (size_t)chunk) {
-                    VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
-                    set_err(err_buf, err_cap, "read failed for %s", t->name);
-                    return -8;
+            bool do_q8_soa = (locs[i].src_type == SC_TYPE_Q8_0 &&
+                              t->n_dims >= 2U &&
+                              t->dims[0] >= 256ULL &&
+                              (t->dims[0] & 255ULL) == 0ULL &&
+                              !strstr(t->name, "_shexp"));
+            if (do_q8_soa) {
+                /* Per-row SOA repack (0 extra bytes, 16B-aligned uvec4 qs + contiguous f16 d) */
+                uint64_t nb = t->dims[0] >> 5U;
+                uint64_t rb = nb * 34ULL;
+                uint64_t n_rows = t->nbytes / rb;
+                uint64_t rows_per_chunk = SC_UPLOAD_CHUNK_BYTES / rb;
+                if (rows_per_chunk == 0ULL) rows_per_chunk = 1ULL;
+                uint64_t r_done = 0ULL;
+                while (r_done < n_rows) {
+                    uint64_t rc = n_rows - r_done;
+                    if (rc > rows_per_chunk) rc = rows_per_chunk;
+                    uint64_t cbytes = rc * rb;
+                    if (fread(io_tmp, 1U, (size_t)cbytes, fp1) != (size_t)cbytes) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        set_err(err_buf, err_cap, "read failed for %s", t->name);
+                        return -8;
+                    }
+                    uint8_t *dst_base = (uint8_t *)eng->staging_slab.mapped;
+                    for (uint64_t r = 0ULL; r < rc; ++r) {
+                        const uint8_t *sr = io_tmp + r * rb;
+                        uint8_t       *dq = dst_base + r * rb;
+                        uint16_t      *dd = (uint16_t *)(dq + nb * 32ULL);
+                        for (uint64_t b = 0ULL; b < nb; ++b) {
+                            const uint8_t *sb = sr + b * 34ULL;
+                            memcpy(&dd[b], sb, 2U);
+                            memcpy(dq + b * 32ULL, sb + 2ULL, 32U);
+                        }
+                    }
+                    if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                                dst_slab->buffer, locs[i].slab_off + r_done * rb, cbytes)) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        set_err(err_buf, err_cap, "vk copy failed for %s", t->name);
+                        return -9;
+                    }
+                    r_done += rc;
                 }
-                /* Also capture host copies of mtp.enorm / mtp.hnorm */
-                if (strstr(t->name, ".nextn.enorm.weight") && done == 0) {
-                    eng->mtp_enorm_host = (float *)malloc((size_t)t->nbytes);
-                    if (eng->mtp_enorm_host) memcpy(eng->mtp_enorm_host, eng->staging_slab.mapped, (size_t)t->nbytes);
-                } else if (strstr(t->name, ".nextn.hnorm.weight") && done == 0) {
-                    eng->mtp_hnorm_host = (float *)malloc((size_t)t->nbytes);
-                    if (eng->mtp_hnorm_host) memcpy(eng->mtp_hnorm_host, eng->staging_slab.mapped, (size_t)t->nbytes);
+                locs[i].is_q8_soa = true;
+            } else {
+                /* Direct chunked copy via staging_slab (128 MiB -> 64 MiB chunks) */
+                uint64_t done = 0;
+                while (done < t->nbytes) {
+                    uint64_t chunk = t->nbytes - done;
+                    if (chunk > SC_UPLOAD_CHUNK_BYTES) chunk = SC_UPLOAD_CHUNK_BYTES;
+                    if (fread(eng->staging_slab.mapped, 1U, (size_t)chunk, fp1) != (size_t)chunk) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        set_err(err_buf, err_cap, "read failed for %s", t->name);
+                        return -8;
+                    }
+                    /* Also capture host copies of mtp.enorm / mtp.hnorm */
+                    if (strstr(t->name, ".nextn.enorm.weight") && done == 0) {
+                        eng->mtp_enorm_host = (float *)malloc((size_t)t->nbytes);
+                        if (eng->mtp_enorm_host) memcpy(eng->mtp_enorm_host, eng->staging_slab.mapped, (size_t)t->nbytes);
+                    } else if (strstr(t->name, ".nextn.hnorm.weight") && done == 0) {
+                        eng->mtp_hnorm_host = (float *)malloc((size_t)t->nbytes);
+                        if (eng->mtp_hnorm_host) memcpy(eng->mtp_hnorm_host, eng->staging_slab.mapped, (size_t)t->nbytes);
+                    }
+                    if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                                dst_slab->buffer, locs[i].slab_off + done, chunk)) {
+                        VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
+                        set_err(err_buf, err_cap, "vk copy failed for %s", t->name);
+                        return -9;
+                    }
+                    done += chunk;
                 }
-                if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
-                                            dst_slab->buffer, locs[i].slab_off + done, chunk)) {
-                    VirtualFree(io_tmp, 0, MEM_RELEASE); fclose(fp1); free(locs);
-                    set_err(err_buf, err_cap, "vk copy failed for %s", t->name);
-                    return -9;
-                }
-                done += chunk;
             }
         } else if (locs[i].dst_type == SC_TYPE_F32) {
             /* BF16 / F16 / quant -> F32 (vectors / ple_conv1d, always small <= few MiB) */
@@ -1726,6 +1772,7 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
             (out_m).ne0       = (uint32_t)_ti->dims[0]; \
             (out_m).ne1       = (_ti->n_dims >= 2U) ? (uint32_t)_ti->dims[1] : 1U; \
             (out_m).row_bytes = (uint64_t)sc_quant_row_bytes(locs[_k].dst_type, (size_t)_ti->dims[0]); \
+            (out_m).is_q8_soa = locs[_k].is_q8_soa; \
         } \
     } \
 } while (0)

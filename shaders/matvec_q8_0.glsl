@@ -22,22 +22,66 @@ void main() {
     uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     if (row >= pc.N) return;
 
-    BlockQ8_0Buf W = BlockQ8_0Buf(pc.w_bda);
     BlockQ8_1Buf X = BlockQ8_1Buf(pc.x_bda);
     F32Buf       Y = F32Buf(pc.y_bda);
 
-    uint nb     = pc.K >> 5u;
-    uint w_base = row * nb;
-    uint lane   = gl_SubgroupInvocationID;
-    uint sg_sz  = gl_SubgroupSize;
+    uint nb    = pc.K >> 5u;
+    uint lane  = gl_SubgroupInvocationID;
+    uint sg_sz = gl_SubgroupSize;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    for (uint b = lane; b < nb; b += sg_sz) {
-        BlockQ8_0 w = W.b[w_base + b];
-        acc0 += sc_dot_q8_0_q8_1(w, X.b[b]);
-        if (pc.M > 1u) acc1 += sc_dot_q8_0_q8_1(w, X.b[nb + b]);
-        if (pc.M > 2u) acc2 += sc_dot_q8_0_q8_1(w, X.b[2u * nb + b]);
-        if (pc.M > 3u) acc3 += sc_dot_q8_0_q8_1(w, X.b[3u * nb + b]);
+    if (pc.pad != 0u) {
+        /* Per-row SOA fast path: [nb * 2 uvec4 qs | nb float16_t d], 16B-aligned 128-bit loads */
+        uint64_t   row_bda = pc.w_bda + uint64_t(row) * uint64_t(nb * 34u);
+        U32Vec4Buf WQS     = U32Vec4Buf(row_bda);
+        F16Buf     WD      = F16Buf(row_bda + uint64_t(nb * 32u));
+        for (uint b = lane; b < nb; b += sg_sz) {
+            uvec4 q0 = WQS.d[2u * b];
+            uvec4 q1 = WQS.d[2u * b + 1u];
+            float dw = float(WD.d[b]);
+
+            BlockQ8_1 x0 = X.b[b];
+            int i0 = dotPacked4x8EXT(int(q0.x), int(x0.qs[0])) + dotPacked4x8EXT(int(q0.y), int(x0.qs[1]))
+                   + dotPacked4x8EXT(int(q0.z), int(x0.qs[2])) + dotPacked4x8EXT(int(q0.w), int(x0.qs[3]))
+                   + dotPacked4x8EXT(int(q1.x), int(x0.qs[4])) + dotPacked4x8EXT(int(q1.y), int(x0.qs[5]))
+                   + dotPacked4x8EXT(int(q1.z), int(x0.qs[6])) + dotPacked4x8EXT(int(q1.w), int(x0.qs[7]));
+            acc0 += dw * float(x0.d) * float(i0);
+
+            if (pc.M > 1u) {
+                BlockQ8_1 x1 = X.b[nb + b];
+                int i1 = dotPacked4x8EXT(int(q0.x), int(x1.qs[0])) + dotPacked4x8EXT(int(q0.y), int(x1.qs[1]))
+                       + dotPacked4x8EXT(int(q0.z), int(x1.qs[2])) + dotPacked4x8EXT(int(q0.w), int(x1.qs[3]))
+                       + dotPacked4x8EXT(int(q1.x), int(x1.qs[4])) + dotPacked4x8EXT(int(q1.y), int(x1.qs[5]))
+                       + dotPacked4x8EXT(int(q1.z), int(x1.qs[6])) + dotPacked4x8EXT(int(q1.w), int(x1.qs[7]));
+                acc1 += dw * float(x1.d) * float(i1);
+            }
+            if (pc.M > 2u) {
+                BlockQ8_1 x2 = X.b[2u * nb + b];
+                int i2 = dotPacked4x8EXT(int(q0.x), int(x2.qs[0])) + dotPacked4x8EXT(int(q0.y), int(x2.qs[1]))
+                       + dotPacked4x8EXT(int(q0.z), int(x2.qs[2])) + dotPacked4x8EXT(int(q0.w), int(x2.qs[3]))
+                       + dotPacked4x8EXT(int(q1.x), int(x2.qs[4])) + dotPacked4x8EXT(int(q1.y), int(x2.qs[5]))
+                       + dotPacked4x8EXT(int(q1.z), int(x2.qs[6])) + dotPacked4x8EXT(int(q1.w), int(x2.qs[7]));
+                acc2 += dw * float(x2.d) * float(i2);
+            }
+            if (pc.M > 3u) {
+                BlockQ8_1 x3 = X.b[3u * nb + b];
+                int i3 = dotPacked4x8EXT(int(q0.x), int(x3.qs[0])) + dotPacked4x8EXT(int(q0.y), int(x3.qs[1]))
+                       + dotPacked4x8EXT(int(q0.z), int(x3.qs[2])) + dotPacked4x8EXT(int(q0.w), int(x3.qs[3]))
+                       + dotPacked4x8EXT(int(q1.x), int(x3.qs[4])) + dotPacked4x8EXT(int(q1.y), int(x3.qs[5]))
+                       + dotPacked4x8EXT(int(q1.z), int(x3.qs[6])) + dotPacked4x8EXT(int(q1.w), int(x3.qs[7]));
+                acc3 += dw * float(x3.d) * float(i3);
+            }
+        }
+    } else {
+        BlockQ8_0Buf W = BlockQ8_0Buf(pc.w_bda);
+        uint w_base = row * nb;
+        for (uint b = lane; b < nb; b += sg_sz) {
+            BlockQ8_0 w = W.b[w_base + b];
+            acc0 += sc_dot_q8_0_q8_1(w, X.b[b]);
+            if (pc.M > 1u) acc1 += sc_dot_q8_0_q8_1(w, X.b[nb + b]);
+            if (pc.M > 2u) acc2 += sc_dot_q8_0_q8_1(w, X.b[2u * nb + b]);
+            if (pc.M > 3u) acc3 += sc_dot_q8_0_q8_1(w, X.b[3u * nb + b]);
+        }
     }
 
     acc0 = subgroupAdd(acc0);
