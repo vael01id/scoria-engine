@@ -414,6 +414,54 @@ struct sc_engine_state_snap {
     uint32_t snap_cap;
 };
 
+#define SC_PROMO_WORKERS        3U
+#define SC_ASYNC_T2_QCAP        64U
+#define SC_DEFER_T1A_T2_MAX     16U
+
+typedef struct {
+    void          *dst;
+    const uint8_t *src;
+    uint32_t       n_segs;
+    uint32_t       data_off[3];
+    uint32_t       seg_len[3];
+    uint32_t       st_slot;
+} sc_async_t2_job_t;
+
+typedef struct {
+    uint32_t st_slot;
+    void    *dst;
+    uint32_t nbytes;
+} sc_deferred_t1a_t2_t;
+
+typedef struct sc_promo_pool sc_promo_pool_t;
+typedef struct {
+    sc_promo_pool_t *pool;
+    uint32_t         wid;
+} sc_promo_worker_arg_t;
+
+struct sc_promo_pool {
+    SRWLOCK               lock;
+    CONDITION_VARIABLE    cv_work;
+    CONDITION_VARIABLE    cv_done;
+    HANDLE                threads[SC_PROMO_WORKERS];
+    sc_promo_worker_arg_t args[SC_PROMO_WORKERS];
+    bool                  initialized;
+    bool                  stop;
+
+    uint8_t              *sync_dst;
+    const uint8_t        *sync_src;
+    size_t                sync_n;
+    uint64_t              sync_gen;
+    uint32_t              sync_remain;
+
+    sc_async_t2_job_t     q[SC_ASYNC_T2_QCAP];
+    uint32_t              q_head;
+    uint32_t              q_tail;
+    volatile LONG         async_inflight;
+    bool                  slot_busy[SC_STAGING_SLOTS];
+    void                 *active_dsts[SC_STAGING_SLOTS];
+};
+
 struct sc_engine {
     sc_engine_config_t cfg;
     sc_gguf_index_t   *gguf;
@@ -459,6 +507,9 @@ struct sc_engine {
     VkCommandBuffer    open_cmd;             /* fused cross-layer command buffer (NULL when closed) */
     bool               open_cmd_has_moe_ts;  /* ts 0->1 inside open_cmd holds prev layer MoE_GPU */
     bool               open_promo_slots[SC_STAGING_EXP_SLOTS]; /* staging slots read by open_cmd copies */
+    sc_deferred_t1a_t2_t deferred_t1a_t2[SC_DEFER_T1A_T2_MAX];
+    uint32_t           n_deferred_t1a_t2;
+    sc_promo_pool_t    promo_pool;
 
     VkCommandBuffer    xfer_cmd[SC_XFER_CMDS];
     uint64_t           xfer_cmd_val[SC_XFER_CMDS];
@@ -692,6 +743,218 @@ static void sc_stream_copy(void *dst, const void *src, size_t n) {
     memcpy(d, s, n);
 }
 
+static DWORD WINAPI promo_worker_proc(LPVOID arg) {
+    sc_promo_worker_arg_t *wa = (sc_promo_worker_arg_t *)arg;
+    sc_promo_pool_t *p = wa->pool;
+    const uint32_t wid = wa->wid;
+    uint64_t my_gen = 0ULL;
+
+    AcquireSRWLockExclusive(&p->lock);
+    for (;;) {
+        if (p->sync_gen != my_gen) {
+            my_gen = p->sync_gen;
+            uint8_t       *d = p->sync_dst;
+            const uint8_t *s = p->sync_src;
+            size_t         n = p->sync_n;
+            ReleaseSRWLockExclusive(&p->lock);
+
+            size_t chunk = ((n / (SC_PROMO_WORKERS + 1U)) + 63U) & ~(size_t)63U;
+            size_t off   = (size_t)(wid + 1U) * chunk;
+            size_t end   = (wid == SC_PROMO_WORKERS - 1U) ? n : (off + chunk);
+            if (off < n) {
+                if (end > n) end = n;
+                if (end > off) sc_stream_copy(d + off, s + off, end - off);
+            }
+
+            AcquireSRWLockExclusive(&p->lock);
+            if (--p->sync_remain == 0U) WakeAllConditionVariable(&p->cv_done);
+            continue;
+        }
+        if (p->q_head != p->q_tail) {
+            sc_async_t2_job_t job = p->q[p->q_head];
+            p->q_head = (p->q_head + 1U) & (SC_ASYNC_T2_QCAP - 1U);
+            ReleaseSRWLockExclusive(&p->lock);
+
+            uint8_t *dst_p = (uint8_t *)job.dst;
+            for (uint32_t seg = 0U; seg < job.n_segs; ++seg) {
+                sc_stream_copy(dst_p, job.src + job.data_off[seg], job.seg_len[seg]);
+                dst_p += job.seg_len[seg];
+            }
+
+            AcquireSRWLockExclusive(&p->lock);
+            p->slot_busy[job.st_slot]   = false;
+            p->active_dsts[job.st_slot] = NULL;
+            InterlockedDecrement(&p->async_inflight);
+            WakeAllConditionVariable(&p->cv_done);
+            continue;
+        }
+        if (p->stop) break;
+        SleepConditionVariableSRW(&p->cv_work, &p->lock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+    return 0;
+}
+
+static void promo_pool_init(sc_promo_pool_t *p) {
+    memset(p, 0, sizeof(*p));
+    InitializeSRWLock(&p->lock);
+    InitializeConditionVariable(&p->cv_work);
+    InitializeConditionVariable(&p->cv_done);
+    bool ok = true;
+    for (uint32_t w = 0U; w < SC_PROMO_WORKERS; ++w) {
+        p->args[w].pool = p;
+        p->args[w].wid  = w;
+        p->threads[w]   = CreateThread(NULL, 0, promo_worker_proc, &p->args[w], 0, NULL);
+        if (!p->threads[w]) ok = false;
+    }
+    p->initialized = ok;
+    if (!ok) {
+        AcquireSRWLockExclusive(&p->lock);
+        p->stop = true;
+        WakeAllConditionVariable(&p->cv_work);
+        ReleaseSRWLockExclusive(&p->lock);
+        for (uint32_t w = 0U; w < SC_PROMO_WORKERS; ++w) {
+            if (p->threads[w]) {
+                WaitForSingleObject(p->threads[w], INFINITE);
+                CloseHandle(p->threads[w]);
+                p->threads[w] = NULL;
+            }
+        }
+    }
+}
+
+static void promo_pool_wait_all(sc_promo_pool_t *p) {
+    if (!p->initialized) return;
+    if (InterlockedCompareExchange(&p->async_inflight, 0, 0) == 0) return;
+    AcquireSRWLockExclusive(&p->lock);
+    while (p->async_inflight > 0) {
+        SleepConditionVariableSRW(&p->cv_done, &p->lock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
+static void promo_pool_destroy(sc_promo_pool_t *p) {
+    if (!p->initialized) return;
+    promo_pool_wait_all(p);
+    AcquireSRWLockExclusive(&p->lock);
+    p->stop = true;
+    WakeAllConditionVariable(&p->cv_work);
+    ReleaseSRWLockExclusive(&p->lock);
+    for (uint32_t w = 0U; w < SC_PROMO_WORKERS; ++w) {
+        if (p->threads[w]) {
+            WaitForSingleObject(p->threads[w], INFINITE);
+            CloseHandle(p->threads[w]);
+            p->threads[w] = NULL;
+        }
+    }
+    p->initialized = false;
+}
+
+static void promo_pool_sync_copy(sc_promo_pool_t *p, void *dst, const void *src, size_t n) {
+    if (!p->initialized || n < 262144U) {
+        sc_stream_copy(dst, src, n);
+        return;
+    }
+    size_t chunk = ((n / (SC_PROMO_WORKERS + 1U)) + 63U) & ~(size_t)63U;
+    if (chunk >= n) {
+        sc_stream_copy(dst, src, n);
+        return;
+    }
+    AcquireSRWLockExclusive(&p->lock);
+    p->sync_dst    = (uint8_t *)dst;
+    p->sync_src    = (const uint8_t *)src;
+    p->sync_n      = n;
+    p->sync_remain = SC_PROMO_WORKERS;
+    p->sync_gen++;
+    WakeAllConditionVariable(&p->cv_work);
+    ReleaseSRWLockExclusive(&p->lock);
+
+    sc_stream_copy(dst, src, chunk);
+
+    AcquireSRWLockExclusive(&p->lock);
+    while (p->sync_remain > 0U) {
+        SleepConditionVariableSRW(&p->cv_done, &p->lock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
+static void promo_pool_wait_dst(sc_promo_pool_t *p, const void *dst) {
+    if (!p->initialized || !dst) return;
+    if (InterlockedCompareExchange(&p->async_inflight, 0, 0) == 0) return;
+    AcquireSRWLockExclusive(&p->lock);
+    for (;;) {
+        bool hit = false;
+        for (uint32_t s = 0U; s < SC_STAGING_SLOTS; ++s) {
+            if (p->slot_busy[s] && p->active_dsts[s] == dst) { hit = true; break; }
+        }
+        if (!hit) break;
+        SleepConditionVariableSRW(&p->cv_done, &p->lock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
+static void promo_pool_wait_range(sc_promo_pool_t *p, uint32_t base, uint32_t cnt) {
+    if (!p->initialized || cnt == 0U) return;
+    if (InterlockedCompareExchange(&p->async_inflight, 0, 0) == 0) return;
+    AcquireSRWLockExclusive(&p->lock);
+    for (;;) {
+        bool hit = false;
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            if (p->slot_busy[base + k]) { hit = true; break; }
+        }
+        if (!hit) break;
+        SleepConditionVariableSRW(&p->cv_done, &p->lock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
+static bool promo_pool_slot_busy(sc_promo_pool_t *p, uint32_t s) {
+    if (!p->initialized) return false;
+    if (InterlockedCompareExchange(&p->async_inflight, 0, 0) == 0) return false;
+    AcquireSRWLockExclusive(&p->lock);
+    bool b = p->slot_busy[s];
+    ReleaseSRWLockExclusive(&p->lock);
+    return b;
+}
+
+static void promo_pool_enqueue_async(
+    sc_promo_pool_t *p,
+    void            *dst,
+    const uint8_t   *src,
+    uint32_t         n_segs,
+    const uint32_t  *data_off,
+    const uint32_t  *seg_len,
+    uint32_t         st_slot
+) {
+    if (!p->initialized) {
+        uint8_t *dst_p = (uint8_t *)dst;
+        for (uint32_t seg = 0U; seg < n_segs; ++seg) {
+            sc_stream_copy(dst_p, src + data_off[seg], seg_len[seg]);
+            dst_p += seg_len[seg];
+        }
+        return;
+    }
+    AcquireSRWLockExclusive(&p->lock);
+    while (p->slot_busy[st_slot] || (((p->q_tail + 1U) & (SC_ASYNC_T2_QCAP - 1U)) == p->q_head)) {
+        SleepConditionVariableSRW(&p->cv_done, &p->lock, INFINITE, 0);
+    }
+    sc_async_t2_job_t *j = &p->q[p->q_tail];
+    j->dst     = dst;
+    j->src     = src;
+    j->n_segs  = n_segs;
+    j->st_slot = st_slot;
+    for (uint32_t seg = 0U; seg < n_segs; ++seg) {
+        j->data_off[seg] = data_off[seg];
+        j->seg_len[seg]  = seg_len[seg];
+    }
+    p->slot_busy[st_slot]   = true;
+    p->active_dsts[st_slot] = dst;
+    p->q_tail = (p->q_tail + 1U) & (SC_ASYNC_T2_QCAP - 1U);
+    InterlockedIncrement(&p->async_inflight);
+    WakeConditionVariable(&p->cv_work);
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
 /* ---- Utility Helpers ---- */
 
 static void cmd_barrier_ckpt_post_copy(VkCommandBuffer cmd) {
@@ -863,6 +1126,22 @@ static void cmd_barrier_compute_to_all(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
+static void cmd_barrier_transfer_to_host(VkCommandBuffer cmd) {
+    VkMemoryBarrier2 mb = {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
+        .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT
+    };
+    VkDependencyInfo dep = {
+        .sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1U,
+        .pMemoryBarriers    = &mb
+    };
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 static void cmd_barrier_host_to_gpu(VkCommandBuffer cmd) {
     VkMemoryBarrier2 mb = {
         .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -896,6 +1175,20 @@ static double ts_delta_ms(sc_engine_t *eng, uint32_t a, uint32_t b) {
     return ns * 1e-6;
 }
 
+static void finish_open_promo_gpu(sc_engine_t *eng) {
+    memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+    for (uint32_t i = 0U; i < eng->n_deferred_t1a_t2; ++i) {
+        const sc_deferred_t1a_t2_t *d = &eng->deferred_t1a_t2[i];
+        uint32_t off0 = 0U;
+        uint32_t len0 = d->nbytes;
+        promo_pool_wait_dst(&eng->promo_pool, d->dst);
+        promo_pool_enqueue_async(&eng->promo_pool, d->dst,
+                                 (const uint8_t *)eng->staging_slab.mapped + (size_t)d->st_slot * SC_STAGING_SLOT_BYTES,
+                                 1U, &off0, &len0, d->st_slot);
+    }
+    eng->n_deferred_t1a_t2 = 0U;
+}
+
 static void flush_open_cmd(sc_engine_t *eng) {
     if (eng->open_cmd != VK_NULL_HANDLE) {
         VkCommandBuffer cmd = eng->open_cmd;
@@ -906,7 +1199,7 @@ static void flush_open_cmd(sc_engine_t *eng) {
             eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
         }
         eng->open_cmd_has_moe_ts = false;
-        memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+        finish_open_promo_gpu(eng);
     }
 }
 
@@ -1120,15 +1413,23 @@ static VkDeviceAddress staging_slot_bda(const sc_engine_t *eng, uint32_t slot) {
 static uint32_t alloc_staging_slot(sc_engine_t *eng, const bool *in_use_mask) {
     uint64_t done_xfer = 0;
     sc_vk_timeline_value(&eng->vk, eng->xfer_sem, &done_xfer);
-    for (uint32_t pass = 0; pass < 2U; ++pass) {
-        for (uint32_t k = 0; k < SC_STAGING_EXP_SLOTS; ++k) {
-            uint32_t s = (eng->st_ring_cursor + k) % SC_STAGING_EXP_SLOTS;
-            if (in_use_mask && in_use_mask[s]) continue;
-            if (eng->open_promo_slots[s]) continue;
-            if (pass == 0 && eng->st_busy_xfer[s] > done_xfer) continue;
-            if (eng->st_busy_xfer[s] > done_xfer) xfer_wait(eng, eng->st_busy_xfer[s]);
-            eng->st_ring_cursor = (s + 1U) % SC_STAGING_EXP_SLOTS;
-            return s;
+    for (uint32_t attempt = 0U; attempt < 2U; ++attempt) {
+        for (uint32_t pass = 0; pass < 2U; ++pass) {
+            for (uint32_t k = 0; k < SC_STAGING_EXP_SLOTS; ++k) {
+                uint32_t s = (eng->st_ring_cursor + k) % SC_STAGING_EXP_SLOTS;
+                if (in_use_mask && in_use_mask[s]) continue;
+                if (eng->open_promo_slots[s]) continue;
+                if (promo_pool_slot_busy(&eng->promo_pool, s)) continue;
+                if (pass == 0 && eng->st_busy_xfer[s] > done_xfer) continue;
+                if (eng->st_busy_xfer[s] > done_xfer) xfer_wait(eng, eng->st_busy_xfer[s]);
+                eng->st_ring_cursor = (s + 1U) % SC_STAGING_EXP_SLOTS;
+                return s;
+            }
+        }
+        if (attempt == 0U && InterlockedCompareExchange(&eng->promo_pool.async_inflight, 0, 0) > 0) {
+            promo_pool_wait_all(&eng->promo_pool);
+        } else {
+            break;
         }
     }
     return UINT32_MAX;
@@ -1183,6 +1484,7 @@ static void execute_promotions(
     /* Run all cache transfers on Queue 0 with transfer->compute barriers to eliminate
      * AMD RDNA 2 WDDM dual-queue (Queue 1 <-> Queue 0) L2 / ext_host coherency hazards. */
     comp_wait(eng, wait_comp_val);
+    promo_pool_wait_all(&eng->promo_pool);
 
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint32_t gpu_copies = 0;
@@ -2534,6 +2836,7 @@ static void record_mem_peaks(sc_engine_t *eng) {
 void sc_engine_reset_state(sc_engine_t *eng) {
     if (!eng) return;
     flush_open_cmd(eng);
+    promo_pool_wait_all(&eng->promo_pool);
     comp_wait(eng, eng->comp_val);
     xfer_wait(eng, eng->xfer_val);
     markov_drain_unused(eng);
@@ -3009,6 +3312,7 @@ int sc_engine_create(
 
     eng->markov = (sc_markov_entry_t *)calloc((size_t)SC_N_LAYERS * SC_N_EXPERTS, sizeof(sc_markov_entry_t));
     eng->markov_active = cfg->prefetch_markov;
+    promo_pool_init(&eng->promo_pool);
 
     sc_engine_reset_state(eng);
     if (cfg->warm_cache_path && cfg->warm_cache_path[0] != '\0') {
@@ -3021,6 +3325,7 @@ int sc_engine_create(
 
 void sc_engine_destroy(sc_engine_t *eng) {
     if (!eng) return;
+    promo_pool_destroy(&eng->promo_pool);
     if (eng->vk.device) {
         vkDeviceWaitIdle(eng->vk.device);
     }
@@ -3321,13 +3626,15 @@ static bool record_promotions_inline(
     sc_engine_t        *eng,
     VkCommandBuffer     cmd,
     sc_pending_promo_t *promos,
-    uint32_t            n_promos
+    uint32_t            n_promos,
+    bool               *st_used
 ) {
     if (n_promos == 0U) return true;
 
-    /* Check if any transfer requires GPU->CPU readback (T1A->T2) or has intra-batch demote aliasing */
+    /* Check if any transfer has intra-batch aliasing or cannot be deferred */
     bool need_sync_fallback = false;
     bool any_gpu_demote = false;
+    uint32_t n_t1a_t2_want = 0U;
     for (uint32_t i = 0; i < n_promos && !need_sync_fallback; ++i) {
         const sc_cache_plan_t *pl = &promos[i].plan;
         for (uint32_t j = 0; j < pl->n_xfers; ++j) {
@@ -3338,8 +3645,11 @@ static bool record_promotions_inline(
                 break;
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1A && xf->dst.tier == SC_TIER_2) {
-                need_sync_fallback = true;
-                break;
+                if (!st_used || eng->n_deferred_t1a_t2 + n_t1a_t2_want >= SC_DEFER_T1A_T2_MAX) {
+                    need_sync_fallback = true;
+                    break;
+                }
+                n_t1a_t2_want++;
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
                 /* Guard if ANY other promo GPU-writes (demote/load/promote) this exact T1B slot */
@@ -3380,6 +3690,31 @@ static bool record_promotions_inline(
     }
     (void)any_gpu_demote;
 
+    /* Pre-allocate staging slots for any T1A->T2 demotions so we avoid full GPU sync fallbacks */
+    typedef struct { uint32_t pi, xj, st_slot; } sc_t1a_t2_req_t;
+    sc_t1a_t2_req_t t1a_t2_reqs[SC_DEFER_T1A_T2_MAX];
+    uint32_t n_t1a_t2 = 0U;
+    if (!need_sync_fallback && n_t1a_t2_want > 0U && st_used) {
+        for (uint32_t i = 0; i < n_promos && !need_sync_fallback; ++i) {
+            const sc_cache_plan_t *pl = &promos[i].plan;
+            for (uint32_t j = 0; j < pl->n_xfers; ++j) {
+                const sc_cache_xfer_t *xf = &pl->xfers[j];
+                if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1A && xf->dst.tier == SC_TIER_2) {
+                    uint32_t s = alloc_staging_slot(eng, st_used);
+                    if (s == UINT32_MAX || n_t1a_t2 >= SC_DEFER_T1A_T2_MAX) {
+                        need_sync_fallback = true;
+                        break;
+                    }
+                    st_used[s] = true;
+                    t1a_t2_reqs[n_t1a_t2].pi      = i;
+                    t1a_t2_reqs[n_t1a_t2].xj      = j;
+                    t1a_t2_reqs[n_t1a_t2].st_slot = s;
+                    n_t1a_t2++;
+                }
+            }
+        }
+    }
+
     if (need_sync_fallback) {
         eng->prof_promo_syncs++;
         eng->open_cmd = cmd;
@@ -3388,7 +3723,7 @@ static bool record_promotions_inline(
         return false;
     }
 
-    /* Step A (CPU, safe BEFORE submitting cmd): execute T2-only memcpys (T1B->T2, staging->T2).
+    /* Step A (CPU, 4-core AVX2 parallel T1B->T2 + async worker staging->T2):
      * Never write T1B on CPU here — GPU Step B2 handles T1A/T1B at 62 GB/s after compute_to_transfer barrier! */
     for (uint32_t i = 0; i < n_promos; ++i) {
         const sc_pending_promo_t *pr = &promos[i];
@@ -3399,7 +3734,8 @@ static bool record_promotions_inline(
                 eng->prof_promo_t1bt2++;
                 if (xf->src.host_ptr && xf->dst.host_ptr) {
                     double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-                    sc_stream_copy(xf->dst.host_ptr, xf->src.host_ptr, xf->nbytes);
+                    promo_pool_wait_dst(&eng->promo_pool, xf->dst.host_ptr);
+                    promo_pool_sync_copy(&eng->promo_pool, xf->dst.host_ptr, xf->src.host_ptr, xf->nbytes);
                     if (eng->cfg.enable_profile) eng->prof_promo_t1bt2_ms += now_ms(eng) - t0;
                 }
             }
@@ -3409,12 +3745,12 @@ static bool record_promotions_inline(
             if (xf->kind == SC_XFER_LOAD_NVME && xf->dst.tier == SC_TIER_2) {
                 if (xf->dst.host_ptr) {
                     double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-                    uint8_t *dst_p = (uint8_t *)xf->dst.host_ptr;
-                    const uint8_t *src_p = staging_slot_ptr(eng, pr->st_slot);
-                    for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
-                        sc_stream_copy(dst_p, src_p + pr->data_off[p], pr->loc[p].logical_len);
-                        dst_p += pr->loc[p].logical_len;
-                    }
+                    uint32_t seg_lens[SC_EXP_N_PROJS];
+                    for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) seg_lens[p] = pr->loc[p].logical_len;
+                    promo_pool_wait_dst(&eng->promo_pool, xf->dst.host_ptr);
+                    promo_pool_enqueue_async(&eng->promo_pool, xf->dst.host_ptr,
+                                             staging_slot_ptr(eng, pr->st_slot),
+                                             SC_EXP_N_PROJS, pr->data_off, seg_lens, pr->st_slot);
                     if (eng->cfg.enable_profile) eng->prof_promo_st_ms += now_ms(eng) - t0;
                 }
             }
@@ -3422,11 +3758,31 @@ static bool record_promotions_inline(
     }
 
     /* Step B (GPU, inline onto open cmd): batch disjoint copies with minimal transfer barriers.
-     * Phase B0: snapshot any T1B->T1A repromote sources (T1B -> staging) before demotes overwrite T1B.
+     * Phase B0: snapshot T1B->T1A repromote sources & T1A->T2 demote sources into staging before overwrites.
      * Phase B1: execute all DEMOTE transfers.
      * Phase B2: execute all staging->T1A/T1B LOAD_NVME / PROMOTE copies IN PARALLEL (barrier only on alias). */
     uint32_t gpu_copies = 0;
     bool has_b0 = false;
+    bool has_t1a_to_host = false;
+    for (uint32_t r = 0U; r < n_t1a_t2; ++r) {
+        const sc_cache_xfer_t *xf = &promos[t1a_t2_reqs[r].pi].plan.xfers[t1a_t2_reqs[r].xj];
+        const sc_vk_slab_t *ss = cache_slab_for(eng, SC_TIER_1A, xf->src.pool, xf->src.slab_id);
+        if (ss && xf->dst.host_ptr) {
+            if (gpu_copies == 0U) sc_vk_cmd_barrier_compute_to_transfer(cmd);
+            uint32_t s = t1a_t2_reqs[r].st_slot;
+            VkBufferCopy reg = { xf->src.slot_offset, (uint64_t)s * SC_STAGING_SLOT_BYTES, xf->nbytes };
+            vkCmdCopyBuffer(cmd, ss->buffer, eng->staging_slab.buffer, 1U, &reg);
+            eng->open_promo_slots[s] = true;
+            sc_deferred_t1a_t2_t *df = &eng->deferred_t1a_t2[eng->n_deferred_t1a_t2++];
+            df->st_slot = s;
+            df->dst     = xf->dst.host_ptr;
+            df->nbytes  = (uint32_t)xf->nbytes;
+            gpu_copies++;
+            has_b0 = true;
+            has_t1a_to_host = true;
+        }
+    }
+    if (has_t1a_to_host) cmd_barrier_transfer_to_host(cmd);
     for (uint32_t i = 0; i < n_promos; ++i) {
         const sc_pending_promo_t *pr = &promos[i];
         const sc_cache_plan_t    *pl = &pr->plan;
@@ -3933,7 +4289,7 @@ static int run_gpu_layer(
 
     uint64_t vr = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
     comp_wait(eng, vr);
-    memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+    finish_open_promo_gpu(eng);
     if (eng->cfg.enable_profile) {
         if (has_prev_moe_ts) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
         if (L->has_ple && has_ple_pending) eng->prof_ple_ms += ts_delta_ms(eng, 2U, 3U);
@@ -4147,9 +4503,10 @@ static int run_gpu_layer(
         for (uint32_t ti = 0U; ti < n_t2; ++ti) {
             const sc_active_exp_t *a = &act[t2_list[ti]];
             if (a->cslot.host_ptr) {
-                sc_stream_copy(staging_slot_ptr(eng, a->st_slot),
-                               a->cslot.host_ptr,
-                               eng->pool_slot_bytes[a->cslot.pool]);
+                promo_pool_wait_dst(&eng->promo_pool, a->cslot.host_ptr);
+                promo_pool_sync_copy(&eng->promo_pool, staging_slot_ptr(eng, a->st_slot),
+                                     a->cslot.host_ptr,
+                                     eng->pool_slot_bytes[a->cslot.pool]);
             }
             wave_a_list[n_wave_a++] = t2_list[ti];
         }
@@ -4175,9 +4532,10 @@ static int run_gpu_layer(
             for (uint32_t ti = 0U; ti < n_t2; ++ti) {
                 const sc_active_exp_t *a = &act[t2_list[ti]];
                 if (a->cslot.host_ptr) {
-                    sc_stream_copy(staging_slot_ptr(eng, a->st_slot),
-                                   a->cslot.host_ptr,
-                                   eng->pool_slot_bytes[a->cslot.pool]);
+                    promo_pool_wait_dst(&eng->promo_pool, a->cslot.host_ptr);
+                    promo_pool_sync_copy(&eng->promo_pool, staging_slot_ptr(eng, a->st_slot),
+                                         a->cslot.host_ptr,
+                                         eng->pool_slot_bytes[a->cslot.pool]);
                 }
             }
             comp_wait(eng, comp_tail);
@@ -4378,7 +4736,7 @@ static int run_gpu_layer(
     }
 
     double pt0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-    if (record_promotions_inline(eng, cmd, promos, n_promos)) {
+    if (record_promotions_inline(eng, cmd, promos, n_promos, st_used)) {
         eng->open_cmd = cmd;
     }
     if (eng->cfg.enable_profile) eng->prof_promo_ms += now_ms(eng) - pt0;
@@ -4553,7 +4911,7 @@ static int forward_chunk_gpu(
         cmd_ts_mark(eng, cmd, 3U);
         uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vh);
-        memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+        finish_open_promo_gpu(eng);
         if (eng->cfg.enable_profile) {
             if (has_prev_moe_ts) eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
             eng->prof_lm_head_ms += ts_delta_ms(eng, 2U, 3U);
@@ -4801,6 +5159,7 @@ static int forward_prefill_chunk_gpu(
     if (P == 0U || P > SC_PREFILL_MAX_P) return -1;
     if (eng->pos + P > eng->max_ctx) return -2;
     flush_open_cmd(eng);
+    promo_pool_wait_all(&eng->promo_pool);
     markov_drain_unused(eng);
     eng->pending_ffn_combine = false;
 
@@ -5320,6 +5679,7 @@ static int forward_prefill_chunk_gpu(
     bank_start[(B)] = miss_next; \
     bank_cnt[(B)]   = _cnt; \
     uint32_t _base  = (uint32_t)(B) * (uint32_t)PF_BANK; \
+    promo_pool_wait_range(&eng->promo_pool, _base, _cnt); \
     for (uint32_t _k = 0U; _k < _cnt; ++_k) { \
         sc_pf_exp_t *_e = &exps[eid_to_u[miss_eids[miss_next + _k]]]; \
         uint32_t _s = _base + _k; \
@@ -5400,7 +5760,9 @@ static int forward_prefill_chunk_gpu(
                 const sc_pf_exp_t *e = &exps[hit_t2_u[off + k]];
                 uint32_t s = 24U + k;
                 if (e->cslot.host_ptr) {
-                    memcpy(staging_slot_ptr(eng, s), e->cslot.host_ptr, eng->pool_slot_bytes[e->cslot.pool]);
+                    promo_pool_wait_dst(&eng->promo_pool, e->cslot.host_ptr);
+                    promo_pool_sync_copy(&eng->promo_pool, staging_slot_ptr(eng, s),
+                                         e->cslot.host_ptr, eng->pool_slot_bytes[e->cslot.pool]);
                 }
                 VkDeviceAddress g_b = staging_slot_bda(eng, s);
                 VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
@@ -5459,7 +5821,7 @@ static int forward_prefill_chunk_gpu(
                 comp_wait(eng, bank_gpu_val[nxt_b]);
                 bank_gpu_val[nxt_b] = 0ULL;
             }
-            memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+            finish_open_promo_gpu(eng);
 
             double g_t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
             uint32_t wb_off = desc_used;
@@ -5500,7 +5862,7 @@ static int forward_prefill_chunk_gpu(
                 }
             }
             double pt0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-            if (record_promotions_inline(eng, cmd, promos, n_promos)) {
+            if (record_promotions_inline(eng, cmd, promos, n_promos, NULL)) {
                 bank_gpu_val[cur_b] = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
             } else {
                 bank_gpu_val[cur_b] = 0ULL;
@@ -5517,7 +5879,8 @@ static int forward_prefill_chunk_gpu(
         for (int b = 0; b < 2; ++b) {
             if (bank_gpu_val[b] != 0ULL) comp_wait(eng, bank_gpu_val[b]);
         }
-        memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+        finish_open_promo_gpu(eng);
+        promo_pool_wait_all(&eng->promo_pool);
         if (rc != 0) break;
 
         /* ---- Canonical Rank-Order Reduction (mode 3) + HC FFN Post-Combine for ALL P tokens ---- */
@@ -5716,7 +6079,7 @@ int sc_engine_mtp_step(
         }
         uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vh);
-        memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+        finish_open_promo_gpu(eng);
         if (eng->cfg.enable_profile && has_prev_moe_ts) {
             eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
         }
@@ -5848,7 +6211,7 @@ int sc_engine_mtp_step_greedy(
 
     uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
     comp_wait(eng, vh);
-    memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
+    finish_open_promo_gpu(eng);
     if (eng->cfg.enable_profile && has_prev_moe_ts) {
         eng->prof_moe_gpu_ms += ts_delta_ms(eng, 0U, 1U);
     }
@@ -5876,6 +6239,7 @@ sc_engine_state_snap_t *sc_engine_state_snap_create(const sc_engine_t *eng) {
 int sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap) {
     if (!eng || !snap || snap->state_bytes != (size_t)eng->state_slab.size) return -1;
     flush_open_cmd(eng);
+    promo_pool_wait_all(&eng->promo_pool);
     comp_wait(eng, eng->comp_val);
     xfer_wait(eng, eng->xfer_val);
     markov_drain_unused(eng);
@@ -5916,6 +6280,7 @@ int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t 
         return -3; /* QSA KV cache was overwritten by another sequence; caller must re-prefill */
     }
     flush_open_cmd(eng);
+    promo_pool_wait_all(&eng->promo_pool);
     comp_wait(eng, eng->comp_val);
     xfer_wait(eng, eng->xfer_val);
     markov_drain_unused(eng);
