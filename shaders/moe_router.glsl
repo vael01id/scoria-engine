@@ -59,6 +59,7 @@ void main() {
         barrier();
     }
     float max_l = s_red[0];
+    barrier();
 
     float ex = (tid < pc.n_experts) ? exp(logit - max_l) : 0.0;
     s_red[tid] = ex;

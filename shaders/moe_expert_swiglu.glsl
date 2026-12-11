@@ -246,7 +246,7 @@ void main() {
     uint sg_sz  = gl_SubgroupSize;
 
     uint64_t gate_bda, up_bda, down_bda, x_q8_bda, out_bda;
-    uint M, accum;
+    uint M, accum, tpack;
     float rw0, rw1, rw2, rw3;
 
     if (pc.accum == 2u) {
@@ -257,6 +257,7 @@ void main() {
         x_q8_bda = (STAGE == 1u) ? ed.inter_q8_bda : ed.x_q8_bda;
         out_bda  = (STAGE == 0u) ? ed.inter_bda    : ed.out_bda;
         M        = ed.M;
+        tpack    = ed.pad;
         accum    = 0u;
         rw0 = ed.rw0; rw1 = ed.rw1; rw2 = ed.rw2; rw3 = ed.rw3;
     } else {
@@ -266,6 +267,7 @@ void main() {
         x_q8_bda = pc.x_q8_bda;
         out_bda  = pc.out_bda;
         M        = pc.M;
+        tpack    = 0u;
         accum    = pc.accum;
         rw0 = pc.rw0; rw1 = pc.rw1; rw2 = pc.rw2; rw3 = pc.rw3;
     }
@@ -279,14 +281,22 @@ void main() {
         uint n_sb  = pc.hidden >> 5u;
         uint n_blk = pc.hidden >> 8u;
 
+        uint t0 = 0u, t1 = 1u, t2 = 2u, t3 = 3u;
+        if (tpack != 0u) {
+            t0 = (tpack & 0xFFu) - 1u;
+            t1 = ((tpack >> 8u)  & 0xFFu) - 1u;
+            t2 = ((tpack >> 16u) & 0xFFu) - 1u;
+            t3 = ((tpack >> 24u) & 0xFFu) - 1u;
+        }
+
         float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
         float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
         for (uint sb = lane; sb < n_sb; sb += sg_sz) {
-            BlockQ8_1 x0 = X.b[sb];
+            BlockQ8_1 x0 = X.b[t0 * n_sb + sb];
             BlockQ8_1 x1, x2, x3;
-            if (M > 1u) x1 = X.b[n_sb + sb];
-            if (M > 2u) x2 = X.b[2u * n_sb + sb];
-            if (M > 3u) x3 = X.b[3u * n_sb + sb];
+            if (M > 1u) x1 = X.b[t1 * n_sb + sb];
+            if (M > 2u) x2 = X.b[t2 * n_sb + sb];
+            if (M > 3u) x3 = X.b[t3 * n_sb + sb];
             dot_gate_up_m4(gate_bda, row, sb, n_blk, M, x0, x1, x2, x3, g0, g1, g2, g3);
             dot_gate_up_m4(up_bda,   row, sb, n_blk, M, x0, x1, x2, x3, u0, u1, u2, u3);
         }

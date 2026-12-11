@@ -540,7 +540,9 @@ bool sc_vk_slab_import_host(
 
     uint32_t valid_bits = mem_req.memoryTypeBits & host_props.memoryTypeBits;
     int32_t  mt = sc_find_mem_type(&ctx->mem_props, valid_bits,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+    if (mt < 0) mt = sc_find_mem_type(&ctx->mem_props, valid_bits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
     if (mt < 0) mt = sc_find_mem_type(&ctx->mem_props, valid_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
     if (mt < 0) mt = sc_find_mem_type(&ctx->mem_props, valid_bits, 0, 0);
     if (mt < 0) {

@@ -49,7 +49,7 @@ layout(push_constant) uniform Push {
 void main() {
     uint m = gl_WorkGroupID.y;
 
-    if (pc.mode == 0u) {
+    if (pc.mode == 0u || pc.mode == 3u) {
         uint i = gl_GlobalInvocationID.x;
         if (i >= pc.D || m >= pc.M) return;
 
@@ -60,10 +60,20 @@ void main() {
 
         float acc = (pc.shexp_bda != 0ul) ? F32Buf(pc.shexp_bda).d[m * pc.D + i] : 0.0;
         uint map_base = m * pc.top_k;
-        for (uint k = 0u; k < pc.top_k; ++k) {
-            uint u = MAP.d[map_base + k];
-            if (u != 0xFFFFFFFFu) {
-                acc += EXP.d[(u * pc.M + m) * pc.D + i];
+        if (pc.mode == 0u) {
+            for (uint k = 0u; k < pc.top_k; ++k) {
+                uint u = MAP.d[map_base + k];
+                if (u != 0xFFFFFFFFu) {
+                    acc += EXP.d[(u * pc.M + m) * pc.D + i];
+                }
+            }
+        } else {
+            /* mode == 3u: flat slot-indexed expert reduction for P=1..64 grouped prefill */
+            for (uint k = 0u; k < pc.top_k; ++k) {
+                uint slot = MAP.d[map_base + k];
+                if (slot != 0xFFFFFFFFu) {
+                    acc += EXP.d[slot * pc.D + i];
+                }
             }
         }
 

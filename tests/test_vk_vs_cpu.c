@@ -863,6 +863,22 @@ static int run_self_test(bool validate) {
     printf("PASS [2/5]: Batched M=4 & M=6 parity (min_cos=%.6f, max_err=%.2e, M1-vs-batch=%.2e, greedy 10/10)\n",
            min_bcos, max_berr, max_m1_vs_m4);
 
+    /* 2b. Expert-Grouped Batched Prefill (P=10) Bit-Exact Parity vs M=1 GPU & CPU */
+    sc_engine_reset_state(vk);
+    float pf_lg[SYNTH_VOCAB];
+    CHECK(sc_engine_prefill(vk, toks, 10U, pf_lg, h_vk_m) == 0, "vk prefill P=10");
+    {
+        double pf_cos = cosine_sim(cpu_lg[9], pf_lg, SYNTH_VOCAB);
+        float  pf_err = max_abs_err(cpu_lg[9], pf_lg, SYNTH_VOCAB);
+        float  pf_m1  = max_abs_err(vk_lg[9],  pf_lg, SYNTH_VOCAB);
+        float  pf_h   = max_abs_err(vk_h[9],   h_vk_m, SC_HC_WIDTH);
+        printf("      [2b] Prefill P=10 vs CPU (cos=%.6f, err=%.2e) | vs M=1 GPU (logits=%.2e, h=%.2e)\n",
+               pf_cos, pf_err, pf_m1, pf_h);
+        CHECK(pf_cos > 0.9999 && pf_err < 5e-3f && pf_m1 < 1e-5f && pf_h < 1e-5f,
+              "Prefill P=10 parity FAILED: cos=%.6f err=%.2e m1_diff=%.2e h_diff=%.2e",
+              pf_cos, pf_err, pf_m1, pf_h);
+    }
+
     /* 3. State Snapshot Capture / Restore / Truncate Bit-Determinism */
     sc_engine_reset_state(vk);
     snap = sc_engine_state_snap_create(vk);
@@ -960,6 +976,19 @@ static int run_self_test(bool validate) {
               hc, htel.backbone_mib, tel.backbone_mib, htel.vk_validation_errors);
         printf("PASS [Bonus]: --backbone-hybrid-q4 (%.1f MiB -> %.1f MiB in %.1f ms, cos=%.5f, val=0)\n",
                tel.backbone_mib, htel.backbone_mib, htel.requant_ms, hc);
+        /* Also verify P=20 hybrid-q4 batched prefill is bit-exact vs M=1 hybrid-q4! */
+        int32_t p20[20];
+        for (uint32_t k = 0U; k < 20U; ++k) p20[k] = toks[k % 10U];
+        sc_engine_reset_state(vkh);
+        float h_m1[SYNTH_VOCAB], h_p20[SYNTH_VOCAB];
+        for (uint32_t k = 0U; k < 20U; ++k) {
+            CHECK(sc_engine_forward(vkh, &p20[k], 1U, (k == 19U) ? h_m1 : NULL, NULL) == 0, "hybrid M=1 k=%u", k);
+        }
+        sc_engine_reset_state(vkh);
+        CHECK(sc_engine_prefill(vkh, p20, 20U, h_p20, NULL) == 0, "hybrid prefill P=20");
+        float hp_diff = max_abs_err(h_m1, h_p20, SYNTH_VOCAB);
+        printf("      [Bonus-PF] Hybrid-Q4 P=20 prefill vs M=1 GPU: max_diff=%.2e\n", hp_diff);
+        CHECK(hp_diff < 1e-5f, "Hybrid-Q4 P=20 prefill MISMATCH vs M=1: max_diff=%.6e", hp_diff);
         sc_engine_destroy(vkh);
     }
 #endif
@@ -1003,6 +1032,7 @@ static int run_real_shards(int argc, char **argv) {
     const char *dump_logits = NULL;
     uint32_t n_gen = 4U;
     bool compare_cpu = true;
+    bool check_pf_m4 = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--run") == 0 && i + 2 < argc) {
@@ -1034,6 +1064,8 @@ static int run_real_shards(int argc, char **argv) {
             dump_logits = argv[++i];
         } else if (strcmp(argv[i], "--no-cpu") == 0) {
             compare_cpu = false;
+        } else if (strcmp(argv[i], "--check-pf-vs-m4") == 0) {
+            check_pf_m4 = true;
         }
     }
     if (!cfg.shard1_path || !cfg.shard2_path) {
@@ -1069,6 +1101,23 @@ static int run_real_shards(int argc, char **argv) {
     if (sc_engine_prefill(vk, prompt, (uint32_t)n_prompt, vk_lg, NULL) != 0) {
         fprintf(stderr, "vk prefill failed\n");
         return 1;
+    }
+    if (check_pf_m4) {
+        float *m4_lg = (float *)malloc((size_t)vocab * sizeof(float));
+        sc_engine_reset_state(vk);
+        for (int off = 0; off < n_prompt; off += 4) {
+            uint32_t ch = (uint32_t)((n_prompt - off > 4) ? 4 : (n_prompt - off));
+            bool last = (off + (int)ch == n_prompt);
+            float *tmp = last ? (float *)malloc((size_t)ch * vocab * sizeof(float)) : NULL;
+            if (sc_engine_forward(vk, prompt + off, ch, tmp, NULL) != 0) { fprintf(stderr, "m4 fwd failed\n"); return 1; }
+            if (last) { memcpy(m4_lg, tmp + (size_t)(ch - 1U) * vocab, (size_t)vocab * sizeof(float)); free(tmp); }
+        }
+        float diff = max_abs_err(vk_lg, m4_lg, vocab);
+        double cs  = cosine_sim(vk_lg, m4_lg, vocab);
+        int32_t g1 = argmax_f32(vk_lg, vocab), g2 = argmax_f32(m4_lg, vocab);
+        printf("[check-pf-vs-m4] n_prompt=%d cos=%.7f max_abs=%.4e greedy pf=%d m4=%d (%s)\n",
+               n_prompt, cs, diff, g1, g2, g1 == g2 ? "MATCH" : "DIFF");
+        free(m4_lg);
     }
     if (cpu) {
         for (int i = 0; i < n_prompt; ++i) {
