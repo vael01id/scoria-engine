@@ -28,8 +28,10 @@ typedef struct {
     bool        prefetch_markov;    /* Phase 6 opt-in: online Markov top-2 cross-layer prefetch (lossless) */
     double      max_cache_mib;      /* 0.0 = full auto <=10.0 GB budget; >0 = cap for tests */
     uint32_t    n_threads;          /* 0 -> auto CPU threads for startup requant */
-    const char *warm_cache_path;    /* optional ~42 KB hot-expert frequency file to pre-warm at startup */
-    int32_t     max_ckpt_slots;     /* <0 -> SC_MTP_MAX_CKPTS (5), 0 -> disabled, 1..5 -> exact cap */
+    const char *warm_cache_path;         /* optional ~42 KB hot-expert frequency file to pre-warm at startup */
+    int32_t     max_ckpt_slots;          /* <0 -> SC_MTP_MAX_CKPTS (5), 0 -> disabled, 1..5 -> exact cap */
+    const char *expert_stripe_even_path; /* LL9 optional: even-eid contiguous .scpack (C:) */
+    const char *expert_stripe_odd_path;  /* LL9 optional: odd-eid contiguous .scpack (D:) */
 } sc_engine_config_t;
 
 typedef struct {

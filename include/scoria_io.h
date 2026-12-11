@@ -60,10 +60,37 @@ typedef struct sc_io sc_io_t;
  * Initializes Win11 IoRing (probing v3 -> v2 -> v1) with automatic fallback to
  * OVERLAPPED ReadFile + IOCP. Returns 0 on success, negative on error.
  */
+/* LL9 contiguous lossless striped expert pack (.scpack) binary header */
+#define SC_SCPACK_MAGIC    0x4B504353U /* "SCPK" */
+#define SC_SCPACK_VERSION  1U
+#define SC_SCPACK_DATA_OFF 131072ULL   /* 128 KiB, 4KB-aligned start of expert payloads */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_layers;
+    uint32_t n_experts;
+    uint32_t stripe_parity; /* 0 = even eids (C:), 1 = odd eids (D:) */
+    uint32_t n_stored;
+    uint64_t reserved[2];
+    uint64_t offset_table[SC_N_LAYERS][SC_N_EXPERTS]; /* 4096B-aligned file_off; UINT64_MAX = absent */
+    uint32_t total_len[SC_N_LAYERS][SC_N_EXPERTS];    /* exact logical gate+up+down bytes */
+} sc_scpack_hdr_t;
+
 int sc_io_open(
     sc_io_t           **out_io,
     const char         *shard1_path,
     const char         *shard2_path,
+    const sc_io_opts_t *opts,
+    char               *err_buf,
+    size_t              err_cap
+);
+
+/* Open 1..SC_MAX_SHARDS files in the same Win11 IoRing (e.g. S1, S2, even.scpack, odd.scpack). */
+int sc_io_open_shards(
+    sc_io_t           **out_io,
+    const char *const  *paths,
+    uint32_t            n_paths,
     const sc_io_opts_t *opts,
     char               *err_buf,
     size_t              err_cap
@@ -110,6 +137,17 @@ int sc_io_submit_expert(
     void                *slot_buf,
     uint32_t             reg_buf_idx,
     uint64_t             user_tag
+);
+
+/* LL9: Queue 1 single contiguous 4KB-aligned SQE for a packed [gate|up|down] expert. */
+int sc_io_submit_expert_contig(
+    sc_io_t  *io,
+    uint32_t  shard_idx,
+    uint64_t  file_off,
+    uint32_t  total_len,
+    void     *slot_buf,
+    uint32_t  reg_buf_idx,
+    uint64_t  user_tag
 );
 
 /*

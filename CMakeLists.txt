@@ -303,3 +303,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http_server.c"
         target_link_libraries(test_http_server PRIVATE kernel32 ws2_32)
     endif()
 endif()
+
+# Phase 2 LL9: Standalone lossless contiguous dual-NVMe expert packer
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/scoria_pack.c")
+    add_executable(scoria_pack
+        src/gguf_index.c
+        tools/scoria_pack.c
+    )
+    target_include_directories(scoria_pack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(scoria_pack PRIVATE kernel32)
+    endif()
+endif()

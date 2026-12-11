@@ -257,6 +257,7 @@ static void print_usage(void) {
         "  --save-hot-cache <path>  Merge & save observed expert frequencies on exit\n"
         "  --hot-cache <path>       Shorthand: both --warm-cache and --save-hot-cache\n"
         "  --pld-cache <path>       Persistent 3/4-gram suffix cache (~2 MB) for --prompt-lookup\n"
+        "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
     );
 }
 
@@ -360,6 +361,9 @@ int main(int argc, char **argv) {
             save_hot_path        = hp_arg;
         } else if (strcmp(argv[i], "--pld-cache") == 0 && i + 1 < argc) {
             pld_cache_path = argv[++i];
+        } else if (strcmp(argv[i], "--expert-stripe") == 0 && i + 2 < argc) {
+            ecfg.expert_stripe_even_path = argv[++i];
+            ecfg.expert_stripe_odd_path  = argv[++i];
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();

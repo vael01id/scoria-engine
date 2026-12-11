@@ -282,6 +282,25 @@ int sc_io_submit_expert(sc_io_t *io, uint32_t shard_idx, const sc_slice_loc_t pr
     return SC_IO_OK;
 }
 
+int sc_io_submit_expert_contig(sc_io_t *io, uint32_t shard_idx, uint64_t file_off, uint32_t total_len,
+                               void *slot_buf, uint32_t reg_buf_idx, uint64_t user_tag) {
+    if (!io || !slot_buf || total_len == 0U || (file_off & (SC_SECTOR_SIZE - 1ULL))) return SC_IO_EALIGN;
+    sc_slice_loc_t loc;
+    loc.file_off    = file_off;
+    loc.aligned_off = file_off;
+    loc.aligned_len = (uint32_t)((total_len + (SC_SECTOR_SIZE - 1ULL)) & ~(SC_SECTOR_SIZE - 1ULL));
+    loc.logical_len = total_len;
+    loc.head_pad    = 0U;
+    loc.shard_id    = (uint8_t)shard_idx;
+    loc.ggml_type   = 0U;
+    int rc = validate(io, shard_idx, &loc, slot_buf, reg_buf_idx);
+    if (rc) return rc;
+    uint32_t op;
+    rc = begin_op(io, 1U, user_tag, &op);
+    if (rc) return rc;
+    return push_sub(io, op, shard_idx, &loc, slot_buf, reg_buf_idx);
+}
+
 int sc_io_submit_ple_rows(sc_io_t *io, const sc_gguf_index_t *idx, const uint32_t *row_ids, uint32_t n_rows,
                           void *bounce_4k_buf, uint32_t reg_buf_idx, uint64_t user_tag) {
     if (!io || !idx || !row_ids || !bounce_4k_buf || n_rows == 0 || !idx->ple_table.present) return SC_IO_EINVAL;
@@ -394,14 +413,16 @@ static int init_ioring(sc_io_t *io, uint32_t sq, uint32_t cq) {
     return 0;
 }
 
-int sc_io_open(sc_io_t **out_io, const char *shard1_path, const char *shard2_path,
-               const sc_io_opts_t *opts, char *err_buf, size_t err_cap) {
-    if (!out_io || !shard1_path) { set_err(err_buf, err_cap, "invalid arguments", 0); return SC_IO_EINVAL; }
+int sc_io_open_shards(sc_io_t **out_io, const char *const *paths, uint32_t n_paths,
+                      const sc_io_opts_t *opts, char *err_buf, size_t err_cap) {
+    if (!out_io || !paths || n_paths == 0U || n_paths > SC_MAX_SHARDS || !paths[0]) {
+        set_err(err_buf, err_cap, "invalid arguments", 0);
+        return SC_IO_EINVAL;
+    }
     *out_io = NULL;
     sc_io_t *io = (sc_io_t *)calloc(1, sizeof(sc_io_t));
     if (!io) { set_err(err_buf, err_cap, "out of memory", 0); return SC_IO_ESYS; }
-    const char *paths[SC_MAX_SHARDS] = { shard1_path, shard2_path };
-    for (uint32_t i = 0; i < SC_MAX_SHARDS && paths[i]; ++i) {
+    for (uint32_t i = 0; i < n_paths && paths[i]; ++i) {
         HANDLE h = CreateFileA(paths[i], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                                FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, NULL);
         LARGE_INTEGER sz;
@@ -436,6 +457,12 @@ int sc_io_open(sc_io_t **out_io, const char *shard1_path, const char *shard2_pat
     io->sq_size = io->sub_cap = MAX_SUBS;
     *out_io = io;
     return SC_IO_OK;
+}
+
+int sc_io_open(sc_io_t **out_io, const char *shard1_path, const char *shard2_path,
+               const sc_io_opts_t *opts, char *err_buf, size_t err_cap) {
+    const char *paths[2] = { shard1_path, shard2_path };
+    return sc_io_open_shards(out_io, paths, shard2_path ? 2U : 1U, opts, err_buf, err_cap);
 }
 
 int sc_io_register_buffers(sc_io_t *io, void *const *addrs, const uint32_t *lens, uint32_t count) {

@@ -1292,8 +1292,7 @@ int sc_cpu_load_gguf(
     }
     ctx->is_gguf = true;
 #ifdef _WIN32
-    ctx->h_shard[0] = INVALID_HANDLE_VALUE;
-    ctx->h_shard[1] = INVALID_HANDLE_VALUE;
+    for (int s = 0; s < SC_MAX_SHARDS; ++s) ctx->h_shard[s] = INVALID_HANDLE_VALUE;
 #endif
 
     if (sc_gguf_load(&ctx->gguf, shard1_path, shard2_path, false, err_buf, err_cap) != 0) {
@@ -1549,8 +1548,7 @@ int sc_cpu_create_synthetic(
     sc_cpu_ctx_t *ctx = (sc_cpu_ctx_t *)calloc(1U, sizeof(sc_cpu_ctx_t));
     if (!ctx) return -1;
 #ifdef _WIN32
-    ctx->h_shard[0] = INVALID_HANDLE_VALUE;
-    ctx->h_shard[1] = INVALID_HANDLE_VALUE;
+    for (int s = 0; s < SC_MAX_SHARDS; ++s) ctx->h_shard[s] = INVALID_HANDLE_VALUE;
 #endif
     ctx->hp = *hp;
     ctx->tok_embd = *tok_embd;

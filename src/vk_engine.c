@@ -499,6 +499,10 @@ struct sc_engine {
     sc_cache_t        *cache;
     sc_embd_cache_t   *embd_cache;
 
+    /* LL9 optional dual-NVMe contiguous 1-SQE expert striping (shards 2=even C:, 3=odd D:) */
+    bool               has_expert_stripe;
+    uint64_t           stripe_off[2][SC_N_LAYERS][SC_N_EXPERTS];
+
     /* Pipelines */
     sc_vk_pipeline_t   p_quant_q8_1;
     sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_iq4_xs;
@@ -1473,6 +1477,35 @@ static VkDeviceAddress staging_slot_bda(const sc_engine_t *eng, uint32_t slot) {
     return eng->staging_slab.bda + (uint64_t)slot * SC_STAGING_SLOT_BYTES;
 }
 
+static inline int eng_submit_expert_io(
+    sc_engine_t         *eng,
+    uint32_t             layer,
+    uint32_t             eid,
+    const sc_slice_loc_t loc[SC_EXP_N_PROJS],
+    uint32_t             data_off[SC_EXP_N_PROJS],
+    uint32_t             slot_idx,
+    uint64_t             user_tag
+) {
+    if (eng->has_expert_stripe && layer < SC_N_LAYERS && eid < SC_N_EXPERTS) {
+        uint32_t parity = eid & 1U;
+        uint64_t foff   = eng->stripe_off[parity][layer][eid];
+        if (foff != UINT64_MAX) {
+            uint32_t g_len = loc[SC_EXP_GATE].logical_len;
+            uint32_t u_len = loc[SC_EXP_UP].logical_len;
+            uint32_t d_len = loc[SC_EXP_DOWN].logical_len;
+            data_off[SC_EXP_GATE] = 0U;
+            data_off[SC_EXP_UP]   = g_len;
+            data_off[SC_EXP_DOWN] = g_len + u_len;
+            return sc_io_submit_expert_contig(
+                eng->io, 2U + parity, foff, g_len + u_len + d_len,
+                staging_slot_ptr(eng, slot_idx), slot_idx, user_tag);
+        }
+    }
+    sc_io_expert_layout(loc, NULL, data_off);
+    return sc_io_submit_expert(eng->io, loc[0].shard_id, loc,
+                               staging_slot_ptr(eng, slot_idx), slot_idx, user_tag);
+}
+
 static uint32_t alloc_staging_slot(sc_engine_t *eng, const bool *in_use_mask) {
     uint64_t done_xfer = 0;
     sc_vk_timeline_value(&eng->vk, eng->xfer_sem, &done_xfer);
@@ -1853,9 +1886,7 @@ static uint32_t submit_next_layer_prefetches(
         for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
             pf->loc[p] = eng->gguf->expert_loc[next_il][pe][p];
         }
-        sc_io_expert_layout(pf->loc, NULL, pf->data_off);
-        if (sc_io_submit_expert(eng->io, pf->loc[0].shard_id, pf->loc,
-                                staging_slot_ptr(eng, s), s, pf->io_tag) == SC_IO_OK) {
+        if (eng_submit_expert_io(eng, next_il, pe, pf->loc, pf->data_off, s, pf->io_tag) == SC_IO_OK) {
             eng->pf_count++;
             eng->markov_pf_submitted++;
             pf_sub++;
@@ -3066,7 +3097,10 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
                 cand[nc].cl       = cl;
                 cand[nc].eid      = eid;
                 cand[nc].freq     = fr;
-                cand[nc].file_off = loc0->file_off;
+                cand[nc].file_off = (eng->has_expert_stripe &&
+                                     eng->stripe_off[eid & 1U][il][eid] != UINT64_MAX)
+                                  ? eng->stripe_off[eid & 1U][il][eid]
+                                  : loc0->file_off;
                 nc++;
             }
         }
@@ -3122,12 +3156,10 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
     for (uint32_t _k = 0U; _k < _cnt; ++_k) { \
         sc_pw_item_t *_it = &plan[next_pos + _k]; \
         uint32_t _s = _base + _k; \
-        sc_io_expert_layout(_it->loc, NULL, _it->data_off); \
         uint64_t _tag = ++eng->io_tag_seq; \
         slot_tag[_s]  = _tag; \
         slot_done[_s] = false; \
-        if (sc_io_submit_expert(eng->io, _it->loc[0].shard_id, _it->loc, \
-                                staging_slot_ptr(eng, _s), _s, _tag) != SC_IO_OK) { \
+        if (eng_submit_expert_io(eng, _it->il, _it->eid, _it->loc, _it->data_off, _s, _tag) != SC_IO_OK) { \
             io_err = true; break; \
         } \
     } \
@@ -3359,11 +3391,64 @@ int sc_engine_create(
         eng->staging_zero_copy = false;
     }
 
-    /* 5. Open Win11 IoRing direct I/O and register all 32 x 4 MiB staging slots */
+    /* 5. Open Win11 IoRing direct I/O (+ optional LL9 dual-NVMe .scpack stripes) and register staging slots */
     sc_io_opts_t iopts = { .sq_entries = 256U, .cq_entries = 512U, .force_fallback = cfg->force_io_fallback };
-    if (sc_io_open(&eng->io, cfg->shard1_path, cfg->shard2_path, &iopts, err_buf, err_cap) != SC_IO_OK) {
-        sc_engine_destroy(eng);
-        return -12;
+    if (cfg->expert_stripe_even_path && cfg->expert_stripe_odd_path) {
+        const char *stripe_paths[2] = { cfg->expert_stripe_even_path, cfg->expert_stripe_odd_path };
+        sc_scpack_hdr_t *shdr = (sc_scpack_hdr_t *)malloc(sizeof(sc_scpack_hdr_t));
+        if (!shdr) { set_err(err_buf, err_cap, "OOM reading scpack header"); sc_engine_destroy(eng); return -12; }
+        for (uint32_t p = 0U; p < 2U; ++p) {
+            FILE *sf = fopen(stripe_paths[p], "rb");
+            if (!sf || fread(shdr, sizeof(*shdr), 1U, sf) != 1U) {
+                if (sf) fclose(sf);
+                free(shdr);
+                set_err(err_buf, err_cap, "failed to read .scpack header");
+                sc_engine_destroy(eng);
+                return -12;
+            }
+            fclose(sf);
+            if (shdr->magic != SC_SCPACK_MAGIC || shdr->version != SC_SCPACK_VERSION ||
+                shdr->stripe_parity != p || shdr->n_layers < eng->n_trunk ||
+                shdr->n_experts != eng->hp.n_experts) {
+                free(shdr);
+                set_err(err_buf, err_cap, "invalid or mismatched .scpack header");
+                sc_engine_destroy(eng);
+                return -12;
+            }
+            for (uint32_t il = 0U; il < eng->hp.n_layers && il < SC_N_LAYERS; ++il) {
+                for (uint32_t eid = 0U; eid < eng->hp.n_experts && eid < SC_N_EXPERTS; ++eid) {
+                    uint64_t off = shdr->offset_table[il][eid];
+                    eng->stripe_off[p][il][eid] = off;
+                    if (off != UINT64_MAX) {
+                        uint32_t want = eng->gguf->expert_loc[il][eid][0].logical_len +
+                                        eng->gguf->expert_loc[il][eid][1].logical_len +
+                                        eng->gguf->expert_loc[il][eid][2].logical_len;
+                        if ((off & (SC_SECTOR_SIZE - 1ULL)) != 0ULL || shdr->total_len[il][eid] != want) {
+                            free(shdr);
+                            set_err(err_buf, err_cap, ".scpack entry length/alignment mismatch vs GGUF");
+                            sc_engine_destroy(eng);
+                            return -12;
+                        }
+                    }
+                }
+            }
+        }
+        free(shdr);
+        const char *all_paths[4] = {
+            cfg->shard1_path, cfg->shard2_path,
+            cfg->expert_stripe_even_path, cfg->expert_stripe_odd_path
+        };
+        if (sc_io_open_shards(&eng->io, all_paths, 4U, &iopts, err_buf, err_cap) != SC_IO_OK) {
+            sc_engine_destroy(eng);
+            return -12;
+        }
+        eng->has_expert_stripe = true;
+        fprintf(stderr, "[scoria] dual-NVMe expert striping ON (1-SQE contiguous even/odd)\n");
+    } else {
+        if (sc_io_open(&eng->io, cfg->shard1_path, cfg->shard2_path, &iopts, err_buf, err_cap) != SC_IO_OK) {
+            sc_engine_destroy(eng);
+            return -12;
+        }
     }
     void    *reg_addrs[SC_STAGING_SLOTS];
     uint32_t reg_lens[SC_STAGING_SLOTS];
@@ -4541,9 +4626,7 @@ static int run_gpu_layer(
         st_used[s] = true;
         a->st_slot = s;
         a->io_tag  = ++eng->io_tag_seq;
-        sc_io_expert_layout(a->loc, NULL, a->data_off);
-        if (sc_io_submit_expert(eng->io, a->loc[0].shard_id, a->loc,
-                                staging_slot_ptr(eng, s), s, a->io_tag) != SC_IO_OK) {
+        if (eng_submit_expert_io(eng, il, a->eid, a->loc, a->data_off, s, a->io_tag) != SC_IO_OK) {
             return -11;
         }
         a->is_miss_io = true;
@@ -5875,12 +5958,10 @@ static int forward_prefill_chunk_gpu(
     for (uint32_t _k = 0U; _k < _cnt; ++_k) { \
         sc_pf_exp_t *_e = &exps[eid_to_u[miss_eids[miss_next + _k]]]; \
         uint32_t _s = _base + _k; \
-        sc_io_expert_layout(_e->loc, NULL, _e->data_off); \
         uint64_t _tag = ++eng->io_tag_seq; \
         slot_tag[_s]  = _tag; \
         slot_done[_s] = false; \
-        if (sc_io_submit_expert(eng->io, _e->loc[0].shard_id, _e->loc, \
-                                staging_slot_ptr(eng, _s), _s, _tag) != SC_IO_OK) { rc = -11; break; } \
+        if (eng_submit_expert_io(eng, il, _e->eid, _e->loc, _e->data_off, _s, _tag) != SC_IO_OK) { rc = -11; break; } \
     } \
     if (rc == 0 && _cnt > 0U && sc_io_flush(eng->io) != SC_IO_OK) rc = -12; \
     miss_next += _cnt; \

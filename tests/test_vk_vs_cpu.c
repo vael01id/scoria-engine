@@ -1066,6 +1066,9 @@ static int run_real_shards(int argc, char **argv) {
             compare_cpu = false;
         } else if (strcmp(argv[i], "--check-pf-vs-m4") == 0) {
             check_pf_m4 = true;
+        } else if (strcmp(argv[i], "--expert-stripe") == 0 && i + 2 < argc) {
+            cfg.expert_stripe_even_path = argv[++i];
+            cfg.expert_stripe_odd_path  = argv[++i];
         }
     }
     if (!cfg.shard1_path || !cfg.shard2_path) {
