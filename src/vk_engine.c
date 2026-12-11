@@ -381,6 +381,7 @@ typedef struct {
 typedef struct {
     uint16_t exp[SC_MARKOV_SLOTS];
     uint16_t cnt[SC_MARKOV_SLOTS];
+    uint32_t obs;
 } sc_markov_entry_t;
 
 typedef struct {
@@ -622,6 +623,7 @@ struct sc_engine {
     sc_markov_entry_t *markov; /* [SC_N_LAYERS * SC_N_EXPERTS] */
     sc_markov_pf_t     pf_inflight[SC_PF_MAX_SLOTS];
     uint32_t           pf_count;
+    bool               markov_active;
     bool               ple_inflight;
     bool               ple_completed;
     uint64_t           ple_io_tag;
@@ -1274,6 +1276,12 @@ static void execute_promotions(
 
 /* ---- Phase 6 Markov Cross-Layer Prefetch Helpers ---- */
 
+static void markov_observe(sc_engine_t *eng, uint32_t prev_layer, uint32_t prev_exp) {
+    if (!eng->markov || prev_layer >= SC_N_LAYERS || prev_exp >= SC_N_EXPERTS) return;
+    sc_markov_entry_t *me = &eng->markov[prev_layer * SC_N_EXPERTS + prev_exp];
+    if (me->obs < 60000U) me->obs++;
+}
+
 static void markov_update(sc_engine_t *eng, uint32_t prev_layer, uint32_t prev_exp, uint32_t cur_exp) {
     if (!eng->markov || prev_layer >= SC_N_LAYERS || prev_exp >= SC_N_EXPERTS) return;
     sc_markov_entry_t *me = &eng->markov[prev_layer * SC_N_EXPERTS + prev_exp];
@@ -1309,7 +1317,10 @@ static uint32_t markov_predict_uncached(
         for (uint32_t i = 0; i < SC_MARKOV_SLOTS; ++i) {
             if (picked[i]) continue;
             uint32_t eid = me->exp[i];
-            if (me->cnt[i] > best_c && eid < SC_N_EXPERTS && !eng->in_cache[next_cl][eid]) {
+            /* High-confidence filter: count >= 2 AND P(next | cur) >= 0.50 */
+            if (me->cnt[i] > best_c &&
+                (me->obs == 0U || (uint32_t)me->cnt[i] * 2U >= me->obs) &&
+                eid < SC_N_EXPERTS && !eng->in_cache[next_cl][eid]) {
                 best_c = me->cnt[i];
                 best_i = i;
             }
@@ -1336,29 +1347,39 @@ static void handle_bg_io_tag(sc_engine_t *eng, uint64_t tag) {
 }
 
 static void markov_drain_layer(sc_engine_t *eng, uint32_t target_layer, bool drain_all) {
-    uint32_t need = 0;
+    /* Non-blocking reap first so already-completed prefetches release staging slots with 0 stall */
+    if (!drain_all && eng->pf_count > 0U) {
+        uint64_t tags[16];
+        int got = sc_io_poll_completions(eng->io, tags, 16U, 0U);
+        for (int g = 0; g < got; ++g) handle_bg_io_tag(eng, tags[g]);
+    }
+    uint32_t need = 0U;
+    uint32_t pending_total = 0U;
     for (uint32_t i = 0; i < eng->pf_count; ++i) {
-        if (eng->pf_inflight[i].active && !eng->pf_inflight[i].completed &&
-            (drain_all || eng->pf_inflight[i].layer == target_layer)) {
-            need++;
+        if (eng->pf_inflight[i].active && !eng->pf_inflight[i].completed) {
+            pending_total++;
+            if (drain_all || eng->pf_inflight[i].layer <= target_layer) need++;
         }
     }
-    while (need > 0) {
-        uint64_t tags[16];
-        int got = sc_io_poll_completions(eng->io, tags, 16U, 1U);
-        if (got <= 0) break;
-        for (int g = 0; g < got; ++g) {
-            bool mine = false;
-            for (uint32_t i = 0; i < eng->pf_count; ++i) {
-                if (eng->pf_inflight[i].active && !eng->pf_inflight[i].completed &&
-                    eng->pf_inflight[i].io_tag == tags[g]) {
-                    eng->pf_inflight[i].completed = true;
-                    if (drain_all || eng->pf_inflight[i].layer == target_layer) need--;
-                    mine = true;
-                    break;
+    /* When !drain_all, only block-wait if pending prefetches risk filling staging slots (>=4) */
+    if (drain_all || pending_total >= 4U) {
+        while (need > 0U) {
+            uint64_t tags[16];
+            int got = sc_io_poll_completions(eng->io, tags, 16U, 1U);
+            if (got <= 0) break;
+            for (int g = 0; g < got; ++g) {
+                bool mine = false;
+                for (uint32_t i = 0; i < eng->pf_count; ++i) {
+                    if (eng->pf_inflight[i].active && !eng->pf_inflight[i].completed &&
+                        eng->pf_inflight[i].io_tag == tags[g]) {
+                        eng->pf_inflight[i].completed = true;
+                        if (drain_all || eng->pf_inflight[i].layer <= target_layer) need--;
+                        mine = true;
+                        break;
+                    }
                 }
+                if (!mine) handle_bg_io_tag(eng, tags[g]);
             }
-            if (!mine) handle_bg_io_tag(eng, tags[g]);
         }
     }
     if (drain_all) {
@@ -1367,7 +1388,8 @@ static void markov_drain_layer(sc_engine_t *eng, uint32_t target_layer, bool dra
     }
     uint32_t keep = 0U;
     for (uint32_t i = 0; i < eng->pf_count; ++i) {
-        if (eng->pf_inflight[i].active && eng->pf_inflight[i].layer != target_layer) {
+        bool expired_done = (eng->pf_inflight[i].layer <= target_layer && eng->pf_inflight[i].completed);
+        if (eng->pf_inflight[i].active && !expired_done) {
             if (keep != i) eng->pf_inflight[keep] = eng->pf_inflight[i];
             keep++;
         }
@@ -1391,7 +1413,7 @@ static uint32_t submit_next_layer_prefetches(
     bool          *st_used,
     uint32_t       budget
 ) {
-    if (!eng->cfg.prefetch_markov || il + 1U >= eng->n_trunk || budget == 0U) return 0U;
+    if (!eng->markov_active || il + 1U >= eng->n_trunk || budget == 0U) return 0U;
     const uint32_t next_il = il + 1U;
     const uint32_t next_cl = cache_layer_id(eng, next_il);
     const uint32_t n_exp   = eng->hp.n_experts;
@@ -2488,8 +2510,9 @@ void sc_engine_reset_state(sc_engine_t *eng) {
 
 /* ---- Persistent Hot-Expert Frequency File & Double-Buffered Sequential Pre-Warm ---- */
 
-#define SC_HOT_CACHE_MAGIC   0x544F4853U /* "SHOT" */
-#define SC_HOT_CACHE_VERSION 1U
+#define SC_HOT_CACHE_MAGIC      0x544F4853U /* "SHOT" */
+#define SC_HOT_CACHE_VERSION_V1 1U
+#define SC_HOT_CACHE_VERSION    2U
 
 typedef struct {
     uint32_t magic;
@@ -2499,6 +2522,12 @@ typedef struct {
     uint64_t total_tokens;
     uint32_t freq[SC_N_LAYERS][SC_N_EXPERTS];
 } sc_hot_cache_file_t;
+
+typedef struct {
+    uint16_t exp[SC_N_LAYERS][SC_N_EXPERTS][2];
+    uint16_t cnt[SC_N_LAYERS][SC_N_EXPERTS][2];
+    uint32_t obs[SC_N_LAYERS][SC_N_EXPERTS];
+} sc_hot_markov_tail_t;
 
 typedef struct {
     uint32_t        il;
@@ -2536,9 +2565,35 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
     if (!hf) { fclose(fp); return; }
     bool ok = (fread(hf, 1U, sizeof(*hf), fp) == sizeof(*hf)) &&
               (hf->magic == SC_HOT_CACHE_MAGIC) &&
-              (hf->version == SC_HOT_CACHE_VERSION) &&
+              (hf->version == SC_HOT_CACHE_VERSION_V1 || hf->version == SC_HOT_CACHE_VERSION) &&
               (hf->n_layers == eng->hp.n_layers) &&
               (hf->n_experts == eng->hp.n_experts);
+    uint32_t mk_loaded = 0U;
+    if (ok && hf->version == SC_HOT_CACHE_VERSION && eng->markov) {
+        sc_hot_markov_tail_t *mt = (sc_hot_markov_tail_t *)calloc(1, sizeof(sc_hot_markov_tail_t));
+        if (mt && fread(mt, 1U, sizeof(*mt), fp) == sizeof(*mt)) {
+            for (uint32_t l = 0U; l < eng->hp.n_layers && l < SC_N_LAYERS; ++l) {
+                for (uint32_t e = 0U; e < eng->hp.n_experts && e < SC_N_EXPERTS; ++e) {
+                    if (mt->obs[l][e] == 0U) continue;
+                    sc_markov_entry_t *me = &eng->markov[l * SC_N_EXPERTS + e];
+                    me->obs = mt->obs[l][e];
+                    for (uint32_t k = 0U; k < 2U; ++k) {
+                        if (mt->cnt[l][e][k] > 0U && mt->exp[l][e][k] < eng->hp.n_experts) {
+                            me->exp[k] = mt->exp[l][e][k];
+                            me->cnt[k] = mt->cnt[l][e][k];
+                            mk_loaded++;
+                        }
+                    }
+                }
+            }
+            if (mk_loaded > 0U) {
+                eng->markov_active = true;
+                fprintf(stderr, "[scoria] loaded %u persisted Markov L->L+1 rules (M1 zero-miss prefetch ON)\n",
+                        mk_loaded);
+            }
+        }
+        free(mt);
+    }
     fclose(fp);
     if (!ok) {
         fprintf(stderr, "[scoria] hot-cache '%s' incompatible/corrupt (ignoring)\n", path);
@@ -2874,9 +2929,8 @@ int sc_engine_create(
         return -15;
     }
 
-    if (cfg->prefetch_markov) {
-        eng->markov = (sc_markov_entry_t *)calloc((size_t)SC_N_LAYERS * SC_N_EXPERTS, sizeof(sc_markov_entry_t));
-    }
+    eng->markov = (sc_markov_entry_t *)calloc((size_t)SC_N_LAYERS * SC_N_EXPERTS, sizeof(sc_markov_entry_t));
+    eng->markov_active = cfg->prefetch_markov;
 
     sc_engine_reset_state(eng);
     if (cfg->warm_cache_path && cfg->warm_cache_path[0] != '\0') {
@@ -3805,7 +3859,8 @@ static int run_gpu_layer(
     }
 
     /* Update multi-rank Markov transition table from previous layer -> ALL top_k experts of this layer */
-    if (eng->cfg.prefetch_markov && io_prev_top0_exp && *io_prev_top0_exp < SC_N_EXPERTS && il > 0U && il < eng->n_trunk) {
+    if (eng->markov && io_prev_top0_exp && *io_prev_top0_exp < SC_N_EXPERTS && il > 0U && il < eng->n_trunk) {
+        markov_observe(eng, il - 1U, *io_prev_top0_exp);
         for (uint32_t k = 0; k < top_k; ++k) {
             markov_update(eng, il - 1U, *io_prev_top0_exp, top_ids[0][k]);
         }
@@ -3958,10 +4013,11 @@ static int run_gpu_layer(
         n_io_submitted++;
     }
 
-    /* Submit next-layer high-precision Markov prefetches EARLY in the SAME IoRing flush when QD is low */
-    const bool do_markov_pf = eng->cfg.prefetch_markov && (il + 1U < eng->n_trunk);
+    /* M1: Submit high-confidence (P>=0.50) L+1 Markov prefetches ONLY when NVMe is idle (0 misses, zero contention!) */
+    const bool do_markov_pf = eng->markov_active && (il + 1U < eng->n_trunk);
     bool pf_early_done = false;
-    if (do_markov_pf && n_miss_io <= 2U) {
+    const uint32_t pf_miss_cap = (eng->n_trunk <= 8U) ? 2U : 0U;
+    if (do_markov_pf && n_miss_io <= pf_miss_cap) {
         uint32_t pf_s = submit_next_layer_prefetches(
             eng, il, M, top_k, top_ids, NULL, NULL, false, st_used, 2U);
         n_io_submitted += pf_s;
@@ -4234,8 +4290,8 @@ static int run_gpu_layer(
     }
     if (eng->cfg.enable_profile) eng->prof_promo_ms += now_ms(eng) - pt0;
 
-    /* ---- Phase 6 Late Cross-Layer Markov Prefetch for Layer il+1 (if deferred when n_miss_io > 2) ---- */
-    if (do_markov_pf && !pf_early_done) {
+    /* ---- Phase 6 Late Cross-Layer Markov Prefetch (tiny synthetic models only; 40L uses zero-miss early prefetch) ---- */
+    if (do_markov_pf && !pf_early_done && eng->n_trunk <= 8U) {
         uint32_t pf_sub = submit_next_layer_prefetches(
             eng, il, M, top_k, top_ids, NULL, NULL, false, st_used, 2U);
         if (pf_sub > 0U) sc_io_flush(eng->io);
@@ -4703,6 +4759,8 @@ static int forward_prefill_chunk_gpu(
 
     sc_pf_exp_t *exps = (sc_pf_exp_t *)calloc(SC_N_EXPERTS, sizeof(sc_pf_exp_t));
     if (!exps) { free(ple_rows); return -5; }
+    uint32_t pf_prev_top0[SC_PREFILL_MAX_P];
+    memset(pf_prev_top0, 0xFF, sizeof(pf_prev_top0));
 
     int rc = 0;
     for (uint32_t il = 0U; il < eng->n_trunk && rc == 0; ++il) {
@@ -5078,6 +5136,13 @@ static int forward_prefill_chunk_gpu(
         memset(eid_to_u, 0xFF, sizeof(eid_to_u));
         uint32_t n_exps = 0U;
         for (uint32_t m = 0U; m < P; ++m) {
+            if (eng->markov && il > 0U && pf_prev_top0[m] < SC_N_EXPERTS) {
+                markov_observe(eng, il - 1U, pf_prev_top0[m]);
+                for (uint32_t k = 0U; k < top_k; ++k) {
+                    markov_update(eng, il - 1U, pf_prev_top0[m], eng->rb_router_ids[m * top_k + k]);
+                }
+            }
+            pf_prev_top0[m] = eng->rb_router_ids[m * top_k + 0U];
             for (uint32_t k = 0U; k < top_k; ++k) {
                 uint32_t eid = eng->rb_router_ids[m * top_k + k];
                 float    rw  = eng->rb_router_w[m * top_k + k];
@@ -5958,25 +6023,30 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
 
 int sc_engine_save_hot_cache(const sc_engine_t *eng, const char *path) {
     if (!eng || !path || path[0] == '\0') return -1;
-    sc_hot_cache_file_t *hf = (sc_hot_cache_file_t *)calloc(1, sizeof(sc_hot_cache_file_t));
-    if (!hf) return -2;
+    sc_hot_cache_file_t  *hf = (sc_hot_cache_file_t *)calloc(1, sizeof(sc_hot_cache_file_t));
+    sc_hot_markov_tail_t *mt = (sc_hot_markov_tail_t *)calloc(1, sizeof(sc_hot_markov_tail_t));
+    if (!hf || !mt) { free(hf); free(mt); return -2; }
 
     FILE *fp = fopen(path, "rb");
     bool merged = false;
+    bool has_mt = false;
     if (fp) {
         if (fread(hf, 1U, sizeof(*hf), fp) == sizeof(*hf) &&
             hf->magic == SC_HOT_CACHE_MAGIC &&
-            hf->version == SC_HOT_CACHE_VERSION &&
+            (hf->version == SC_HOT_CACHE_VERSION_V1 || hf->version == SC_HOT_CACHE_VERSION) &&
             hf->n_layers == eng->hp.n_layers &&
             hf->n_experts == eng->hp.n_experts) {
             merged = true;
+            if (hf->version == SC_HOT_CACHE_VERSION &&
+                fread(mt, 1U, sizeof(*mt), fp) == sizeof(*mt)) {
+                has_mt = true;
+            }
         }
         fclose(fp);
     }
     if (!merged) {
         memset(hf, 0, sizeof(*hf));
         hf->magic     = SC_HOT_CACHE_MAGIC;
-        hf->version   = SC_HOT_CACHE_VERSION;
         hf->n_layers  = eng->hp.n_layers;
         hf->n_experts = eng->hp.n_experts;
     } else if (hf->total_tokens > 500000ULL) {
@@ -5985,7 +6055,17 @@ int sc_engine_save_hot_cache(const sc_engine_t *eng, const char *path) {
         for (uint32_t l = 0U; l < SC_N_LAYERS; ++l)
             for (uint32_t e = 0U; e < SC_N_EXPERTS; ++e)
                 hf->freq[l][e] >>= 1;
+        if (has_mt) {
+            for (uint32_t l = 0U; l < SC_N_LAYERS; ++l) {
+                for (uint32_t e = 0U; e < SC_N_EXPERTS; ++e) {
+                    mt->obs[l][e] >>= 1;
+                    mt->cnt[l][e][0] >>= 1;
+                    mt->cnt[l][e][1] >>= 1;
+                }
+            }
+        }
     }
+    hf->version = SC_HOT_CACHE_VERSION;
 
     hf->total_tokens += eng->exp_freq_tokens;
     uint32_t nonzero = 0U;
@@ -5997,12 +6077,43 @@ int sc_engine_save_hot_cache(const sc_engine_t *eng, const char *path) {
         }
     }
 
+    /* Merge live eng->markov top-2 transitions into mt */
+    uint32_t mk_rules = 0U;
+    if (eng->markov) {
+        for (uint32_t l = 0U; l < eng->hp.n_layers && l < SC_N_LAYERS; ++l) {
+            for (uint32_t e = 0U; e < eng->hp.n_experts && e < SC_N_EXPERTS; ++e) {
+                const sc_markov_entry_t *me = &eng->markov[l * SC_N_EXPERTS + e];
+                if (me->obs > 0U) {
+                    /* eng->markov already includes loaded mt counts, so take live state directly */
+                    mt->obs[l][e] = me->obs;
+                    uint16_t b_exp[2] = { 0U, 0U }, b_cnt[2] = { 0U, 0U };
+                    for (uint32_t i = 0U; i < SC_MARKOV_SLOTS; ++i) {
+                        uint16_t c = me->cnt[i];
+                        if (c == 0U) continue;
+                        if (c > b_cnt[0]) {
+                            b_cnt[1] = b_cnt[0]; b_exp[1] = b_exp[0];
+                            b_cnt[0] = c;        b_exp[0] = me->exp[i];
+                        } else if (c > b_cnt[1]) {
+                            b_cnt[1] = c;        b_exp[1] = me->exp[i];
+                        }
+                    }
+                    mt->exp[l][e][0] = b_exp[0]; mt->cnt[l][e][0] = b_cnt[0];
+                    mt->exp[l][e][1] = b_exp[1]; mt->cnt[l][e][1] = b_cnt[1];
+                }
+                if (mt->cnt[l][e][0] >= 2U) mk_rules++;
+                if (mt->cnt[l][e][1] >= 2U) mk_rules++;
+            }
+        }
+    }
+
     fp = fopen(path, "wb");
-    if (!fp) { free(hf); return -3; }
-    bool wok = (fwrite(hf, 1U, sizeof(*hf), fp) == sizeof(*hf));
+    if (!fp) { free(hf); free(mt); return -3; }
+    bool wok = (fwrite(hf, 1U, sizeof(*hf), fp) == sizeof(*hf)) &&
+               (fwrite(mt, 1U, sizeof(*mt), fp) == sizeof(*mt));
     fclose(fp);
-    fprintf(stderr, "[scoria] saved hot-cache '%s' (%u active experts, %llu tokens)\n",
-            path, nonzero, (unsigned long long)hf->total_tokens);
+    fprintf(stderr, "[scoria] saved hot-cache '%s' (%u active experts, %u Markov rules, %llu tokens)\n",
+            path, nonzero, mk_rules, (unsigned long long)hf->total_tokens);
     free(hf);
+    free(mt);
     return wok ? 0 : -4;
 }
