@@ -97,7 +97,8 @@ static int run_generation(
     if (n_prompt == 0) return -1;
     if (prefix_hit_len > 0 && prefix_hit_len < n_prompt && prefix_snap != NULL) {
         if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) != 0) {
-            return -2;
+            sc_engine_reset_state(app->eng);
+            prefix_hit_len = 0;
         }
     } else {
         sc_engine_reset_state(app->eng);

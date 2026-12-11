@@ -400,7 +400,9 @@ struct sc_engine_state_snap {
     uint32_t mtp_pos;
     int32_t  ple_prev_tok[2];
     size_t   state_bytes;
-    void    *state_host; /* VirtualAlloc exact copy of eng->state_slab */
+    void    *state_host;   /* VirtualAlloc exact copy of eng->state_slab */
+    int32_t *snap_tokens;  /* token IDs [0..pos-1] matching live KV cache */
+    uint32_t snap_cap;
 };
 
 struct sc_engine {
@@ -596,6 +598,8 @@ struct sc_engine {
     uint32_t           pos;
     uint32_t           mtp_pos;
     int32_t            ple_prev_tok[2];
+    int32_t           *kv_tokens;  /* [max_ctx] token IDs currently resident in QSA KV cache */
+    uint32_t           kv_len;
     uint8_t            in_cache[SC_N_LAYERS][SC_N_EXPERTS];
     uint32_t           exp_freq[SC_N_LAYERS][SC_N_EXPERTS];
     uint64_t           exp_freq_tokens;
@@ -2047,6 +2051,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
 
     eng->state_ssm_bytes  = ssm_one;
     eng->state_conv_bytes = conv_one;
+    eng->kv_tokens        = (int32_t *)calloc(eng->max_ctx, sizeof(int32_t));
+    eng->kv_len           = 0U;
     eng->state_ple_bytes  = ple_hist_bytes;
 
     if (!sc_vk_slab_alloc(&eng->vk, st_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->state_slab)) {
@@ -2446,6 +2452,7 @@ void sc_engine_reset_state(sc_engine_t *eng) {
 
     eng->pos                 = 0U;
     eng->mtp_pos             = 0U;
+    eng->kv_len              = 0U;
     eng->ple_prev_tok[0]     = -1;
     eng->ple_prev_tok[1]     = -1;
     eng->ckpt_count          = 0U;
@@ -2923,6 +2930,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     free(eng->mtp_hnorm_host);
     free(eng->mtp_rq_tmp);
     free(eng->markov);
+    free(eng->kv_tokens);
     free(eng);
 }
 
@@ -4363,6 +4371,10 @@ static int forward_chunk_gpu(
         flush_open_cmd(eng);
     }
 
+    if (eng->kv_tokens && pos0 + M <= eng->max_ctx) {
+        memcpy(eng->kv_tokens + pos0, tokens, (size_t)M * sizeof(int32_t));
+        eng->kv_len = pos0 + M;
+    }
     eng->pos += M;
     record_mem_peaks(eng);
     return 0;
@@ -5286,6 +5298,10 @@ static int forward_prefill_chunk_gpu(
         }
     }
 
+    if (eng->kv_tokens && pos0 + P <= eng->max_ctx) {
+        memcpy(eng->kv_tokens + pos0, tokens, (size_t)P * sizeof(int32_t));
+        eng->kv_len = pos0 + P;
+    }
     record_mem_peaks(eng);
     return eng->vk_fatal ? -20 : 0;
 }
@@ -5607,15 +5623,39 @@ int sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap)
     snap->mtp_pos         = eng->mtp_pos;
     snap->ple_prev_tok[0] = eng->ple_prev_tok[0];
     snap->ple_prev_tok[1] = eng->ple_prev_tok[1];
+    if (eng->pos > 0U && eng->kv_tokens && eng->kv_len >= eng->pos) {
+        if (snap->snap_cap < eng->pos) {
+            int32_t *nt = (int32_t *)realloc(snap->snap_tokens, (size_t)eng->pos * sizeof(int32_t));
+            if (!nt) return -3;
+            snap->snap_tokens = nt;
+            snap->snap_cap    = eng->pos;
+        }
+        memcpy(snap->snap_tokens, eng->kv_tokens, (size_t)eng->pos * sizeof(int32_t));
+    }
     return 0;
 }
 
 int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t *snap) {
     if (!eng || !snap || snap->state_bytes != (size_t)eng->state_slab.size) return -1;
+    if (snap->pos > 0U &&
+        (eng->kv_len < snap->pos || !eng->kv_tokens || !snap->snap_tokens ||
+         memcmp(eng->kv_tokens, snap->snap_tokens, (size_t)snap->pos * sizeof(int32_t)) != 0)) {
+        return -3; /* QSA KV cache was overwritten by another sequence; caller must re-prefill */
+    }
     flush_open_cmd(eng);
     comp_wait(eng, eng->comp_val);
     xfer_wait(eng, eng->xfer_val);
     markov_drain_unused(eng);
+
+    /* Fast zero-copy path when GPU live state already sits at exact snapshot position */
+    if (eng->pos == snap->pos && eng->mtp_pos == snap->mtp_pos &&
+        eng->ple_prev_tok[0] == snap->ple_prev_tok[0] &&
+        eng->ple_prev_tok[1] == snap->ple_prev_tok[1]) {
+        eng->kv_len       = snap->pos;
+        eng->ckpt_count   = 0U;
+        eng->in_mtp_draft = false;
+        return 0;
+    }
 
     uint64_t done = 0;
     while (done < eng->state_slab.size) {
@@ -5630,6 +5670,7 @@ int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t 
     }
     eng->pos             = snap->pos;
     eng->mtp_pos         = snap->mtp_pos;
+    eng->kv_len          = snap->pos;
     eng->ple_prev_tok[0] = snap->ple_prev_tok[0];
     eng->ple_prev_tok[1] = snap->ple_prev_tok[1];
     eng->ckpt_count      = 0U;
@@ -5681,6 +5722,7 @@ int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
         }
     }
 
+    if (eng->kv_len > new_pos) eng->kv_len = new_pos;
     eng->ckpt_count = 0U;
     if (rolled_back > 0U) {
         if (eng->decode_tokens >= rolled_back) eng->decode_tokens -= rolled_back;
@@ -5693,6 +5735,7 @@ int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
 void sc_engine_state_snap_free(sc_engine_state_snap_t *snap) {
     if (!snap) return;
     if (snap->state_host) VirtualFree(snap->state_host, 0, MEM_RELEASE);
+    free(snap->snap_tokens);
     free(snap);
 }
 
