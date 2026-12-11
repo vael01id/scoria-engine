@@ -2100,12 +2100,20 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     }
     eng->ple_hist_bda = eng->state_slab.bda + eng->ple_hist_off;
 
-    /* 3b. Allocate GPU MTP Checkpoint Ring (SC_MTP_MAX_CKPTS slots) in DEVICE_LOCAL (57 GB/s unsnooped!) */
-    eng->ckpt_cap = SC_MTP_MAX_CKPTS;
-    uint64_t ckpt_total = (uint64_t)eng->ckpt_cap * eng->state_slab.size;
-    if (!sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->ckpt_slab)) {
-        if (!sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_HOST_CACHED, 0, &eng->ckpt_slab)) {
-            eng->ckpt_cap = 0U;
+    /* 3b. Allocate GPU MTP Checkpoint Ring (exact spec depth, 0 = disabled) in DEVICE_LOCAL */
+    if (eng->cfg.max_ckpt_slots < 0) {
+        eng->ckpt_cap = SC_MTP_MAX_CKPTS;
+    } else if ((uint32_t)eng->cfg.max_ckpt_slots > SC_MTP_MAX_CKPTS) {
+        eng->ckpt_cap = SC_MTP_MAX_CKPTS;
+    } else {
+        eng->ckpt_cap = (uint32_t)eng->cfg.max_ckpt_slots;
+    }
+    if (eng->ckpt_cap > 0U) {
+        uint64_t ckpt_total = (uint64_t)eng->ckpt_cap * eng->state_slab.size;
+        if (!sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->ckpt_slab)) {
+            if (!sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_HOST_CACHED, 0, &eng->ckpt_slab)) {
+                eng->ckpt_cap = 0U;
+            }
         }
     }
 
@@ -2471,6 +2479,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.prefetch_markov   = false;
     c.max_cache_mib     = 0.0;
     c.n_threads         = 0U;
+    c.max_ckpt_slots    = -1;
     return c;
 }
 
@@ -3592,7 +3601,7 @@ static int run_gpu_layer(
         sc_vk_cmd_barrier_compute(cmd);
 
         /* Coalesced 256-thread Wave32 DeltaNet mode 0 + mode 1 with inline register checkpointing & Q8_1 output! */
-        const uint32_t dn_save = (save_ckpts && n_save > 0U) ? n_save : 0U;
+        const uint32_t dn_save = (save_ckpts && n_save > 0U && eng->ckpt_cap > 0U && eng->ckpt_slab.buffer != VK_NULL_HANDLE) ? n_save : 0U;
         const uint64_t ck_base_bda = dn_save ? (eng->ckpt_slab.bda + (uint64_t)ckpt_base * eng->state_slab.size) : 0ULL;
 
         pc_deltanet_ckpt_t dn0 = {

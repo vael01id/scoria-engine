@@ -369,6 +369,8 @@ int main(int argc, char **argv) {
     if (scfg.adaptive_k && scfg.max_draft_k == 0U) {
         scfg.max_draft_k = 3U;
     }
+    uint32_t pld_k = scfg.enable_prompt_lookup ? scfg.pld_max_k : 0U;
+    ecfg.max_ckpt_slots = (int32_t)((scfg.max_draft_k > pld_k) ? scfg.max_draft_k : pld_k);
 
     char auto_s1[512], auto_s2[512];
     if (!ecfg.shard1_path || !ecfg.shard2_path) {
