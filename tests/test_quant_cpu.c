@@ -294,9 +294,41 @@ int main(void) {
         free(w);
     }
 
+    /* 9. Q2_K */
+    {
+        const size_t nb = N / 256U;
+        sc_block_q2_k_t *w = (sc_block_q2_k_t *)malloc(nb * sizeof(sc_block_q2_k_t));
+        float *y = ref;
+        for (size_t i = 0; i < nb; ++i) {
+            w[i].d    = sc_fp32_to_fp16(rng_f32(0.005f, 0.08f));
+            w[i].dmin = sc_fp32_to_fp16(rng_f32(0.005f, 0.08f));
+            for (int k = 0; k < 16; ++k) w[i].scales[k] = (uint8_t)(rng_u32() & 0xFFU);
+            for (int k = 0; k < 64; ++k) w[i].qs[k]     = (uint8_t)(rng_u32() & 0xFFU);
+            float d = ref_fp16_to_fp32(w[i].d), mn = ref_fp16_to_fp32(w[i].dmin);
+            const uint8_t *q = w[i].qs;
+            int is = 0;
+            for (int n2 = 0; n2 < 2; ++n2) {
+                int shift = 0;
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t sc0 = w[i].scales[is++];
+                    float dl0 = d * (float)(sc0 & 0x0FU), ml0 = mn * (float)(sc0 >> 4);
+                    for (int l = 0; l < 16; ++l) *y++ = dl0 * (float)((q[l] >> shift) & 3U) - ml0;
+                    uint8_t sc1 = w[i].scales[is++];
+                    float dl1 = d * (float)(sc1 & 0x0FU), ml1 = mn * (float)(sc1 >> 4);
+                    for (int l = 0; l < 16; ++l) *y++ = dl1 * (float)((q[l + 16] >> shift) & 3U) - ml1;
+                    shift += 2;
+                }
+                q += 32;
+            }
+        }
+        check_dequant_and_dot("Q2_K", SC_TYPE_Q2_K, w, ref, x, N);
+        free(w);
+    }
+
     /* Row byte size sanity checks matching GGUF audit */
     CHECK(sc_quant_row_bytes(SC_TYPE_Q4_1,   128U) == 80U,   "PLE row size");
     CHECK(sc_quant_row_bytes(SC_TYPE_Q8_0,  2048U) == 2176U, "token_embd row size");
+    CHECK(sc_quant_row_bytes(SC_TYPE_Q2_K,  2048U) == 672U,  "Q2_K row size");
     CHECK(sc_quant_row_bytes(SC_TYPE_IQ4_XS,2048U) == 1088U, "IQ4_XS row size");
     CHECK(sc_quant_row_bytes(SC_TYPE_Q4_K,   512U) == 288U,  "Q4_K row size");
     CHECK(sc_quant_row_bytes(SC_TYPE_Q5_K,  2048U) == 1408U, "Q5_K row size");

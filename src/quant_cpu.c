@@ -234,6 +234,36 @@ void sc_dequant_row_q8_0(const sc_block_q8_0_t *src, float *dst, size_t n) {
     }
 }
 
+void sc_dequant_row_q2_k(const sc_block_q2_k_t *src, float *dst, size_t n) {
+    const size_t nb = n / 256U;
+    float *y = dst;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d   = sc_fp16_to_fp32(src[i].d);
+        const float min = sc_fp16_to_fp32(src[i].dmin);
+        const uint8_t *q = src[i].qs;
+        int is = 0;
+        for (int n2 = 0; n2 < 2; ++n2) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = src[i].scales[is++];
+                float dl = d   * (float)(sc & 0x0FU);
+                float ml = min * (float)(sc >> 4);
+                for (int l = 0; l < 16; ++l) {
+                    *y++ = dl * (float)((q[l] >> shift) & 3U) - ml;
+                }
+                sc = src[i].scales[is++];
+                dl = d   * (float)(sc & 0x0FU);
+                ml = min * (float)(sc >> 4);
+                for (int l = 0; l < 16; ++l) {
+                    *y++ = dl * (float)((q[l + 16] >> shift) & 3U) - ml;
+                }
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+}
+
 void sc_dequant_row_q4_k(const sc_block_q4_k_t *src, float *dst, size_t n) {
     const size_t nb = n / 256U;
     float *y = dst;
@@ -319,6 +349,7 @@ bool sc_dequant_row(uint32_t ggml_type, const void *src, float *dst, size_t n) {
         case SC_TYPE_BF16:   sc_dequant_row_bf16((const uint16_t *)src, dst, n); return true;
         case SC_TYPE_Q4_1:   sc_dequant_row_q4_1((const sc_block_q4_1_t *)src, dst, n); return true;
         case SC_TYPE_Q8_0:   sc_dequant_row_q8_0((const sc_block_q8_0_t *)src, dst, n); return true;
+        case SC_TYPE_Q2_K:   sc_dequant_row_q2_k((const sc_block_q2_k_t *)src, dst, n); return true;
         case SC_TYPE_Q4_K:   sc_dequant_row_q4_k((const sc_block_q4_k_t *)src, dst, n); return true;
         case SC_TYPE_Q5_K:   sc_dequant_row_q5_k((const sc_block_q5_k_t *)src, dst, n); return true;
         case SC_TYPE_IQ4_XS: sc_dequant_row_iq4_xs((const sc_block_iq4_xs_t *)src, dst, n); return true;
@@ -470,6 +501,90 @@ float sc_vec_dot_q8_0_f32(const sc_block_q8_0_t *w, const float *x, size_t n) {
         float b = 0.0f;
         for (int j = 0; j < 32; ++j) b += (float)w[i].qs[j] * xb[j];
         sum += d * b;
+    }
+    return sum;
+#endif
+}
+
+float sc_vec_dot_q2_k_f32(const sc_block_q2_k_t *w, const float *x, size_t n) {
+    const size_t nb = n / 256U;
+#if SC_USE_AVX2
+    const __m128i mask03 = _mm_set1_epi8(0x03);
+    __m256 acc = _mm256_setzero_ps();
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *q  = w[i].qs;
+        const float   *xb = x + i * 256U;
+        const float    d  = sc_fp16_to_fp32(w[i].d);
+        const float    mn = sc_fp16_to_fp32(w[i].dmin);
+        int is = 0;
+        for (int n2 = 0; n2 < 2; ++n2) {
+            __m128i b0 = _mm_loadu_si128((const __m128i *)(q + 0));
+            __m128i b1 = _mm_loadu_si128((const __m128i *)(q + 16));
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t sc0 = w[i].scales[is++];
+                const float dl0 = d  * (float)(sc0 & 0x0FU);
+                const float ml0 = mn * (float)(sc0 >> 4);
+                const uint8_t sc1 = w[i].scales[is++];
+                const float dl1 = d  * (float)(sc1 & 0x0FU);
+                const float ml1 = mn * (float)(sc1 >> 4);
+
+                __m128i q0 = _mm_and_si128(b0, mask03);
+                __m128i q1 = _mm_and_si128(b1, mask03);
+
+                const float *xp = xb + (size_t)j * 32U;
+                __m256 xl0 = _mm256_loadu_ps(xp +  0);
+                __m256 xl1 = _mm256_loadu_ps(xp +  8);
+                __m256 qxl = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q0)), xl0);
+                qxl = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(q0, 8))), xl1, qxl);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(dl0), qxl, acc);
+                acc = _mm256_fnmadd_ps(_mm256_set1_ps(ml0), _mm256_add_ps(xl0, xl1), acc);
+
+                __m256 xh0 = _mm256_loadu_ps(xp + 16);
+                __m256 xh1 = _mm256_loadu_ps(xp + 24);
+                __m256 qxh = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q1)), xh0);
+                qxh = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(q1, 8))), xh1, qxh);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(dl1), qxh, acc);
+                acc = _mm256_fnmadd_ps(_mm256_set1_ps(ml1), _mm256_add_ps(xh0, xh1), acc);
+
+                b0 = _mm_srli_epi16(b0, 2);
+                b1 = _mm_srli_epi16(b1, 2);
+            }
+            q  += 32;
+            xb += 128;
+        }
+    }
+    return hsum256_ps(acc);
+#else
+    float sum = 0.0f;
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *q  = w[i].qs;
+        const float   *xb = x + i * 256U;
+        const float    d  = sc_fp16_to_fp32(w[i].d);
+        const float    mn = sc_fp16_to_fp32(w[i].dmin);
+        int is = 0;
+        for (int n2 = 0; n2 < 2; ++n2) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t sc0 = w[i].scales[is++];
+                const float dl0 = d  * (float)(sc0 & 0x0FU);
+                const float ml0 = mn * (float)(sc0 >> 4);
+                const uint8_t sc1 = w[i].scales[is++];
+                const float dl1 = d  * (float)(sc1 & 0x0FU);
+                const float ml1 = mn * (float)(sc1 >> 4);
+                const float *xp = xb + (size_t)j * 32U;
+                float q1s = 0.0f, s1 = 0.0f, q2s = 0.0f, s2 = 0.0f;
+                for (int l = 0; l < 16; ++l) {
+                    q1s += (float)((q[l]      >> shift) & 3U) * xp[l];
+                    s1  += xp[l];
+                    q2s += (float)((q[l + 16] >> shift) & 3U) * xp[l + 16];
+                    s2  += xp[l + 16];
+                }
+                sum += dl0 * q1s - ml0 * s1 + dl1 * q2s - ml1 * s2;
+                shift += 2;
+            }
+            q  += 32;
+            xb += 128;
+        }
     }
     return sum;
 #endif
@@ -728,6 +843,7 @@ float sc_vec_dot(uint32_t ggml_type, const void *w, const float *x, size_t n) {
         case SC_TYPE_BF16:   return sc_vec_dot_bf16_f32((const uint16_t *)w, x, n);
         case SC_TYPE_Q4_1:   return sc_vec_dot_q4_1_f32((const sc_block_q4_1_t *)w, x, n);
         case SC_TYPE_Q8_0:   return sc_vec_dot_q8_0_f32((const sc_block_q8_0_t *)w, x, n);
+        case SC_TYPE_Q2_K:   return sc_vec_dot_q2_k_f32((const sc_block_q2_k_t *)w, x, n);
         case SC_TYPE_Q4_K:   return sc_vec_dot_q4_k_f32((const sc_block_q4_k_t *)w, x, n);
         case SC_TYPE_Q5_K:   return sc_vec_dot_q5_k_f32((const sc_block_q5_k_t *)w, x, n);
         case SC_TYPE_IQ4_XS: return sc_vec_dot_iq4_xs_f32((const sc_block_iq4_xs_t *)w, x, n);

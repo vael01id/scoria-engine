@@ -61,9 +61,10 @@ typedef struct sc_io sc_io_t;
  * OVERLAPPED ReadFile + IOCP. Returns 0 on success, negative on error.
  */
 /* LL9 contiguous lossless striped expert pack (.scpack) binary header */
-#define SC_SCPACK_MAGIC    0x4B504353U /* "SCPK" */
-#define SC_SCPACK_VERSION  1U
-#define SC_SCPACK_DATA_OFF 131072ULL   /* 128 KiB, 4KB-aligned start of expert payloads */
+#define SC_SCPACK_MAGIC        0x4B504353U /* "SCPK" */
+#define SC_SCPACK_VERSION      1U
+#define SC_SCPACK_VERSION_Q2K  2U          /* P4-5 HOBBIT 2-bit Q2_K shadow pack */
+#define SC_SCPACK_DATA_OFF     131072ULL   /* 128 KiB, 4KB-aligned start of expert payloads */
 
 typedef struct {
     uint32_t magic;

@@ -61,6 +61,19 @@ int sc_requant_q8_0_to_q4_k_soa_mt(
     uint32_t    n_threads
 );
 
+/*
+ * Multi-threaded source -> Q2_K (84 B / 256 weights) super-block quantizer for
+ * HOBBIT 2-bit shadow expert packs. Supports src_type in {Q4_K, Q5_K, IQ4_XS, Q8_0, F32}.
+ * Requires n_elems % 256 == 0. Returns 0 on success, negative on error.
+ */
+int sc_requant_to_q2_k_mt(
+    uint32_t    src_type,
+    const void *src_data,
+    void       *dst_q2_k,
+    uint64_t    n_elems,
+    uint32_t    n_threads
+);
+
 /* AVX2/F16C-accelerated BF16 -> IEEE 754 F16 conversion (exact RTE). */
 void sc_bf16_to_f16_buf(const uint16_t *src_bf16, uint16_t *dst_f16, size_t n);
 

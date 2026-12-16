@@ -315,3 +315,30 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/scoria_pack.c")
         target_link_libraries(scoria_pack PRIVATE kernel32)
     endif()
 endif()
+
+# Phase 4 P4-5a: HOBBIT 2-bit (Q2_K) offline shadow expert packer & tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/scoria_pack_hobbit.c")
+    add_executable(scoria_pack_hobbit
+        src/gguf_index.c
+        src/quant_cpu.c
+        src/requant_backbone.c
+        tools/scoria_pack_hobbit.c
+    )
+    target_include_directories(scoria_pack_hobbit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(scoria_pack_hobbit PRIVATE kernel32)
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hobbit_q2.c")
+    add_executable(test_hobbit_q2
+        src/gguf_index.c
+        src/quant_cpu.c
+        src/requant_backbone.c
+        tests/test_hobbit_q2.c
+    )
+    target_include_directories(test_hobbit_q2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_hobbit_q2 PRIVATE kernel32)
+    endif()
+endif()

@@ -96,6 +96,13 @@ typedef struct {
 } sc_block_q8_0_t;
 
 typedef struct {
+    uint8_t  scales[16]; /* 16 x (4-bit scale | 4-bit min << 4) for 16 sub-blocks of 16 */
+    uint8_t  qs[64];     /* 256 x 2-bit weights */
+    uint16_t d;          /* fp16 super-block scale */
+    uint16_t dmin;       /* fp16 super-block min */
+} sc_block_q2_k_t;
+
+typedef struct {
     uint16_t d;         /* fp16 super-block scale */
     uint16_t dmin;      /* fp16 super-block min */
     uint8_t  scales[12];
@@ -120,6 +127,7 @@ typedef struct {
 
 _Static_assert(sizeof(sc_block_q4_1_t)   == 20,  "Q4_1 block size");
 _Static_assert(sizeof(sc_block_q8_0_t)   == 34,  "Q8_0 block size");
+_Static_assert(sizeof(sc_block_q2_k_t)   == 84,  "Q2_K block size");
 _Static_assert(sizeof(sc_block_q4_k_t)   == 144, "Q4_K block size");
 _Static_assert(sizeof(sc_block_q5_k_t)   == 176, "Q5_K block size");
 _Static_assert(sizeof(sc_block_iq4_xs_t) == 136, "IQ4_XS block size");
@@ -135,6 +143,7 @@ static inline sc_type_traits_t sc_ggml_type_traits(uint32_t type) {
         case SC_TYPE_F32:    return (sc_type_traits_t){ 1U,   4U,   "F32"    };
         case SC_TYPE_Q4_1:   return (sc_type_traits_t){ 32U,  20U,  "Q4_1"   };
         case SC_TYPE_Q8_0:   return (sc_type_traits_t){ 32U,  34U,  "Q8_0"   };
+        case SC_TYPE_Q2_K:   return (sc_type_traits_t){ 256U, 84U,  "Q2_K"   };
         case SC_TYPE_Q4_K:   return (sc_type_traits_t){ 256U, 144U, "Q4_K"   };
         case SC_TYPE_Q5_K:   return (sc_type_traits_t){ 256U, 176U, "Q5_K"   };
         case SC_TYPE_IQ4_XS: return (sc_type_traits_t){ 256U, 136U, "IQ4_XS" };
