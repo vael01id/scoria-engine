@@ -41,7 +41,10 @@ struct sc_spec_ctx {
 
     uint32_t  pos;
     uint32_t  cur_k;
+    uint32_t  cur_pld_k;
+    uint32_t  pld_cooldown;
     float     ema_accept;
+    float     pld_ema;
     uint64_t  rng;
 
     /* Token history + O(1) 3-gram/4-gram hash tables for Prompt-Lookup drafting (G7 + LL8) */
@@ -225,7 +228,7 @@ static int hist_push(sc_spec_ctx_t *ctx, int32_t tok) {
     return 0;
 }
 
-static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft) {
+static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft, bool high_conf_only) {
     const sc_pld_corpus_entry_t *corp = ctx->pld_corpus;
     const size_t hl = ctx->hist_len;
     if (!corp || !ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
@@ -241,7 +244,7 @@ static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int3
             return take;
         }
     }
-    {
+    if (!high_conf_only) {
         const int32_t *suf = h + (hl - 3U);
         uint64_t k3 = pld_key3(suf[0], suf[1], suf[2]);
         const sc_pld_corpus_entry_t *e = &corp[SC_PLD_CORPUS_HALF + (uint32_t)(k3 & SC_PLD_CORPUS_MASK)];
@@ -254,7 +257,7 @@ static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int3
     return 0U;
 }
 
-static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft) {
+static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft, bool high_conf_only) {
     const size_t hl = ctx->hist_len;
     if (!ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
     if (max_k > SC_MTP_MAX_K) max_k = SC_MTP_MAX_K;
@@ -277,8 +280,8 @@ static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_
             }
         }
     }
-    /* 2. O(1) 3-gram hash lookup */
-    if (hl >= 4U) {
+    /* 2. O(1) 3-gram hash lookup (skip when blk.40 MTP is active; 3-grams hurt accept rate) */
+    if (!high_conf_only && hl >= 4U) {
         const int32_t *suf = h + (hl - 3U);
         uint32_t e = ctx->pld_h3[pld_hash3(suf[0], suf[1], suf[2])];
         if (e > 0U) {
@@ -299,7 +302,7 @@ static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_
     }
     /* 4. LL8 persistent cross-session 4-gram/3-gram corpus fallback (before blk.40 MTP) */
     if (ctx->pld_corpus) {
-        return pld_corpus_lookup(ctx, max_k, out_draft);
+        return pld_corpus_lookup(ctx, max_k, out_draft, high_conf_only);
     }
     return 0U;
 }
@@ -557,6 +560,9 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->pld_drafted    = 0ULL;
     ctx->pld_accepted   = 0ULL;
     ctx->ema_accept     = 0.6f;
+    ctx->pld_ema        = 0.7f;
+    ctx->pld_cooldown   = 0U;
+    ctx->cur_pld_k      = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
     if (ctx->cfg.max_draft_k == 0U) {
         ctx->cur_k = 0U;
     } else if (ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 2U) {
@@ -713,52 +719,66 @@ int sc_spec_step(
 
     /* Snapshot clean pre-step state before drafting/verifying whenever drafting is enabled */
     const uint32_t pld_k = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
-    const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) ||
-                           (ctx->cfg.max_draft_k > 0U && (ctx->be.mtp_step != NULL || ctx->be.mtp_step_greedy != NULL));
+    const bool use_gpu_greedy = greedy && (ctx->be.forward_batch_greedy != NULL);
+    const bool has_mtp = (ctx->cur_k > 0U) &&
+                         (use_gpu_greedy ? (ctx->be.mtp_step_greedy != NULL) : (ctx->be.mtp_step != NULL)) &&
+                         (ctx->be.h_dim == 0U || ctx->has_last_h);
+    const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_mtp;
     if (may_draft && ctx->be.state_capture) {
         int crc = ctx->be.state_capture(ctx->be.ctx, ctx->be.snap);
         if (crc != 0) return crc;
     }
 
-    /* 1. Phase 6 O(1) Prompt-Lookup N-gram draft (0 GPU cost, decoupled pld_max_k) */
+    /* 1. Phase 6 O(1) Prompt-Lookup N-gram draft (0 GPU cost, adaptive 4-gram priority when MTP active) */
+    uint32_t k_pld = 0U;
     if (pld_k > 0U && ctx->cfg.enable_prompt_lookup) {
-        k_drafted = pld_lookup_fast(ctx, pld_k, batch + 1U);
-        if (k_drafted > 0U) {
-            draft_source = SC_DRAFT_PLD;
+        if (has_mtp && ctx->pld_cooldown > 0U) {
+            ctx->pld_cooldown--;
+        } else {
+            uint32_t eff_pld_k = (has_mtp && ctx->cur_pld_k > 0U && ctx->cur_pld_k <= pld_k)
+                               ? ctx->cur_pld_k : pld_k;
+            k_drafted = pld_lookup_fast(ctx, eff_pld_k, batch + 1U, has_mtp);
+            k_pld     = k_drafted;
+            if (k_drafted > 0U) {
+                draft_source = SC_DRAFT_PLD;
+            }
         }
     }
 
-    /* 2. Phase 5 Iterative 1-layer MTP draft fallback */
-    const bool use_gpu_greedy = greedy && (ctx->be.forward_batch_greedy != NULL);
-    if (k_drafted == 0U && ctx->cur_k > 0U &&
-        (use_gpu_greedy ? (ctx->be.mtp_step_greedy != NULL) : (ctx->be.mtp_step != NULL)) &&
-        (ctx->be.h_dim == 0U || ctx->has_last_h)) {
+    /* 2. Phase 5 Iterative 1-layer MTP draft fallback / unified fill for remaining slots */
+    if (has_mtp && k_drafted < ctx->cur_k) {
         const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
-        int32_t d_in = cur_tok;
         for (uint32_t j = 0U; j < ctx->cur_k; ++j) {
-            int32_t d_tok = 0;
+            const int32_t d_in = batch[j];
             if (use_gpu_greedy) {
+                int32_t d_tok = 0;
                 int mrc = ctx->be.mtp_step_greedy(ctx->be.ctx, d_in, j, ctx->last_h_slot, &d_tok);
                 if (mrc != 0) break;
+                if (j >= k_pld) {
+                    batch[1U + j] = d_tok;
+                    k_drafted++;
+                }
             } else {
                 float *h_out = (ctx->be.h_dim > 0U) ? ctx->h_mtp[j & 1U] : NULL;
                 int mrc = ctx->be.mtp_step(ctx->be.ctx, d_in, h_in, ctx->draft_logits, h_out);
                 if (mrc != 0) break;
 
-                if (greedy) {
-                    d_tok = argmax_logits(ctx->draft_logits, V);
-                } else {
-                    float *q_buf = ctx->draft_probs + (size_t)j * (size_t)V;
-                    if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf) != 0) return -3;
-                    d_tok = sample_from_probs(ctx, q_buf);
+                if (j >= k_pld) {
+                    int32_t d_tok = 0;
+                    if (greedy) {
+                        d_tok = argmax_logits(ctx->draft_logits, V);
+                    } else {
+                        float *q_buf = ctx->draft_probs + (size_t)j * (size_t)V;
+                        if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf) != 0) return -3;
+                        d_tok = sample_from_probs(ctx, q_buf);
+                    }
+                    batch[1U + j] = d_tok;
+                    k_drafted++;
                 }
                 h_in = h_out;
             }
-            batch[1U + j] = d_tok;
-            d_in = d_tok;
-            k_drafted++;
         }
-        if (k_drafted > 0U) {
+        if (k_pld == 0U && k_drafted > 0U) {
             draft_source = SC_DRAFT_MTP;
         }
     }
@@ -808,7 +828,7 @@ int sc_spec_step(
             const double  p_d = d_ok ? (double)ctx->target_probs[d] : 0.0;
             const double  u   = rng_uniform01(&ctx->rng);
 
-            if (draft_source == SC_DRAFT_PLD) {
+            if (i < k_pld) {
                 /* Point-mass draft Q(d)=1: accept w.p. P(d); else residual P(x)/(1-P(d)) for x!=d */
                 if (d_ok && u < p_d) {
                     out_tokens[accepted++] = d;
@@ -906,12 +926,25 @@ verify_done:
     ctx->total_emitted  += (uint64_t)n_emitted;
     ctx->total_drafted  += (uint64_t)k_drafted;
     ctx->total_accepted += (uint64_t)accepted;
-    if (draft_source == SC_DRAFT_MTP) {
-        ctx->mtp_drafted  += (uint64_t)k_drafted;
-        ctx->mtp_accepted += (uint64_t)accepted;
-    } else if (draft_source == SC_DRAFT_PLD) {
-        ctx->pld_drafted  += (uint64_t)k_drafted;
-        ctx->pld_accepted += (uint64_t)accepted;
+    const uint32_t k_mtp   = (k_drafted > k_pld) ? (k_drafted - k_pld) : 0U;
+    const uint32_t acc_pld = (accepted < k_pld) ? accepted : k_pld;
+    const uint32_t acc_mtp = accepted - acc_pld;
+    ctx->pld_drafted  += (uint64_t)k_pld;
+    ctx->pld_accepted += (uint64_t)acc_pld;
+    ctx->mtp_drafted  += (uint64_t)k_mtp;
+    ctx->mtp_accepted += (uint64_t)acc_mtp;
+
+    if (has_mtp && k_pld > 0U) {
+        const float prate = (float)acc_pld / (float)k_pld;
+        ctx->pld_ema = 0.7f * ctx->pld_ema + 0.3f * prate;
+        if (ctx->pld_ema < 0.55f && ctx->cur_pld_k > 1U) {
+            ctx->cur_pld_k--;
+        } else if (ctx->pld_ema > 0.80f && ctx->cur_pld_k < pld_k) {
+            ctx->cur_pld_k++;
+        }
+        if (ctx->pld_ema < 0.35f && ctx->pld_drafted >= 6ULL) {
+            ctx->pld_cooldown = 4U;
+        }
     }
 
     if (ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 1U && k_drafted > 0U) {

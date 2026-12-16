@@ -1100,6 +1100,162 @@ static void test_pld_persistent_corpus(void) {
     remove(cache_path);
 }
 
+static void test_unified_pld_mtp_fallback(void) {
+    /* 1. Greedy partial PLD (k_pld=2) + MTP suffix fill (k_mtp=1) -> total k=3, exact telemetry & 0.0e+00 rollback */
+    {
+        const int32_t prompt[] = { 1, 2, 3, 5, 6, 5, 6, 5 }; /* + cur_tok=6 -> 4-gram (5,6,5,6) avail=2 */
+        const size_t  n_prompt = sizeof(prompt) / sizeof(prompt[0]);
+        const int32_t cur_tok  = 6;
+
+        mock_model_t *m_spec = mock_create();
+        mock_model_t *m_gold = mock_create();
+        m_spec->use_replay_mode = true;
+        m_spec->mtp_mode        = 0;
+
+        float log_s[MOCK_VOCAB], h_s[MOCK_DIM], log_g[MOCK_VOCAB];
+        for (size_t i = 0; i < n_prompt; ++i) {
+            mock_step_one(m_spec, prompt[i], (i + 1U == n_prompt) ? log_s : NULL, (i + 1U == n_prompt) ? h_s : NULL);
+            mock_step_one(m_gold, prompt[i], (i + 1U == n_prompt) ? log_g : NULL, NULL);
+        }
+
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m_spec; be.vocab_size = MOCK_VOCAB; be.h_dim = MOCK_DIM; be.snap = &snap;
+        be.forward_batch = mock_forward_batch; be.mtp_step = mock_mtp_step;
+        be.state_capture = mock_state_capture; be.state_restore = mock_state_restore;
+        be.state_truncate = mock_state_truncate;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 3U; cfg.pld_max_k = 3U; cfg.adaptive_k = false; cfg.enable_prompt_lookup = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p4-0a greedy create");
+        CHECK(sc_spec_reset(spec, prompt, n_prompt, (uint32_t)n_prompt, h_s) == 0, "p4-0a greedy reset");
+
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t emitted[1U + SC_MTP_MAX_K];
+        sc_spec_step_info_t info;
+        int n_em = sc_spec_step(spec, cur_tok, &sp, emitted, &info);
+        CHECK(n_em >= 1 && info.k_drafted == 3U, "p4-0a expected k_drafted=3, got %u", info.k_drafted);
+
+        sc_spec_stats_t st;
+        sc_spec_get_stats(spec, &st);
+        CHECK(st.pld_drafted == 2ULL && st.mtp_drafted == 1ULL,
+              "p4-0a telemetry split mismatch: pld=%llu mtp=%llu",
+              (unsigned long long)st.pld_drafted, (unsigned long long)st.mtp_drafted);
+        CHECK(st.pld_accepted + st.mtp_accepted == st.total_accepted, "p4-0a accepted sum mismatch");
+
+        mock_step_one(m_gold, cur_tok, log_g, NULL);
+        for (int j = 0; j < n_em; ++j) {
+            int32_t g_tok = sc_spec_sample_logits(spec, log_g, &sp);
+            CHECK(g_tok == emitted[j], "p4-0a greedy mismatch at %d: %d != %d", j, emitted[j], g_tok);
+            if (j + 1 < n_em) mock_step_one(m_gold, emitted[j], log_g, NULL);
+        }
+        CHECK(state_max_diff(&m_spec->st, &m_gold->st) == 0.0f, "p4-0a rollback state diff != 0");
+        sc_spec_free(spec);
+        mock_destroy(m_spec);
+        mock_destroy(m_gold);
+    }
+
+    /* 2. Long-history (hl > 16) 3-gram skip when MTP is active vs retained when MTP is disabled */
+    {
+        int32_t prompt[22];
+        for (int i = 0; i < 22; ++i) prompt[i] = 100 + i;
+        prompt[2] = 7; prompt[3] = 8; prompt[4] = 9; prompt[5] = 42;
+        prompt[20] = 7; prompt[21] = 8; /* + cur_tok=9 -> 3-gram (7,8,9), no 4-gram */
+
+        mock_model_t *m = mock_create();
+        mock_reset(m);
+        float logits[MOCK_VOCAB], h_last[MOCK_DIM];
+        for (size_t i = 0; i < 22U; ++i)
+            mock_step_one(m, prompt[i], (i == 21U) ? logits : NULL, (i == 21U) ? h_last : NULL);
+
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m; be.vocab_size = MOCK_VOCAB; be.h_dim = MOCK_DIM; be.snap = &snap;
+        be.forward_batch = mock_forward_batch; be.mtp_step = mock_mtp_step;
+        be.state_capture = mock_state_capture; be.state_restore = mock_state_restore;
+        be.state_truncate = mock_state_truncate;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 1U; cfg.pld_max_k = 3U; cfg.adaptive_k = false; cfg.enable_prompt_lookup = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p4-0a 3gram-skip create");
+        CHECK(sc_spec_reset(spec, prompt, 22U, 22U, h_last) == 0, "p4-0a 3gram-skip reset");
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t out[1U + SC_MTP_MAX_K];
+        sc_spec_step_info_t info;
+        CHECK(sc_spec_step(spec, 9, &sp, out, &info) >= 1, "p4-0a 3gram-skip step");
+        CHECK(info.draft_source == SC_DRAFT_MTP && info.k_drafted == 1U,
+              "p4-0a expected MTP to bypass noisy 3-gram (src=%d k=%u)", (int)info.draft_source, info.k_drafted);
+        sc_spec_free(spec);
+
+        mock_reset(m);
+        for (size_t i = 0; i < 22U; ++i) mock_step_one(m, prompt[i], NULL, NULL);
+        cfg.max_draft_k = 0U; be.mtp_step = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p4-0a pld-only create");
+        CHECK(sc_spec_reset(spec, prompt, 22U, 22U, NULL) == 0, "p4-0a pld-only reset");
+        CHECK(sc_spec_step(spec, 9, &sp, out, &info) >= 1, "p4-0a pld-only step");
+        CHECK(info.draft_source == SC_DRAFT_PLD && info.k_drafted == 3U,
+              "p4-0a expected 3-gram active when MTP disabled (src=%d k=%u)", (int)info.draft_source, info.k_drafted);
+        sc_spec_free(spec);
+        mock_destroy(m);
+    }
+
+    /* 3. Hybrid stochastic exactness: slot 0 from PLD (Q=1) + slots 1..2 from MTP (Q=draft_probs) */
+    {
+        stoch_be_t sbe = {
+            .p_logits = { 2.1f, 1.4f, 0.9f, 0.4f, 0.1f, -0.3f, -1.2f, -2.5f },
+            .q_logits = { 0.2f, 2.3f, -0.8f, 1.5f, 0.9f, 0.7f, 0.0f, -0.5f }
+        };
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = &sbe; be.vocab_size = STOCH_V; be.h_dim = 0U;
+        be.forward_batch = stoch_fwd; be.mtp_step = stoch_mtp; be.state_truncate = stoch_noop_trunc;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 3U; cfg.pld_max_k = 3U; cfg.adaptive_k = false;
+        cfg.enable_prompt_lookup = true; cfg.rng_seed = 0x13572468ACE0ULL;
+
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p4-0a stoch create");
+        sc_spec_sample_params_t sp = { 0.9f, 0, 1.0f };
+        double p_exact[STOCH_V];
+        compute_exact_probs(sbe.p_logits, sp.temperature, 0, 1.0f, p_exact);
+
+        const uint64_t N_TRIALS = 200000ULL;
+        const int32_t seed_hist[7] = { 2, 3, 4, 1, 1, 1, 1 }; /* + cur_tok=1 -> 4-gram (1,1,1,1) avail=1 */
+        uint64_t c0[STOCH_V] = {0}, c1[STOCH_V] = {0}, n1 = 0ULL;
+        uint64_t tot_pld = 0ULL, tot_mtp = 0ULL;
+        for (uint64_t t = 0; t < N_TRIALS; ++t) {
+            sc_spec_reset(spec, seed_hist, 7U, 7U, NULL);
+            int32_t out[1U + SC_MTP_MAX_K];
+            int n_em = sc_spec_step(spec, 1, &sp, out, NULL);
+            CHECK(n_em >= 1, "p4-0a stoch step");
+            c0[out[0]]++;
+            if (n_em >= 2) { c1[out[1]]++; n1++; }
+            sc_spec_stats_t st;
+            sc_spec_get_stats(spec, &st);
+            tot_pld += st.pld_drafted;
+            tot_mtp += st.mtp_drafted;
+        }
+        CHECK(tot_pld == N_TRIALS && tot_mtp == 2ULL * N_TRIALS,
+              "p4-0a stoch split mismatch: pld=%llu mtp=%llu",
+              (unsigned long long)tot_pld, (unsigned long long)tot_mtp);
+
+        double tvd0 = 0.0, tvd1 = 0.0;
+        for (uint32_t v = 0; v < STOCH_V; ++v) {
+            tvd0 += 0.5 * fabs((double)c0[v] / (double)N_TRIALS - p_exact[v]);
+            tvd1 += 0.5 * fabs((double)c1[v] / (double)n1       - p_exact[v]);
+        }
+        printf("PASS: P4-0a Unified PLD+MTP fallback (greedy rollback=0.0e+00, 3g-bypass, stoch TVD0=%.5f TVD1=%.5f)\n",
+               tvd0, tvd1);
+        CHECK(tvd0 < 0.005 && tvd1 < 0.015, "p4-0a stoch TVD too large: %.5f / %.5f", tvd0, tvd1);
+        sc_spec_free(spec);
+    }
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -1107,6 +1263,7 @@ int main(void) {
     test_real_cpu_ref_4l_mtp();
     test_stochastic_distribution();
     test_pld_persistent_corpus();
+    test_unified_pld_mtp_fallback();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);
