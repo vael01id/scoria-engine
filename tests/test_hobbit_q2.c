@@ -3,6 +3,9 @@
 #include "scoria_io.h"
 #include "scoria_quant.h"
 #include "scoria_requant.h"
+#ifdef SCORIA_HAS_VK
+#include "scoria_vk.h"
+#endif
 
 #include <windows.h>
 #include <math.h>
@@ -321,10 +324,206 @@ static void verify_real_q2k_scpack(const char *s1, const char *s2, const char *e
     printf("PASS: Real Q2_K .scpack container & weight parity verified\n");
 }
 
+#ifdef SCORIA_HAS_VK
+typedef struct { uint64_t src_bda, dst_bda; uint32_t K, M; } test_pc_q8_t;
+typedef struct {
+    uint64_t gate_bda, up_bda, down_bda, x_q8_bda, out_bda;
+    uint32_t hidden, ff_dim, M, accum;
+    float    rw[4];
+} test_pc_swiglu_t;
+typedef struct {
+    uint64_t gate_bda, up_bda, down_bda, x_q8_bda, inter_bda, inter_q8_bda, out_bda;
+    uint32_t M, pad;
+    float    rw[4];
+} test_exp_desc_t;
+typedef struct {
+    uint64_t gate_bda, up_bda, down_bda, x_q8_bda, inter_bda, inter_q8_bda, out_bda;
+    uint32_t M, tok_pack[4];
+    float    rw[16];
+    uint32_t pad;
+} test_pf_desc_t;
+typedef struct { uint64_t desc_bda; uint32_t hidden, ff_dim; } test_pc_pf_t;
+
+static bool resolve_test_spv(const char *name, char *out, size_t cap) {
+    char exe[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        char *sl = strrchr(exe, '\\');
+        if (sl) {
+            *sl = '\0';
+            snprintf(out, cap, "%s\\spv\\%s", exe, name);
+            if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) return true;
+        }
+    }
+    snprintf(out, cap, "build\\spv\\%s", name);
+    return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+static bool run_cmd_one(sc_vk_ctx_t *vk, VkCommandBuffer cmd, const sc_vk_pipeline_t *p,
+                        const void *pc, uint32_t gx, uint32_t gy, uint32_t gz) {
+    vkResetCommandBuffer(cmd, 0);
+    if (!sc_vk_cmd_begin_one_time(cmd)) return false;
+    sc_vk_cmd_dispatch(cmd, p, pc, gx, gy, gz);
+    vkEndCommandBuffer(cmd);
+    return sc_vk_submit_sync(vk, false, cmd);
+}
+
+static void test_q2k_gpu_shaders(void) {
+    sc_vk_ctx_t vk;
+    sc_vk_config_t vcfg = { .enable_validation = true, .prefer_integrated = true,
+                            .global_ceiling_bytes = SC_VK_GLOBAL_CEILING_BYTES, .heap_budget_pct = 90U };
+    CHECK(sc_vk_init(&vk, &vcfg), "sc_vk_init failed");
+    sc_vk_slab_t arena;
+    CHECK(sc_vk_slab_alloc(&vk, 64ULL * 1024ULL * 1024ULL, SC_VK_MEM_HOST_CACHED, 0, &arena), "slab alloc");
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    CHECK(sc_vk_cmd_alloc_one(&vk, false, &cmd), "cmd alloc");
+
+    char p_q81[512], p_swg[512], p_pf[512];
+    CHECK(resolve_test_spv("quantize_q8_1.spv", p_q81, sizeof(p_q81)), "find quantize_q8_1.spv");
+    CHECK(resolve_test_spv("moe_expert_swiglu_fast.spv", p_swg, sizeof(p_swg)), "find moe_expert_swiglu_fast.spv");
+    CHECK(resolve_test_spv("moe_gemm_prefill.spv", p_pf, sizeof(p_pf)), "find moe_gemm_prefill.spv");
+
+    sc_vk_pipeline_t pq81, ps0_m1, ps1_m1, ps0_m4, ps1_m4, ppf0, ppf1;
+    CHECK(sc_vk_pipeline_create_file(&vk, p_q81, sizeof(test_pc_q8_t), 32U, NULL, &pq81), "load pq81");
+    uint32_t sv01[3] = { 4U, 0U, 1U }, sv11[3] = { 4U, 1U, 1U };
+    uint32_t sv04[3] = { 4U, 0U, 4U }, sv14[3] = { 4U, 1U, 4U };
+    VkSpecializationMapEntry se3[3] = { {0,0,4}, {1,4,4}, {2,8,4} };
+    VkSpecializationInfo si01 = { 3, se3, sizeof(sv01), sv01 }, si11 = { 3, se3, sizeof(sv11), sv11 };
+    VkSpecializationInfo si04 = { 3, se3, sizeof(sv04), sv04 }, si14 = { 3, se3, sizeof(sv14), sv14 };
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si01, &ps0_m1), "load swg s0 m1");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si11, &ps1_m1), "load swg s1 m1");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si04, &ps0_m4), "load swg s0 m4");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si14, &ps1_m4), "load swg s1 m4");
+    uint32_t pv0[2] = { 4U, 0U }, pv1[2] = { 4U, 1U };
+    VkSpecializationMapEntry pe2[2] = { {0,0,4}, {1,4,4} };
+    VkSpecializationInfo pi0 = { 2, pe2, sizeof(pv0), pv0 }, pi1 = { 2, pe2, sizeof(pv1), pv1 };
+    CHECK(sc_vk_pipeline_create_file(&vk, p_pf, sizeof(test_pc_pf_t), 32U, &pi0, &ppf0), "load pf s0");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_pf, sizeof(test_pc_pf_t), 32U, &pi1, &ppf1), "load pf s1");
+
+    const uint32_t H = 2048U, F = 512U, M_MAX = 8U;
+    float *wg_f = (float *)malloc((size_t)F * H * sizeof(float));
+    float *wu_f = (float *)malloc((size_t)F * H * sizeof(float));
+    float *wd_f = (float *)malloc((size_t)H * F * sizeof(float));
+    float *ref_inter = (float *)malloc((size_t)M_MAX * F * sizeof(float));
+    float *ref_out   = (float *)malloc((size_t)M_MAX * H * sizeof(float));
+    for (size_t i = 0; i < (size_t)F * H; ++i) { wg_f[i] = rng_weight(0.05f); wu_f[i] = rng_weight(0.05f); }
+    for (size_t i = 0; i < (size_t)H * F; ++i) wd_f[i] = rng_weight(0.05f);
+
+    VkDeviceAddress g_bda, u_bda, d_bda, x_bda, xq_bda, int_bda, intq_bda, out_bda, desc_bda, pf_bda;
+    void *g_ptr, *u_ptr, *d_ptr;
+    float *x_ptr, *out_ptr;
+    test_exp_desc_t *ed_ptr;
+    test_pf_desc_t  *pf_ptr;
+    sc_vk_slab_suballoc(&arena, (size_t)F * (H / 256U) * 84U, 64, NULL, &g_bda, &g_ptr);
+    sc_vk_slab_suballoc(&arena, (size_t)F * (H / 256U) * 84U, 64, NULL, &u_bda, &u_ptr);
+    sc_vk_slab_suballoc(&arena, (size_t)H * (F / 256U) * 84U, 64, NULL, &d_bda, &d_ptr);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * H * 4U, 64, NULL, &x_bda, (void **)&x_ptr);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * (H / 32U) * 36U, 64, NULL, &xq_bda, NULL);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * F * 4U, 64, NULL, &int_bda, NULL);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * (F / 32U) * 36U, 64, NULL, &intq_bda, NULL);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * H * 4U, 64, NULL, &out_bda, (void **)&out_ptr);
+    sc_vk_slab_suballoc(&arena, sizeof(test_exp_desc_t), 64, NULL, &desc_bda, (void **)&ed_ptr);
+    sc_vk_slab_suballoc(&arena, sizeof(test_pf_desc_t), 64, NULL, &pf_bda, (void **)&pf_ptr);
+
+    CHECK(sc_requant_to_q2_k_mt(SC_TYPE_F32, wg_f, g_ptr, (uint64_t)F * H, 0U) == 0, "q2k g");
+    CHECK(sc_requant_to_q2_k_mt(SC_TYPE_F32, wu_f, u_ptr, (uint64_t)F * H, 0U) == 0, "q2k u");
+    CHECK(sc_requant_to_q2_k_mt(SC_TYPE_F32, wd_f, d_ptr, (uint64_t)H * F, 0U) == 0, "q2k d");
+    sc_dequant_row_q2_k((const sc_block_q2_k_t *)g_ptr, wg_f, (size_t)F * H);
+    sc_dequant_row_q2_k((const sc_block_q2_k_t *)u_ptr, wu_f, (size_t)F * H);
+    sc_dequant_row_q2_k((const sc_block_q2_k_t *)d_ptr, wd_f, (size_t)H * F);
+
+    float rw[8] = { 0.35f, 0.22f, 0.41f, 0.18f, 0.27f, 0.31f, 0.15f, 0.29f };
+    for (uint32_t m = 0; m < M_MAX; ++m) {
+        for (uint32_t k = 0; k < H; ++k) x_ptr[m * H + k] = rng_weight(0.5f);
+        for (uint32_t r = 0; r < F; ++r) {
+            double dg = 0.0, du = 0.0;
+            for (uint32_t k = 0; k < H; ++k) {
+                dg += (double)wg_f[r * H + k] * (double)x_ptr[m * H + k];
+                du += (double)wu_f[r * H + k] * (double)x_ptr[m * H + k];
+            }
+            float fg = (float)dg;
+            ref_inter[m * F + r] = (fg / (1.0f + expf(-fg))) * (float)du;
+        }
+        for (uint32_t r = 0; r < H; ++r) {
+            double dd = 0.0;
+            for (uint32_t k = 0; k < F; ++k) dd += (double)wd_f[r * F + k] * (double)ref_inter[m * F + k];
+            ref_out[m * H + r] = (float)dd * rw[m];
+        }
+    }
+
+    test_pc_q8_t qx = { x_bda, xq_bda, H, M_MAX };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qx, H / 32U, M_MAX, 1U), "quant x");
+
+    /* 1. M=1 single */
+    test_pc_swiglu_t pc = { g_bda, u_bda, d_bda, xq_bda, int_bda, H, F, 1U, 0U, { rw[0], 0, 0, 0 } };
+    CHECK(run_cmd_one(&vk, cmd, &ps0_m1, &pc, (F + 1U) / 2U, 1U, 1U), "m1 s0");
+    test_pc_q8_t qi = { int_bda, intq_bda, F, 1U };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qi, F / 32U, 1U, 1U), "m1 q");
+    pc.x_q8_bda = intq_bda; pc.out_bda = out_bda;
+    CHECK(run_cmd_one(&vk, cmd, &ps1_m1, &pc, (H + 3U) / 4U, 1U, 1U), "m1 s1");
+    float max_e1 = 0.0f;
+    for (uint32_t i = 0; i < H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e1) max_e1 = d; }
+    double cos1 = cosine_sim(out_ptr, ref_out, H);
+    CHECK(cos1 > 0.9995 && max_e1 < 5.0e-2f, "GPU Q2_K M=1 cos=%.6f err=%.3e", cos1, max_e1);
+
+    /* 2. M=4 batched ExpDesc (accum=2) */
+    memset(ed_ptr, 0, sizeof(*ed_ptr));
+    ed_ptr->gate_bda = g_bda; ed_ptr->up_bda = u_bda; ed_ptr->down_bda = d_bda;
+    ed_ptr->x_q8_bda = xq_bda; ed_ptr->inter_bda = int_bda; ed_ptr->inter_q8_bda = intq_bda;
+    ed_ptr->out_bda = out_bda; ed_ptr->M = 4U;
+    for (int m = 0; m < 4; ++m) ed_ptr->rw[m] = rw[m];
+    test_pc_swiglu_t pcb = { desc_bda, 0, 0, 0, 0, H, F, 4U, 2U, { 0 } };
+    CHECK(run_cmd_one(&vk, cmd, &ps0_m4, &pcb, (F + 1U) / 2U, 1U, 1U), "m4 s0");
+    test_pc_q8_t qi4 = { int_bda, intq_bda, F, 4U };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qi4, F / 32U, 4U, 1U), "m4 q");
+    CHECK(run_cmd_one(&vk, cmd, &ps1_m4, &pcb, (H + 3U) / 4U, 1U, 1U), "m4 s1");
+    float max_e4 = 0.0f;
+    for (uint32_t i = 0; i < 4U * H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e4) max_e4 = d; }
+    double cos4 = cosine_sim(out_ptr, ref_out, 4U * H);
+    CHECK(cos4 > 0.9995 && max_e4 < 5.0e-2f, "GPU Q2_K M=4 batched cos=%.6f err=%.3e", cos4, max_e4);
+
+    /* 3. M=8 prefill gemm */
+    memset(pf_ptr, 0, sizeof(*pf_ptr));
+    pf_ptr->gate_bda = g_bda; pf_ptr->up_bda = u_bda; pf_ptr->down_bda = d_bda;
+    pf_ptr->x_q8_bda = xq_bda; pf_ptr->inter_bda = int_bda; pf_ptr->inter_q8_bda = intq_bda;
+    pf_ptr->out_bda = out_bda; pf_ptr->M = 8U;
+    for (uint32_t m = 0; m < 8U; ++m) {
+        pf_ptr->tok_pack[m >> 2U] |= (m & 0xFFU) << ((m & 3U) << 3U);
+        pf_ptr->rw[m] = rw[m];
+    }
+    test_pc_pf_t ppf = { pf_bda, H, F };
+    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + 1U) / 2U, 1U, 1U), "m8 pf s0");
+    test_pc_q8_t qi8 = { int_bda, intq_bda, F, 8U };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qi8, F / 32U, 8U, 1U), "m8 q");
+    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + 3U) / 4U, 1U, 1U), "m8 pf s1");
+    float max_e8 = 0.0f;
+    for (uint32_t i = 0; i < 8U * H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e8) max_e8 = d; }
+    double cos8 = cosine_sim(out_ptr, ref_out, 8U * H);
+    CHECK(cos8 > 0.9995 && max_e8 < 5.0e-2f, "GPU Q2_K M=8 prefill cos=%.6f err=%.3e", cos8, max_e8);
+
+    CHECK(vk.validation_errors == 0U && vk.validation_warnings == 0U,
+          "vk_val=%u/%u", vk.validation_errors, vk.validation_warnings);
+    printf("PASS: GPU Q2_K SwiGLU shaders (M=1 cos=%.5f err=%.3e, M=4 cos=%.5f err=%.3e, M=8 cos=%.5f err=%.3e, vk_val=%u/%u)\n",
+           cos1, max_e1, cos4, max_e4, cos8, max_e8, vk.validation_errors, vk.validation_warnings);
+
+    free(wg_f); free(wu_f); free(wd_f); free(ref_inter); free(ref_out);
+    sc_vk_pipeline_destroy(&vk, &pq81);
+    sc_vk_pipeline_destroy(&vk, &ps0_m1); sc_vk_pipeline_destroy(&vk, &ps1_m1);
+    sc_vk_pipeline_destroy(&vk, &ps0_m4); sc_vk_pipeline_destroy(&vk, &ps1_m4);
+    sc_vk_pipeline_destroy(&vk, &ppf0);   sc_vk_pipeline_destroy(&vk, &ppf1);
+    sc_vk_cmd_free_one(&vk, false, cmd);
+    sc_vk_slab_free(&vk, &arena);
+    sc_vk_destroy(&vk);
+}
+#endif
+
 int main(int argc, char **argv) {
-    printf("=== Scoria Phase 4 P4-5a HOBBIT Q2_K Unit Suite ===\n");
+    printf("=== Scoria Phase 4 P4-5a/b HOBBIT Q2_K Unit Suite ===\n");
     test_q2k_traits_and_edges();
     test_q2k_all_source_types();
+#ifdef SCORIA_HAS_VK
+    test_q2k_gpu_shaders();
+#endif
 
     if (argc >= 6 && strcmp(argv[1], "--verify-scpack") == 0) {
         verify_real_q2k_scpack(argv[2], argv[3], argv[4], argv[5]);

@@ -331,13 +331,32 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/scoria_pack_hobbit.c")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hobbit_q2.c")
-    add_executable(test_hobbit_q2
-        src/gguf_index.c
-        src/quant_cpu.c
-        src/requant_backbone.c
-        tests/test_hobbit_q2.c
-    )
-    target_include_directories(test_hobbit_q2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(DEFINED SCORIA_VK_LIB AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c")
+        add_executable(test_hobbit_q2
+            src/gguf_index.c
+            src/quant_cpu.c
+            src/requant_backbone.c
+            src/vk_core.c
+            tests/test_hobbit_q2.c
+        )
+        target_include_directories(test_hobbit_q2 PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${SCORIA_VK_INCLUDE}"
+        )
+        target_compile_definitions(test_hobbit_q2 PRIVATE SCORIA_HAS_VK=1)
+        target_link_libraries(test_hobbit_q2 PRIVATE "${SCORIA_VK_LIB}")
+        if(TARGET scoria_shaders)
+            add_dependencies(test_hobbit_q2 scoria_shaders)
+        endif()
+    else()
+        add_executable(test_hobbit_q2
+            src/gguf_index.c
+            src/quant_cpu.c
+            src/requant_backbone.c
+            tests/test_hobbit_q2.c
+        )
+        target_include_directories(test_hobbit_q2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    endif()
     if(WIN32)
         target_link_libraries(test_hobbit_q2 PRIVATE kernel32)
     endif()

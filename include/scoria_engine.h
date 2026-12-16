@@ -32,6 +32,9 @@ typedef struct {
     int32_t     max_ckpt_slots;          /* <0 -> SC_MTP_MAX_CKPTS (5), 0 -> disabled, 1..5 -> exact cap */
     const char *expert_stripe_even_path; /* LL9 optional: even-eid contiguous .scpack (C:) */
     const char *expert_stripe_odd_path;  /* LL9 optional: odd-eid contiguous .scpack (D:) */
+    const char *hobbit_even_path;        /* P4-5b opt-in: even-eid Q2_K shadow .scpack (C:) */
+    const char *hobbit_odd_path;         /* P4-5b opt-in: odd-eid Q2_K shadow .scpack (D:) */
+    float       hobbit_full_thresh;      /* P4-5b optional: >0 keeps misses w/ max(rw)>=thresh full-prec */
 } sc_engine_config_t;
 
 typedef struct {
@@ -52,6 +55,8 @@ typedef struct {
     uint64_t experts_pruned;
     uint64_t markov_prefetch_submitted;
     uint64_t markov_prefetch_hits;
+    uint64_t hobbit_q2k_loads;
+    double   hobbit_saved_mb;
 
     double   peak_vk_mb;
     double   peak_host_mb;

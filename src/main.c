@@ -304,6 +304,8 @@ static void print_usage(void) {
         "  --hot-cache <path>       Shorthand: both --warm-cache and --save-hot-cache\n"
         "  --pld-cache <path>       Persistent 3/4-gram suffix cache (~2 MB) for --prompt-lookup\n"
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
+        "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
+        "  --hobbit-thresh <f>      P4-5b optional router-weight threshold keeping high-w misses full-prec\n"
     );
 }
 
@@ -418,6 +420,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--expert-stripe") == 0 && i + 2 < argc) {
             ecfg.expert_stripe_even_path = argv[++i];
             ecfg.expert_stripe_odd_path  = argv[++i];
+        } else if (strcmp(argv[i], "--hobbit-q2k") == 0 && i + 2 < argc) {
+            ecfg.hobbit_even_path = argv[++i];
+            ecfg.hobbit_odd_path  = argv[++i];
+        } else if (strcmp(argv[i], "--hobbit-thresh") == 0 && i + 1 < argc) {
+            ecfg.hobbit_full_thresh = (float)atof(argv[++i]);
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
