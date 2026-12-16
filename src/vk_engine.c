@@ -4773,9 +4773,9 @@ static int run_gpu_layer(
             use_sel = true;
         }
 
-        /* P1: GQA-Grouped Flash-Decoding + Split-K (8x less KV BW!) + sigmoid(gate) -> b2 */
+        /* P1/P4-0b: GQA-Grouped Flash-Decoding + 12-CU aligned Split-K (2*24=48 WGs/M = 4*12 CUs, fits 1.5 MiB at M<=4) -> b2 */
         const bool use_split = ((pos + M) >= 128U) && (n_hq <= 16U) && (M <= SC_MAX_BATCH_GPU);
-        const uint32_t n_splits = use_split ? 16U : 1U;
+        const uint32_t n_splits = use_split ? 24U : 1U;
         pc_qsa_attn_t pa = {
             .q_bda            = eng->bda_b0,
             .gate_bda         = eng->bda_b0 + (uint64_t)hdim * 4ULL,
@@ -6197,8 +6197,9 @@ static int forward_prefill_chunk_gpu(
                         use_sel = true;
                     }
 
+                    /* P4-0b: 24 splits = 48 WGs/M (100% 12-CU alignment, exact fit for 1.5 MiB split buffer at qm<=4) */
                     const bool use_split = ((qpos + qm) >= 128U) && (n_hq <= 16U) && (qm <= SC_MAX_BATCH_GPU);
-                    const uint32_t n_splits = use_split ? 16U : 1U;
+                    const uint32_t n_splits = use_split ? 24U : 1U;
                     pc_qsa_attn_t pa = {
                         .q_bda = qb_s, .gate_bda = qb_s + (uint64_t)hdim * 4ULL,
                         .k_cache_bda = qc->k_bda, .v_cache_bda = qc->v_bda,
