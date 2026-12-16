@@ -671,8 +671,8 @@ struct sc_engine {
     uint64_t           off_mtp_h_saved;
     VkDeviceAddress    bda_mtp_h_saved;    /* [2, hc * D] */
     VkDeviceAddress    bda_mtp_cat;        /* [hc, 2 * D] */
-    VkDeviceAddress    bda_argmax_val;     /* [SC_MAX_BATCH_GPU, 256] */
-    VkDeviceAddress    bda_argmax_idx;     /* [SC_MAX_BATCH_GPU, 256] */
+    VkDeviceAddress    bda_argmax_val;     /* [SC_MAX_BATCH_GPU, 256, 3] */
+    VkDeviceAddress    bda_argmax_idx;     /* [SC_MAX_BATCH_GPU, 256, 3] */
     VkDeviceAddress    bda_qsa_split;      /* P1 Split-K partials: 1 MiB o + 8 KiB (m,l) */
 
     /* Fixed sub-allocations in bar_slab (heap[2], CPU->GPU) */
@@ -712,7 +712,7 @@ struct sc_engine {
     VkDeviceAddress    rb_k_cur_bda;        float    *rb_k_cur;
     VkDeviceAddress    rb_v_cur_bda;        float    *rb_v_cur;
     VkDeviceAddress    rb_logits_bda;       float    *rb_logits;
-    VkDeviceAddress    rb_argmax_bda;       int32_t  *rb_argmax;
+    VkDeviceAddress    rb_argmax_bda;       int32_t  *rb_argmax; /* [SC_MAX_BATCH_GPU, 3] */
     VkDeviceAddress    rb_h_nextn_bda;      float    *rb_h_nextn;
     uint64_t           rb_h_nextn_off;
     VkDeviceAddress    rb_moe_shexp_bda;    float    *rb_moe_shexp;
@@ -1498,6 +1498,42 @@ static void cmd_matvec(
     cmd_matvec_rows(eng, cmd, mat, 0U, mat->ne1, x_f32, x_q8, y_f32, M, accum, scale);
 }
 
+static void cmd_argmax_stage2(const sc_engine_t *eng, VkCommandBuffer cmd, uint32_t M, uint32_t vocab) {
+    sc_vk_cmd_barrier_compute(cmd);
+    pc_argmax_t pa1 = {
+        .a_bda = eng->bda_argmax_val,
+        .b_bda = eng->bda_argmax_idx,
+        .c_bda = eng->rb_argmax_bda,
+        .vocab = vocab,
+        .mode  = 1U
+    };
+    sc_vk_cmd_dispatch(cmd, &eng->p_argmax, &pa1, 1U, M, 1U);
+}
+
+static void cmd_argmax_logits(
+    const sc_engine_t *eng,
+    VkCommandBuffer    cmd,
+    uint32_t           M,
+    uint32_t           vocab,
+    uint32_t           r0_len,
+    uint32_t           r1_start,
+    uint32_t           r1_len
+) {
+    sc_vk_cmd_barrier_compute(cmd);
+    pc_argmax_t pa0 = {
+        .a_bda    = eng->rb_logits_bda,
+        .b_bda    = eng->bda_argmax_val,
+        .c_bda    = eng->bda_argmax_idx,
+        .vocab    = vocab,
+        .r0_len   = r0_len,
+        .r1_start = r1_start,
+        .r1_len   = r1_len,
+        .mode     = 0U
+    };
+    sc_vk_cmd_dispatch(cmd, &eng->p_argmax, &pa0, 256U, M, 1U);
+    cmd_argmax_stage2(eng, cmd, M, vocab);
+}
+
 static void cmd_lm_head_argmax_q4k(
     const sc_engine_t  *eng,
     VkCommandBuffer     cmd,
@@ -1526,15 +1562,7 @@ static void cmd_lm_head_argmax_q4k(
         .r1_len   = r1_len
     };
     sc_vk_cmd_dispatch(cmd, p, &plm, 256U, 1U, 1U);
-    sc_vk_cmd_barrier_compute(cmd);
-    pc_argmax_t pa1 = {
-        .a_bda = eng->bda_argmax_val,
-        .b_bda = eng->bda_argmax_idx,
-        .c_bda = eng->rb_argmax_bda,
-        .vocab = mat->ne1,
-        .mode  = 1U
-    };
-    sc_vk_cmd_dispatch(cmd, &eng->p_argmax, &pa1, 1U, M, 1U);
+    cmd_argmax_stage2(eng, cmd, M, mat->ne1);
 }
 
 static void cmd_hc_mix_ex(
@@ -2962,8 +2990,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->scratch_slab, 6ULL * hc_dim * 4ULL, 64, &eng->off_mtp_h_trunk, &eng->bda_mtp_h_trunk, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, 2ULL * hc_dim * 4ULL, 64, &eng->off_mtp_h_saved, &eng->bda_mtp_h_saved, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)hc * 2ULL * D * 4ULL, 64, NULL, &eng->bda_mtp_cat, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_BATCH_GPU * 256ULL * 4ULL, 64, NULL, &eng->bda_argmax_val, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_BATCH_GPU * 256ULL * 4ULL, 64, NULL, &eng->bda_argmax_idx, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_BATCH_GPU * 256ULL * 3ULL * 4ULL, 64, NULL, &eng->bda_argmax_val, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_BATCH_GPU * 256ULL * 3ULL * 4ULL, 64, NULL, &eng->bda_argmax_idx, NULL);
     if (!sc_vk_slab_suballoc(&eng->scratch_slab, 1572864ULL + 16384ULL, 64, NULL, &eng->bda_qsa_split, NULL)) {
         set_err(err_buf, err_cap, "scratch_slab suballoc overflow");
         return -4;
@@ -5393,6 +5421,7 @@ static int forward_chunk_gpu(
     bool           compute_last_logits_only,
     float         *out_logits,
     int32_t       *out_argmax_ids,
+    bool           argmax_top3,
     float         *out_h_nextn,
     bool           last_h_only,
     uint32_t       gpu_h_slot_base,
@@ -5535,18 +5564,7 @@ static int forward_chunk_gpu(
             } else {
                 cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->rb_logits_bda, lm_M, 0U, 1.0f);
                 if (out_argmax_ids != NULL) {
-                    sc_vk_cmd_barrier_compute(cmd);
-                    pc_argmax_t pa0 = {
-                        .a_bda = eng->rb_logits_bda, .b_bda = eng->bda_argmax_val, .c_bda = eng->bda_argmax_idx,
-                        .vocab = hp->vocab_size, .r0_len = hp->vocab_size, .r1_start = 0U, .r1_len = 0U, .mode = 0U
-                    };
-                    sc_vk_cmd_dispatch(cmd, &eng->p_argmax, &pa0, 256U, lm_M, 1U);
-                    sc_vk_cmd_barrier_compute(cmd);
-                    pc_argmax_t pa1 = {
-                        .a_bda = eng->bda_argmax_val, .b_bda = eng->bda_argmax_idx, .c_bda = eng->rb_argmax_bda,
-                        .vocab = hp->vocab_size, .mode = 1U
-                    };
-                    sc_vk_cmd_dispatch(cmd, &eng->p_argmax, &pa1, 1U, lm_M, 1U);
+                    cmd_argmax_logits(eng, cmd, lm_M, hp->vocab_size, hp->vocab_size, 0U, 0U);
                 }
             }
         }
@@ -5569,7 +5587,13 @@ static int forward_chunk_gpu(
         if (need_logits) {
             uint32_t lm_M = (compute_last_logits_only && M > 1U) ? 1U : M;
             if (out_argmax_ids != NULL) {
-                memcpy(out_argmax_ids, eng->rb_argmax, (size_t)lm_M * sizeof(int32_t));
+                if (argmax_top3) {
+                    memcpy(out_argmax_ids, eng->rb_argmax, (size_t)lm_M * 3U * sizeof(int32_t));
+                } else {
+                    for (uint32_t m = 0U; m < lm_M; ++m) {
+                        out_argmax_ids[m] = eng->rb_argmax[m * 3U];
+                    }
+                }
             } else {
                 memcpy(out_logits, eng->rb_logits, (size_t)lm_M * hp->vocab_size * sizeof(float));
             }
@@ -5624,8 +5648,52 @@ int sc_engine_forward(
         float *lg = out_logits  ? (out_logits  + (size_t)done * vocab)  : NULL;
         float *hn = out_h_nextn ? (out_h_nextn + (size_t)done * hc_dim) : NULL;
         uint32_t gh_base = (eng->has_mtp && done + chunk <= 6U) ? done : UINT32_MAX;
-        int rc = forward_chunk_gpu(eng, tokens + done, chunk, out_logits != NULL, false, lg, NULL, hn, false, gh_base,
+        int rc = forward_chunk_gpu(eng, tokens + done, chunk, out_logits != NULL, false, lg, NULL, false, hn, false, gh_base,
                                    save_ckpts && n_save > 0U, done, n_save);
+        if (rc != 0) return rc;
+        done += chunk;
+    }
+
+    double elapsed = now_ms(eng) - t0;
+    eng->decode_tokens           += n_tokens;
+    eng->decode_forwarded_tokens += n_tokens;
+    eng->decode_ms               += elapsed;
+    return 0;
+}
+
+static int forward_greedy_impl(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    int32_t       *out_ids,
+    bool           top3
+) {
+    if (!eng || !tokens || !out_ids) return -1;
+    if (n_tokens == 0U) return 0;
+
+    double t0 = now_ms(eng);
+    eng->ckpt_count         = 0U;
+    eng->ckpt_pre_pos       = eng->pos;
+    eng->ckpt_had_mtp_draft = eng->in_mtp_draft;
+    eng->ckpt_mtp_base      = eng->mtp_draft_base;
+    eng->in_mtp_draft       = false;
+
+    const bool save_ckpts = (n_tokens > 1U) && (eng->ckpt_cap > 0U) && (eng->ckpt_slab.buffer != VK_NULL_HANDLE);
+    const uint32_t stride = top3 ? 3U : 1U;
+
+    uint32_t done = 0;
+    while (done < n_tokens) {
+        uint32_t chunk = n_tokens - done;
+        if (chunk > SC_MAX_BATCH_GPU) chunk = SC_MAX_BATCH_GPU;
+        uint32_t n_save = 0U;
+        if (save_ckpts && done < eng->ckpt_cap) {
+            uint32_t want  = (done + chunk < n_tokens) ? chunk : (chunk - 1U);
+            uint32_t avail = eng->ckpt_cap - done;
+            n_save = (want < avail) ? want : avail;
+        }
+        uint32_t gh_base = (eng->has_mtp && done + chunk <= 6U) ? done : UINT32_MAX;
+        int rc = forward_chunk_gpu(eng, tokens + done, chunk, true, false, NULL, out_ids + (size_t)done * stride, top3,
+                                   NULL, false, gh_base, save_ckpts && n_save > 0U, done, n_save);
         if (rc != 0) return rc;
         done += chunk;
     }
@@ -5643,40 +5711,16 @@ int sc_engine_forward_greedy(
     uint32_t       n_tokens,
     int32_t       *out_argmax_ids
 ) {
-    if (!eng || !tokens || !out_argmax_ids) return -1;
-    if (n_tokens == 0U) return 0;
+    return forward_greedy_impl(eng, tokens, n_tokens, out_argmax_ids, false);
+}
 
-    double t0 = now_ms(eng);
-    eng->ckpt_count         = 0U;
-    eng->ckpt_pre_pos       = eng->pos;
-    eng->ckpt_had_mtp_draft = eng->in_mtp_draft;
-    eng->ckpt_mtp_base      = eng->mtp_draft_base;
-    eng->in_mtp_draft       = false;
-
-    const bool save_ckpts = (n_tokens > 1U) && (eng->ckpt_cap > 0U) && (eng->ckpt_slab.buffer != VK_NULL_HANDLE);
-
-    uint32_t done = 0;
-    while (done < n_tokens) {
-        uint32_t chunk = n_tokens - done;
-        if (chunk > SC_MAX_BATCH_GPU) chunk = SC_MAX_BATCH_GPU;
-        uint32_t n_save = 0U;
-        if (save_ckpts && done < eng->ckpt_cap) {
-            uint32_t want  = (done + chunk < n_tokens) ? chunk : (chunk - 1U);
-            uint32_t avail = eng->ckpt_cap - done;
-            n_save = (want < avail) ? want : avail;
-        }
-        uint32_t gh_base = (eng->has_mtp && done + chunk <= 6U) ? done : UINT32_MAX;
-        int rc = forward_chunk_gpu(eng, tokens + done, chunk, true, false, NULL, out_argmax_ids + done, NULL, false, gh_base,
-                                   save_ckpts && n_save > 0U, done, n_save);
-        if (rc != 0) return rc;
-        done += chunk;
-    }
-
-    double elapsed = now_ms(eng) - t0;
-    eng->decode_tokens           += n_tokens;
-    eng->decode_forwarded_tokens += n_tokens;
-    eng->decode_ms               += elapsed;
-    return 0;
+int sc_engine_forward_greedy_top3(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    int32_t       *out_top3_ids
+) {
+    return forward_greedy_impl(eng, tokens, n_tokens, out_top3_ids, true);
 }
 
 /* ---- Fast Expert-Grouped Batched Prefill (P = 5..64, Sorted High-QD IoRing + 4-Tok Load-Once MoE) ---- */
@@ -6806,7 +6850,7 @@ int sc_engine_prefill(
             int rc = forward_chunk_gpu(eng, tokens + done, chunk,
                                        false, is_last && (out_last_logits != NULL),
                                        is_last ? out_last_logits : NULL,
-                                       NULL,
+                                       NULL, false,
                                        is_last ? out_last_h_nextn : NULL,
                                        true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
                                        false, 0U, 0U);
@@ -6940,14 +6984,14 @@ int sc_engine_mtp_step(
     return 0;
 }
 
-int sc_engine_mtp_step_greedy(
+int sc_engine_mtp_step_greedy_top3(
     sc_engine_t *eng,
     int32_t      token,
     uint32_t     step_idx,
     uint32_t     h_select_idx,
-    int32_t     *out_argmax_id
+    int32_t      out_top3_ids[3]
 ) {
-    if (!eng || !eng->has_mtp || !out_argmax_id || !eng->mtp_enorm_bda || !eng->mtp_hnorm_bda) return -1;
+    if (!eng || !eng->has_mtp || !out_top3_ids || !eng->mtp_enorm_bda || !eng->mtp_hnorm_bda) return -1;
     if (eng->mtp_pos >= eng->max_ctx) return -2;
     if (step_idx == 0U && h_select_idx >= 6U) return -1;
 
@@ -7036,22 +7080,10 @@ int sc_engine_mtp_step_greedy(
         } else {
             cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->rb_logits_bda, 1U, 0U, 1.0f);
         }
-        sc_vk_cmd_barrier_compute(cmd);
-        pc_argmax_t pa0 = {
-            .a_bda = eng->rb_logits_bda, .b_bda = eng->bda_argmax_val, .c_bda = eng->bda_argmax_idx,
-            .vocab = hp->vocab_size,
-            .r0_len   = use_pruned_draft ? 96000U : hp->vocab_size,
-            .r1_start = use_pruned_draft ? 248040U : 0U,
-            .r1_len   = use_pruned_draft ? 40U : 0U,
-            .mode = 0U
-        };
-        sc_vk_cmd_dispatch(cmd, &eng->p_argmax, &pa0, 256U, 1U, 1U);
-        sc_vk_cmd_barrier_compute(cmd);
-        pc_argmax_t pa1 = {
-            .a_bda = eng->bda_argmax_val, .b_bda = eng->bda_argmax_idx, .c_bda = eng->rb_argmax_bda,
-            .vocab = hp->vocab_size, .mode = 1U
-        };
-        sc_vk_cmd_dispatch(cmd, &eng->p_argmax, &pa1, 1U, 1U, 1U);
+        cmd_argmax_logits(eng, cmd, 1U, hp->vocab_size,
+                          use_pruned_draft ? 96000U : hp->vocab_size,
+                          use_pruned_draft ? 248040U : 0U,
+                          use_pruned_draft ? 40U : 0U);
     }
 
     uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -7059,12 +7091,26 @@ int sc_engine_mtp_step_greedy(
     finish_open_promo_gpu(eng);
     collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
 
-    *out_argmax_id = eng->rb_argmax[0];
+    memcpy(out_top3_ids, eng->rb_argmax, 3U * sizeof(int32_t));
     eng->mtp_pos++;
     double elapsed = now_ms(eng) - t0;
     eng->prof_mtp_ms += elapsed;
     eng->decode_ms   += elapsed;
     return 0;
+}
+
+int sc_engine_mtp_step_greedy(
+    sc_engine_t *eng,
+    int32_t      token,
+    uint32_t     step_idx,
+    uint32_t     h_select_idx,
+    int32_t     *out_argmax_id
+) {
+    if (!out_argmax_id) return -1;
+    int32_t top3[3];
+    int rc = sc_engine_mtp_step_greedy_top3(eng, token, step_idx, h_select_idx, top3);
+    if (rc == 0) *out_argmax_id = top3[0];
+    return rc;
 }
 
 /* ---- State Snapshot / Rollback / Truncate ---- */

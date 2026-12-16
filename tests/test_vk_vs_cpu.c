@@ -137,6 +137,26 @@ static int32_t argmax_f32(const float *x, uint32_t n) {
     return best;
 }
 
+static void top3_f32(const float *x, uint32_t n, int32_t out[3]) {
+    float v[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+    int32_t idx[3] = { -1, -1, -1 };
+    for (uint32_t i = 0U; i < n; ++i) {
+        float val = x[i];
+        int32_t id = (int32_t)i;
+        if (idx[0] < 0 || val > v[0] || (val == v[0] && id < idx[0])) {
+            v[2] = v[1]; idx[2] = idx[1];
+            v[1] = v[0]; idx[1] = idx[0];
+            v[0] = val;  idx[0] = id;
+        } else if (idx[1] < 0 || val > v[1] || (val == v[1] && id < idx[1])) {
+            v[2] = v[1]; idx[2] = idx[1];
+            v[1] = val;  idx[1] = id;
+        } else if (idx[2] < 0 || val > v[2] || (val == v[2] && id < idx[2])) {
+            v[2] = val;  idx[2] = id;
+        }
+    }
+    out[0] = idx[0]; out[1] = idx[1]; out[2] = idx[2];
+}
+
 /* ---- Minimal GGUF v3 Writer (Sparse NTFS Support for Fast Compact 4L+MTP Test Shards) ---- */
 
 enum {
@@ -822,12 +842,14 @@ static int run_self_test(bool validate) {
     /* MTP blk.4 parity (3 iterative draft steps) */
     double min_mtp_cos = 1.0, max_mtp_err = 0.0;
     float lg_cpu_m[SYNTH_VOCAB], lg_vk_m[SYNTH_VOCAB];
+    int32_t mtp_ref_top3[3][3];
     memcpy(h_cpu_m, cpu_h[9], SC_HC_WIDTH * sizeof(float));
     memcpy(h_vk_m,  vk_h[9],  SC_HC_WIDTH * sizeof(float));
     for (uint32_t k = 0; k < 3U; ++k) {
         int32_t mt = (int32_t)(30 + k * 7);
         CHECK(sc_cpu_forward_mtp(cpu, mt, h_cpu_m, k, true, lg_cpu_m, hc_nxt) == 0, "cpu mtp k=%u", k);
         CHECK(sc_engine_mtp_step(vk, mt, h_vk_m, lg_vk_m, hv_nxt) == 0, "vk mtp k=%u", k);
+        top3_f32(lg_vk_m, SYNTH_VOCAB, mtp_ref_top3[k]);
         double c = cosine_sim(lg_cpu_m, lg_vk_m, SYNTH_VOCAB);
         float  e = max_abs_err(lg_cpu_m, lg_vk_m, SYNTH_VOCAB);
         int32_t gc = argmax_f32(lg_cpu_m, SYNTH_VOCAB);
@@ -877,6 +899,40 @@ static int run_self_test(bool validate) {
         CHECK(pf_cos > 0.9999 && pf_err < 5e-3f && pf_m1 < 1e-5f && pf_h < 1e-5f,
               "Prefill P=10 parity FAILED: cos=%.6f err=%.2e m1_diff=%.2e h_diff=%.2e",
               pf_cos, pf_err, pf_m1, pf_h);
+    }
+
+    /* 2c. P4-1a GPU Greedy Top-3 Parity (M=1, M=4, and MTP blk.4 3-step) */
+    {
+        sc_engine_reset_state(vk);
+        int32_t g_m1_top3[10][3];
+        for (uint32_t t = 0; t < 10U; ++t) {
+            int32_t ref[3];
+            top3_f32(vk_lg[t], SYNTH_VOCAB, ref);
+            CHECK(sc_engine_forward_greedy_top3(vk, &toks[t], 1U, g_m1_top3[t]) == 0, "greedy_top3 M=1 t=%u", t);
+            CHECK(g_m1_top3[t][0] == ref[0] && g_m1_top3[t][1] == ref[1] && g_m1_top3[t][2] == ref[2],
+                  "M=1 Top-3 mismatch t=%u: got (%d,%d,%d) vs (%d,%d,%d)", t,
+                  g_m1_top3[t][0], g_m1_top3[t][1], g_m1_top3[t][2], ref[0], ref[1], ref[2]);
+        }
+        for (uint32_t k = 0; k < 3U; ++k) {
+            int32_t mt = (int32_t)(30 + k * 7);
+            int32_t mtp_t3[3];
+            CHECK(sc_engine_mtp_step_greedy_top3(vk, mt, k, 0U, mtp_t3) == 0, "mtp_greedy_top3 k=%u", k);
+            CHECK(mtp_t3[0] == mtp_ref_top3[k][0] && mtp_t3[1] == mtp_ref_top3[k][1] && mtp_t3[2] == mtp_ref_top3[k][2],
+                  "MTP Top-3 mismatch k=%u: got (%d,%d,%d) vs (%d,%d,%d)", k,
+                  mtp_t3[0], mtp_t3[1], mtp_t3[2],
+                  mtp_ref_top3[k][0], mtp_ref_top3[k][1], mtp_ref_top3[k][2]);
+        }
+        sc_engine_reset_state(vk);
+        int32_t g_m4_top3[4][3];
+        CHECK(sc_engine_forward_greedy_top3(vk, toks, 4U, &g_m4_top3[0][0]) == 0, "greedy_top3 M=4");
+        for (uint32_t t = 0; t < 4U; ++t) {
+            int32_t ref[3];
+            top3_f32(vk_batch_lg[t], SYNTH_VOCAB, ref);
+            CHECK(g_m4_top3[t][0] == ref[0] && g_m4_top3[t][1] == ref[1] && g_m4_top3[t][2] == ref[2],
+                  "M=4 Top-3 mismatch t=%u: got (%d,%d,%d) vs (%d,%d,%d)", t,
+                  g_m4_top3[t][0], g_m4_top3[t][1], g_m4_top3[t][2], ref[0], ref[1], ref[2]);
+        }
+        printf("      [2c] P4-1a Top-3 greedy parity: M=1 (30/30), M=4 (12/12), MTP 3-step (9/9) EXACT\n");
     }
 
     /* 3. State Snapshot Capture / Restore / Truncate Bit-Determinism */
@@ -1033,6 +1089,7 @@ static int run_real_shards(int argc, char **argv) {
     uint32_t n_gen = 4U;
     bool compare_cpu = true;
     bool check_pf_m4 = false;
+    bool check_top3  = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--run") == 0 && i + 2 < argc) {
@@ -1066,6 +1123,8 @@ static int run_real_shards(int argc, char **argv) {
             compare_cpu = false;
         } else if (strcmp(argv[i], "--check-pf-vs-m4") == 0) {
             check_pf_m4 = true;
+        } else if (strcmp(argv[i], "--check-top3") == 0) {
+            check_top3 = true;
         } else if (strcmp(argv[i], "--expert-stripe") == 0 && i + 2 < argc) {
             cfg.expert_stripe_even_path = argv[++i];
             cfg.expert_stripe_odd_path  = argv[++i];
@@ -1151,6 +1210,65 @@ static int run_real_shards(int argc, char **argv) {
                next_tok, c_tok, next_tok == c_tok ? "MATCH" : "DIFF");
     } else {
         printf("[prefill] next_tok=%d\n", next_tok);
+    }
+
+    if (check_top3) {
+        const sc_hparams_t *ehp = sc_engine_hparams(vk);
+        uint32_t hc_dim = ehp->hc_count * ehp->hidden_size;
+        sc_engine_state_snap_t *snap = sc_engine_state_snap_create(vk);
+        float *h_buf     = (float *)malloc((size_t)hc_dim * sizeof(float));
+        float *batch4_lg = (float *)malloc(4U * (size_t)vocab * sizeof(float));
+        if (!snap || !h_buf || !batch4_lg || sc_engine_state_snap_capture(vk, snap) != 0) {
+            fprintf(stderr, "[check-top3] setup failed\n");
+            return 1;
+        }
+        int32_t ref1[3], got1[3];
+        if (sc_engine_forward(vk, &next_tok, 1U, vk_lg, h_buf) != 0) return 1;
+        top3_f32(vk_lg, vocab, ref1);
+        if (sc_engine_state_snap_restore(vk, snap) != 0) return 1;
+        if (sc_engine_forward_greedy_top3(vk, &next_tok, 1U, got1) != 0) return 1;
+        bool ok = (got1[0] == ref1[0] && got1[1] == ref1[1] && got1[2] == ref1[2]);
+        printf("[check-top3] M=1 got=(%d,%d,%d) ref=(%d,%d,%d) %s\n",
+               got1[0], got1[1], got1[2], ref1[0], ref1[1], ref1[2], ok ? "MATCH" : "DIFF");
+        if (!ok) return 1;
+
+        if (sc_engine_has_mtp(vk)) {
+            int32_t probes[2] = { (got1[0] < 96000) ? got1[0] : 1000, 100000 };
+            for (int pi = 0; pi < 2; ++pi) {
+                int32_t pt = probes[pi], ref_m[3], got_m[3];
+                if (sc_engine_state_snap_restore(vk, snap) != 0) return 1;
+                if (sc_engine_forward_greedy_top3(vk, &next_tok, 1U, got1) != 0) return 1;
+                if (sc_engine_mtp_step_greedy_top3(vk, pt, 0U, 0U, got_m) != 0) return 1;
+                if (sc_engine_state_snap_restore(vk, snap) != 0) return 1;
+                if (sc_engine_forward(vk, &next_tok, 1U, NULL, h_buf) != 0) return 1;
+                if (sc_engine_mtp_step(vk, pt, h_buf, vk_lg, NULL) != 0) return 1;
+                top3_f32(vk_lg, vocab, ref_m);
+                bool mok = (got_m[0] == ref_m[0] && got_m[1] == ref_m[1] && got_m[2] == ref_m[2]);
+                printf("[check-top3] MTP(%s tok=%d) got=(%d,%d,%d) ref=(%d,%d,%d) %s\n",
+                       pi == 0 ? "pruned" : "full", pt,
+                       got_m[0], got_m[1], got_m[2], ref_m[0], ref_m[1], ref_m[2], mok ? "MATCH" : "DIFF");
+                if (!mok) return 1;
+            }
+        }
+
+        int32_t b4[4] = { next_tok, got1[0], got1[1], got1[2] };
+        int32_t got4[4][3];
+        if (sc_engine_state_snap_restore(vk, snap) != 0) return 1;
+        if (sc_engine_forward(vk, b4, 4U, batch4_lg, NULL) != 0) return 1;
+        if (sc_engine_state_snap_restore(vk, snap) != 0) return 1;
+        if (sc_engine_forward_greedy_top3(vk, b4, 4U, &got4[0][0]) != 0) return 1;
+        for (int m = 0; m < 4; ++m) {
+            int32_t ref_m4[3];
+            top3_f32(batch4_lg + (size_t)m * vocab, vocab, ref_m4);
+            bool m4ok = (got4[m][0] == ref_m4[0] && got4[m][1] == ref_m4[1] && got4[m][2] == ref_m4[2]);
+            printf("[check-top3] M=4[%d] got=(%d,%d,%d) ref=(%d,%d,%d) %s\n", m,
+                   got4[m][0], got4[m][1], got4[m][2], ref_m4[0], ref_m4[1], ref_m4[2], m4ok ? "MATCH" : "DIFF");
+            if (!m4ok) return 1;
+        }
+        if (sc_engine_state_snap_restore(vk, snap) != 0) return 1;
+        sc_engine_state_snap_free(snap);
+        free(h_buf);
+        free(batch4_lg);
     }
 
     for (uint32_t g = 0; g < n_gen; ++g) {

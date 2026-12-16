@@ -2,17 +2,17 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common_bda.glsl"
 
-/* GPU Fused Greedy Argmax (modes 0 & 1) + GPU MTP enorm/hnorm/concat (mode 2).
- *   mode = 0: Argmax Stage 1 (gx = 256, gy = M, gz = 1) -> partial_val/idx[M, 256]
- *   mode = 1: Argmax Stage 2 (gx = 1,   gy = M, gz = 1) -> out_ids[M] (lowest ID wins ties)
+/* GPU Fused Greedy Top-3 Argmax (modes 0 & 1) + GPU MTP enorm/hnorm/concat (mode 2).
+ *   mode = 0: Argmax Stage 1 (gx = 256, gy = M, gz = 1) -> partial_val/idx[M, 256, 3]
+ *   mode = 1: Argmax Stage 2 (gx = 1,   gy = M, gz = 1) -> out_ids[M, 3] (lowest ID wins ties)
  *   mode = 2: MTP norm+cat   (gx = 1,   gy = 1, gz = 1) -> out_cat[hc, 2*D]
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Push {
-    uint64_t a_bda;    /* m0: logits[M,vocab] | m1: pval[M,256] | m2: emb[D] */
-    uint64_t b_bda;    /* m0: pval[M,256]     | m1: pidx[M,256] | m2: h_in[hc*D] */
-    uint64_t c_bda;    /* m0: pidx[M,256]     | m1: out_ids[M]  | m2: enorm[D] */
+    uint64_t a_bda;    /* m0: logits[M,vocab]   | m1: pval[M,256,3] | m2: emb[D] */
+    uint64_t b_bda;    /* m0: pval[M,256,3]     | m1: pidx[M,256,3] | m2: h_in[hc*D] */
+    uint64_t c_bda;    /* m0: pidx[M,256,3]     | m1: out_ids[M,3]  | m2: enorm[D] */
     uint64_t d_bda;    /* m2: hnorm[hc*D] */
     uint64_t e_bda;    /* m2: out_cat[hc, 2*D] */
     uint     vocab;    /* full vocab stride per M */
@@ -23,8 +23,8 @@ layout(push_constant) uniform Push {
     float    eps;      /* m2: rms_eps */
 } pc;
 
-shared float s_v[16];
-shared uint  s_i[16];
+shared float s_v[48];
+shared uint  s_i[48];
 shared float s_v2[16];
 
 void main() {
@@ -79,8 +79,7 @@ void main() {
     }
 
     uint m = gl_WorkGroupID.y;
-    float best_v = -3.402823466e+38;
-    uint  best_i = 0xFFFFFFFFu;
+    ScTop3 local = sc_top3_init();
 
     if (pc.mode == 0u) {
         uint wg   = gl_WorkGroupID.x;
@@ -89,51 +88,57 @@ void main() {
         F32Buf L  = F32Buf(pc.a_bda);
 
         for (uint i = gid; i < pc.r0_len; i += 65536u) {
-            float v = L.d[base + i];
-            if (v > best_v || (v == best_v && i < best_i)) {
-                best_v = v;
-                best_i = i;
-            }
+            sc_top3_insert(local, L.d[base + i], i);
         }
         if (pc.r1_len > 0u && wg == 0u && tid < pc.r1_len) {
-            uint  i = pc.r1_start + tid;
-            float v = L.d[base + i];
-            if (v > best_v || (v == best_v && i < best_i)) {
-                best_v = v;
-                best_i = i;
-            }
+            uint i = pc.r1_start + tid;
+            sc_top3_insert(local, L.d[base + i], i);
         }
     } else {
-        uint idx = m * 256u + tid;
-        best_v = F32Buf(pc.a_bda).d[idx];
-        best_i = U32Buf(pc.b_bda).d[idx];
+        uint base = (m * 256u + tid) * 3u;
+        F32Buf PV = F32Buf(pc.a_bda);
+        U32Buf PI = U32Buf(pc.b_bda);
+        sc_top3_insert(local, PV.d[base + 0u], PI.d[base + 0u]);
+        sc_top3_insert(local, PV.d[base + 1u], PI.d[base + 1u]);
+        sc_top3_insert(local, PV.d[base + 2u], PI.d[base + 2u]);
     }
 
-    float smax = subgroupMax(best_v);
-    uint  smin = subgroupMin((best_v == smax) ? best_i : 0xFFFFFFFFu);
-    if (subgroupElect()) {
-        s_v[sg_id] = smax;
-        s_i[sg_id] = smin;
+    for (uint r = 0u; r < 3u; ++r) {
+        float smax = subgroupMax(local.v0);
+        uint  smin = subgroupMin((local.i0 != 0xFFFFFFFFu && local.v0 == smax) ? local.i0 : 0xFFFFFFFFu);
+        if (subgroupElect()) {
+            s_v[sg_id * 3u + r] = smax;
+            s_i[sg_id * 3u + r] = smin;
+        }
+        if (smin != 0xFFFFFFFFu && local.i0 == smin) {
+            local.v0 = local.v1; local.i0 = local.i1;
+            local.v1 = local.v2; local.i1 = local.i2;
+            local.v2 = -3.402823466e+38; local.i2 = 0xFFFFFFFFu;
+        }
     }
     barrier();
 
     if (tid == 0u) {
-        float win_v = s_v[0];
-        uint  win_i = s_i[0];
-        for (uint k = 1u; k < gl_NumSubgroups; ++k) {
-            float bv = s_v[k];
-            uint  bi = s_i[k];
-            if (bv > win_v || (bv == win_v && bi < win_i)) {
-                win_v = bv;
-                win_i = bi;
-            }
+        ScTop3 win = sc_top3_init();
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) {
+            uint off = k * 3u;
+            sc_top3_insert(win, s_v[off + 0u], s_i[off + 0u]);
+            sc_top3_insert(win, s_v[off + 1u], s_i[off + 1u]);
+            sc_top3_insert(win, s_v[off + 2u], s_i[off + 2u]);
         }
         if (pc.mode == 0u) {
-            uint o = m * 256u + gl_WorkGroupID.x;
-            F32Buf(pc.b_bda).d[o] = win_v;
-            U32Buf(pc.c_bda).d[o] = win_i;
+            uint o = (m * 256u + gl_WorkGroupID.x) * 3u;
+            F32Buf(pc.b_bda).d[o + 0u] = win.v0;
+            F32Buf(pc.b_bda).d[o + 1u] = win.v1;
+            F32Buf(pc.b_bda).d[o + 2u] = win.v2;
+            U32Buf(pc.c_bda).d[o + 0u] = win.i0;
+            U32Buf(pc.c_bda).d[o + 1u] = win.i1;
+            U32Buf(pc.c_bda).d[o + 2u] = win.i2;
         } else {
-            I32Buf(pc.c_bda).d[m] = int(win_i);
+            uint o = m * 3u;
+            I32Buf(pc.c_bda).d[o + 0u] = int(win.i0);
+            I32Buf(pc.c_bda).d[o + 1u] = int(win.i1);
+            I32Buf(pc.c_bda).d[o + 2u] = int(win.i2);
         }
     }
 }

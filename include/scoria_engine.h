@@ -146,12 +146,27 @@ int sc_engine_forward_greedy(
     int32_t       *out_argmax_ids
 );
 
+int sc_engine_forward_greedy_top3(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    int32_t       *out_top3_ids /* [n_tokens * 3] */
+);
+
 int sc_engine_mtp_step_greedy(
     sc_engine_t *eng,
     int32_t      token,
     uint32_t     step_idx,
     uint32_t     h_select_idx,
     int32_t     *out_argmax_id
+);
+
+int sc_engine_mtp_step_greedy_top3(
+    sc_engine_t *eng,
+    int32_t      token,
+    uint32_t     step_idx,
+    uint32_t     h_select_idx,
+    int32_t      out_top3_ids[3]
 );
 
 /* State snapshot & rollback (DeltaNet 60 MiB + Conv1D 3.2 MiB + PLE hist + KV/indexer pos) */

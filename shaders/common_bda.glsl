@@ -409,3 +409,36 @@ void sc_imrope_sincos(
     out_c     = cos(r);
     out_s     = sin(r);
 }
+
+/* Top-3 (value, index) accumulator with deterministic lowest-index tie-breaking */
+struct ScTop3 {
+    float v0, v1, v2;
+    uint  i0, i1, i2;
+};
+
+bool sc_argmax_better(float va, uint ia, float vb, uint ib) {
+    if (ia == 0xFFFFFFFFu || (va != va)) return false;
+    if (ib == 0xFFFFFFFFu) return true;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+ScTop3 sc_top3_init() {
+    ScTop3 t;
+    t.v0 = -3.402823466e+38; t.i0 = 0xFFFFFFFFu;
+    t.v1 = -3.402823466e+38; t.i1 = 0xFFFFFFFFu;
+    t.v2 = -3.402823466e+38; t.i2 = 0xFFFFFFFFu;
+    return t;
+}
+
+void sc_top3_insert(inout ScTop3 t, float v, uint idx) {
+    if (sc_argmax_better(v, idx, t.v0, t.i0)) {
+        t.v2 = t.v1; t.i2 = t.i1;
+        t.v1 = t.v0; t.i1 = t.i0;
+        t.v0 = v;    t.i0 = idx;
+    } else if (sc_argmax_better(v, idx, t.v1, t.i1)) {
+        t.v2 = t.v1; t.i2 = t.i1;
+        t.v1 = v;    t.i1 = idx;
+    } else if (sc_argmax_better(v, idx, t.v2, t.i2)) {
+        t.v2 = v;    t.i2 = idx;
+    }
+}
