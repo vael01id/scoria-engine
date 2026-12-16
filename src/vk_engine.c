@@ -40,7 +40,7 @@
 #define SC_UPLOAD_CHUNK_BYTES   (64ULL * 1024ULL * 1024ULL)   /* 64 MiB streaming load chunk */
 #define SC_MARKOV_SLOTS         8U
 #define SC_PF_MAX_SLOTS         8U
-#define SC_PF_PER_LAYER         3U
+#define SC_PF_PER_LAYER         4U
 #define SC_COMP_CMDS            8U
 #define SC_XFER_CMDS            2U
 #define SC_TS_CAP               64U
@@ -2032,15 +2032,16 @@ static uint32_t submit_next_layer_prefetches(
                 if (!dup) cands[n_cand++] = pe;
             }
         }
-    }
-    /* 2. Fill remaining budget from multi-rank uncached Markov transitions */
-    for (uint32_t m = 0; m < M && n_cand < budget; ++m) {
-        uint32_t mp[SC_PF_PER_LAYER];
-        uint32_t nm = markov_predict_uncached(eng, il, next_cl, top_ids[m][0], mp, budget - n_cand);
-        for (uint32_t i = 0; i < nm && n_cand < budget; ++i) {
-            bool dup = false;
-            for (uint32_t j = 0; j < n_cand; ++j) if (cands[j] == mp[i]) { dup = true; break; }
-            if (!dup) cands[n_cand++] = mp[i];
+    } else {
+        /* 2. Fallback to multi-rank uncached Markov transitions when lookahead is inactive */
+        for (uint32_t m = 0; m < M && n_cand < budget; ++m) {
+            uint32_t mp[SC_PF_PER_LAYER];
+            uint32_t nm = markov_predict_uncached(eng, il, next_cl, top_ids[m][0], mp, budget - n_cand);
+            for (uint32_t i = 0; i < nm && n_cand < budget; ++i) {
+                bool dup = false;
+                for (uint32_t j = 0; j < n_cand; ++j) if (cands[j] == mp[i]) { dup = true; break; }
+                if (!dup) cands[n_cand++] = mp[i];
+            }
         }
     }
 
@@ -4452,6 +4453,22 @@ static bool record_promotions_inline(
     return true;
 }
 
+static uint32_t alloc_staging_slot_or_reclaim(
+    sc_engine_t           *eng,
+    bool                  *st_used,
+    const sc_active_exp_t *act,
+    uint32_t               n_act
+) {
+    uint32_t s = alloc_staging_slot(eng, st_used);
+    if (s != UINT32_MAX || eng->pf_count == 0U) return s;
+    markov_drain_unused(eng);
+    memset(st_used, 0, SC_STAGING_EXP_SLOTS * sizeof(bool));
+    for (uint32_t k = 0U; k < n_act; ++k) {
+        if (act[k].is_hit_t2 || act[k].is_miss_io) st_used[act[k].st_slot] = true;
+    }
+    return alloc_staging_slot(eng, st_used);
+}
+
 static int run_gpu_layer(
     sc_engine_t *eng,
     uint32_t     il,
@@ -4816,12 +4833,23 @@ static int run_gpu_layer(
     sc_vk_cmd_barrier_compute(cmd);
     cmd_ts_mark(eng, cmd, 6U);
 
-    /* Fast coalesced Wave32 router matvec (65 GB/s!) -> Softmax + Top-K + shexp_gate (cur_q8 already fused!) */
-    cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, eng->bda_cur_q8, eng->bda_b0, M, 0U, 1.0f);
+    /* Fast coalesced Wave32 router matvec (65 GB/s!) -> Softmax + Top-K + shexp_gate (overlapped w/ L+1 Lookahead!) */
+    const bool use_la = eng->markov_active && (il + 1U < eng->n_trunk);
+    const sc_gpu_layer_t *LN = use_la ? &eng->layers[il + 1U] : NULL;
+    const bool fast_la_hc = use_la && (LN->hc_ffn_up.type == SC_TYPE_Q8_0) && LN->hc_ffn_up.is_q8_soa &&
+                            (hp->hc_low_rank == 256U) && ((D & 31U) == 0U) && (hc <= 4U) && (M <= SC_PF_SUB);
+    cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, eng->bda_cur_q8,
+               use_la ? eng->bda_b5 : eng->bda_b0, M, 0U, 1.0f);
+    if (fast_la_hc) {
+        const bool wd_q8 = mat_needs_q8_1(LN->hc_ffn_down_inj.type);
+        pc_hc_t pc0 = { eng->bda_res_hc, LN->hc_ffn_norm, wd_q8 ? eng->bda_tmp_q8 : 0ULL,
+                        eng->bda_b0, D, hc, M, wd_q8 ? 5U : 0U, hp->rms_eps, 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc0, hc * M, 1U, 1U);
+    }
     sc_vk_cmd_barrier_compute(cmd);
     pc_router_t prt = {
         .x_bda            = eng->bda_cur,
-        .w_router_bda     = eng->bda_b0,
+        .w_router_bda     = use_la ? eng->bda_b5 : eng->bda_b0,
         .w_shexp_gate_bda = L->ffn_gate_inp_shexp,
         .out_ids_bda      = eng->rb_router_ids_bda,
         .out_weights_bda  = eng->rb_router_w_bda,
@@ -4834,6 +4862,44 @@ static int run_gpu_layer(
         .pad              = 1U
     };
     sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt, M, 1U, 1U);
+    if (use_la) {
+        const uint32_t la_bytes = SC_MAX_BATCH_GPU * 16U * 4U;
+        if (fast_la_hc) {
+            const bool wd_q8 = mat_needs_q8_1(LN->hc_ffn_down_inj.type);
+            cmd_matvec_rows(eng, cmd, &LN->hc_ffn_down_inj, 0U, hp->hc_low_rank, eng->bda_b0,
+                            wd_q8 ? eng->bda_tmp_q8 : 0ULL, eng->bda_b1, M, 0U, 1.0f / (float)hc);
+            sc_vk_cmd_barrier_compute(cmd);
+            pc_hc_up_mix_t pum = {
+                .lo_bda = eng->bda_b1, .w_up_bda = LN->hc_ffn_up.bda, .xn_bda = eng->bda_b0,
+                .out_bda = eng->bda_b4, .out_q8_bda = 0ULL, .inject_bda = 0ULL,
+                .D = D, .hc = hc, .M = M, .lo_stride = hp->hc_low_rank
+            };
+            const sc_vk_pipeline_t *pup = (M <= SC_MAX_BATCH_GPU)
+                ? &eng->p_hc_up_mix[m_spec_idx(M)] : &eng->p_hc_up_mix_pf;
+            sc_vk_cmd_dispatch(cmd, pup, &pum, D >> 5U, 1U, 1U);
+        } else {
+            cmd_hc_mix(eng, cmd, eng->bda_res_hc, LN->hc_ffn_norm, &LN->hc_ffn_down_inj, NULL, &LN->hc_ffn_up,
+                       eng->bda_b4, 0ULL, 0ULL, M);
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+        cmd_matvec(eng, cmd, &LN->ffn_gate_inp, eng->bda_b4, 0ULL, eng->bda_b5, M, 0U, 1.0f);
+        sc_vk_cmd_barrier_compute(cmd);
+        pc_router_t prt_la = {
+            .x_bda            = eng->bda_b4,
+            .w_router_bda     = eng->bda_b5,
+            .w_shexp_gate_bda = 0ULL,
+            .out_ids_bda      = eng->rb_router_ids_bda + la_bytes,
+            .out_weights_bda  = eng->rb_router_w_bda   + la_bytes,
+            .out_shexp_bda    = 0ULL,
+            .K                = D,
+            .n_experts        = hp->n_experts,
+            .top_k            = hp->n_experts_used,
+            .M                = M,
+            .weight_scale     = 1.0f,
+            .pad              = 1U
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt_la, M, 1U, 1U);
+    }
     cmd_ts_mark(eng, cmd, 7U);
 
     uint64_t vr = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -4854,6 +4920,17 @@ static int run_gpu_layer(
     uint32_t top_ids[SC_MAX_BATCH_GPU][16];
     float    top_w[SC_MAX_BATCH_GPU][16];
     float    shexp_g[SC_MAX_BATCH_GPU];
+    uint32_t pf_ids[SC_MAX_BATCH_GPU][16];
+    float    pf_w[SC_MAX_BATCH_GPU][16];
+    if (use_la) {
+        const uint32_t la_off = SC_MAX_BATCH_GPU * 16U;
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t k = 0; k < top_k; ++k) {
+                pf_ids[m][k] = eng->rb_router_ids[la_off + m * top_k + k];
+                pf_w[m][k]   = eng->rb_router_w[la_off + m * top_k + k];
+            }
+        }
+    }
     for (uint32_t m = 0; m < M; ++m) {
         shexp_g[m] = eng->rb_shexp_gate[m];
         for (uint32_t k = 0; k < top_k; ++k) {
@@ -4977,7 +5054,7 @@ static int run_gpu_layer(
                 a->is_hit_gpu = true;
             } else {
                 /* Tier-2 Host RAM hit: defer AVX2 sc_stream_copy into staging to overlap with Wave A GPU compute */
-                uint32_t s = alloc_staging_slot(eng, st_used);
+                uint32_t s = alloc_staging_slot_or_reclaim(eng, st_used, act, n_act);
                 if (s == UINT32_MAX) return -14;
                 st_used[s] = true;
                 a->st_slot = s;
@@ -5001,7 +5078,7 @@ static int run_gpu_layer(
     }
     for (uint32_t i = 0U; i < n_miss_submit; ++i) {
         sc_active_exp_t *a = &act[miss_submit_u[i]];
-        uint32_t s = alloc_staging_slot(eng, st_used);
+        uint32_t s = alloc_staging_slot_or_reclaim(eng, st_used, act, n_act);
         if (s == UINT32_MAX) return -14;
         st_used[s] = true;
         a->st_slot = s;
@@ -5015,13 +5092,12 @@ static int run_gpu_layer(
         n_io_submitted++;
     }
 
-    /* M1: Submit high-confidence (P>=0.50) L+1 Markov prefetches ONLY when NVMe is idle (0 misses, zero contention!) */
+    /* Submit high-confidence L+1 Residual-Lookahead (+ Markov fallback) prefetches early when current layer QD <= 2 */
     const bool do_markov_pf = eng->markov_active && (il + 1U < eng->n_trunk);
     bool pf_early_done = false;
-    const uint32_t pf_miss_cap = (eng->n_trunk <= 8U) ? 2U : 0U;
-    if (do_markov_pf && n_miss_io <= pf_miss_cap) {
+    if (do_markov_pf && n_miss_io <= 2U) {
         uint32_t pf_s = submit_next_layer_prefetches(
-            eng, il, M, top_k, top_ids, NULL, NULL, false, st_used, 2U);
+            eng, il, M, top_k, top_ids, pf_ids, pf_w, use_la, st_used, SC_PF_PER_LAYER);
         n_io_submitted += pf_s;
         pf_early_done = true;
     }
@@ -5221,7 +5297,7 @@ static int run_gpu_layer(
     sc_vk_cmd_barrier_compute(cmd);
     eng->open_cmd_has_moe_ts = true;
     eng->open_moe_ts_pairs   = moe_ts_pairs;
-    markov_drain_layer(eng, il, false);
+    markov_drain_layer(eng, il, (il + 1U == eng->n_trunk));
 
     /* ---- Phase C: Plan S3-FIFO Promotions WHILE Hits Still Pinned (Zero Eviction of Active Slots!), Then Unpin ---- */
     sc_pending_promo_t promos[SC_MAX_BATCH_GPU * 16U];
@@ -5297,10 +5373,10 @@ static int run_gpu_layer(
     }
     if (eng->cfg.enable_profile) eng->prof_promo_ms += now_ms(eng) - pt0;
 
-    /* ---- Phase 6 Late Cross-Layer Markov Prefetch (tiny synthetic models only; 40L uses zero-miss early prefetch) ---- */
-    if (do_markov_pf && !pf_early_done && eng->n_trunk <= 8U) {
+    /* ---- Phase 6 Late Cross-Layer Lookahead Prefetch (overlaps Layer il+1 Phase A when deferred) ---- */
+    if (do_markov_pf && !pf_early_done) {
         uint32_t pf_sub = submit_next_layer_prefetches(
-            eng, il, M, top_k, top_ids, NULL, NULL, false, st_used, 2U);
+            eng, il, M, top_k, top_ids, pf_ids, pf_w, use_la, st_used, SC_PF_PER_LAYER);
         if (pf_sub > 0U) sc_io_flush(eng->io);
     }
 
