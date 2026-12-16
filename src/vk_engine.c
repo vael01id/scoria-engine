@@ -3548,6 +3548,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.force_io_fallback = false;
     c.prune_miss_thresh = 0.0f;
     c.prefetch_markov   = false;
+    c.lookahead_router  = false;
     c.max_cache_mib     = 0.0;
     c.n_threads          = 0U;
     c.max_ckpt_slots     = -1;
@@ -5195,8 +5196,8 @@ static int run_gpu_layer(
     sc_vk_cmd_barrier_compute(cmd);
     cmd_ts_mark(eng, cmd, 6U);
 
-    /* Fast coalesced Wave32 router matvec (65 GB/s!) -> Softmax + Top-K + shexp_gate (overlapped w/ L+1 Lookahead!) */
-    const bool use_la = eng->markov_active && (il + 1U < eng->n_trunk);
+    /* Fast coalesced Wave32 router matvec (65 GB/s!) -> Softmax + Top-K + shexp_gate (optional L+1 Lookahead) */
+    const bool use_la = eng->markov_active && eng->cfg.lookahead_router && (il + 1U < eng->n_trunk);
     const sc_gpu_layer_t *LN = use_la ? &eng->layers[il + 1U] : NULL;
     const bool fast_la_hc = use_la && (LN->hc_ffn_up.type == SC_TYPE_Q8_0) && LN->hc_ffn_up.is_q8_soa &&
                             (hp->hc_low_rank == 256U) && ((D & 31U) == 0U) && (hc <= 4U) && (M <= SC_PF_SUB);
@@ -6992,8 +6993,7 @@ static int forward_prefill_chunk_gpu(
                         uint32_t orig_len = 0U, q2_tot = 0U;
                         for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
                             orig_len += e->loc[p].logical_len;
-                            e->loc[p].logical_len = q2k_proj_len(&e->loc[p]);
-                            q2_tot += e->loc[p].logical_len;
+                            q2_tot   += q2k_proj_len(&e->loc[p]);
                         }
                         eng->hobbit_q2k_loads++;
                         if (orig_len > q2_tot) eng->hobbit_saved_bytes += (uint64_t)(orig_len - q2_tot);

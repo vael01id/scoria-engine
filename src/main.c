@@ -289,6 +289,7 @@ static void print_usage(void) {
         "  --pld-max-k <k>          Max PLD draft depth 1..11 (default 3)\n"
         "  --asd-regret <f>         P4-4 opt-in ASD regret threshold (0.0 = 100%% lossless)\n"
         "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
+        "  --lookahead-router       P5-0 opt-in synchronous L+1 GPU lookahead router (default OFF)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
         "  --temp <f> --top-k <k> --top-p <p> --seed <u>\n"
         "  --serve <port>           Start OpenAI-compatible HTTP/SSE server on 127.0.0.1:<port>\n"
@@ -382,6 +383,8 @@ int main(int argc, char **argv) {
             scfg.asd_regret_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--prefetch-markov") == 0) {
             ecfg.prefetch_markov = true;
+        } else if (strcmp(argv[i], "--lookahead-router") == 0) {
+            ecfg.lookahead_router = true;
         } else if (strcmp(argv[i], "--prune-miss-thresh") == 0 && i + 1 < argc) {
             ecfg.prune_miss_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {

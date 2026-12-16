@@ -27,6 +27,7 @@ typedef struct {
     bool        force_io_fallback;  /* force OVERLAPPED+IOCP fallback instead of Win11 IoRing */
     float       prune_miss_thresh;  /* Phase 6 opt-in: 0.0 = lossless; >0 skips NVMe-miss rank 7-8 < thresh */
     bool        prefetch_markov;    /* Phase 6 opt-in: online Markov top-2 cross-layer prefetch (lossless) */
+    bool        lookahead_router;   /* P5-0 opt-in: synchronous L+1 Residual-Lookahead GPU router (default OFF) */
     double      max_cache_mib;      /* 0.0 = full auto <=10.0 GB budget; >0 = cap for tests */
     uint32_t    n_threads;          /* 0 -> auto CPU threads for startup requant */
     const char *warm_cache_path;         /* optional ~42 KB hot-expert frequency file to pre-warm at startup */
