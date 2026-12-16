@@ -104,6 +104,7 @@ typedef struct {
     sc_tensor_info_t tensors[SC_MAX_TENSORS];
     int16_t          ht[SC_TENSOR_HT_CAP]; /* open-addressed name -> tensor index, -1 empty */
     sc_slice_loc_t   expert_loc[SC_N_LAYERS][SC_N_EXPERTS][SC_EXP_N_PROJS];
+    uint32_t         layer_n_experts[SC_N_LAYERS]; /* per-layer expert count (== hp.n_experts, or unpruned MTP) */
     uint32_t         expert_tensors_found; /* expected: 41 * 3 = 123 */
     sc_ple_table_t   ple_table;
 } sc_gguf_index_t;

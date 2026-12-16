@@ -1306,6 +1306,13 @@ typedef struct sc_reap_state {
     float                pend_rw[SC_PREFILL_MAX_P * 16U];
 } sc_reap_state_t;
 
+static inline uint32_t layer_n_experts(const sc_engine_t *eng, uint32_t il) {
+    if (eng && eng->gguf && il < SC_N_LAYERS && eng->gguf->layer_n_experts[il] > 0U) {
+        return eng->gguf->layer_n_experts[il];
+    }
+    return eng ? eng->hp.n_experts : SC_N_EXPERTS;
+}
+
 static void reap_stage_pending(
     sc_engine_t    *eng,
     uint32_t        il,
@@ -1343,7 +1350,8 @@ static void reap_flush_pending(sc_engine_t *eng) {
             uint32_t idx = m * tk + k;
             uint32_t eid = rs->pend_eids[idx];
             float    rw  = rs->pend_rw[idx];
-            if (eid >= eng->hp.n_experts || eid >= SC_N_EXPERTS || rw <= 0.0f) continue;
+            uint32_t n_exp_il = layer_n_experts(eng, il);
+            if (eid >= n_exp_il || eid >= SC_N_EXPERTS || rw <= 0.0f) continue;
             float norm_w = eng->rb_reap_norms[idx];
             if (!isfinite(norm_w) || norm_w < 0.0f) continue;
             sc_reap_expert_stat_t *st = &rs->file.stats[il][eid];
@@ -3396,17 +3404,20 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_B]  = 6U;
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_C]  = 4U;
         } else if (!tiny_test_cap && eng->has_mtp && t1b_mib >= 260.0) {
-            /* Give Pool C (1-layer MTP blk.40, 256 experts) high Zipfian coverage (128 T1B + 64 T2 in Q4_K, or 64+32 in Q8_0) */
+            /* Give Pool C (1-layer MTP blk.40) high Zipfian coverage */
+            const uint32_t c_nexp = (eng->hp.n_layers > 0U) ? layer_n_experts(eng, eng->hp.n_layers - 1U) : eng->hp.n_experts;
             const double sb_a = (double)sc_cache_pool_slot_bytes(SC_POOL_A) / MiB;
             const double sb_b = (double)sc_cache_pool_slot_bytes(SC_POOL_B) / MiB;
             const double sb_c = (double)(eng->mtp_pool_c_q4k ? (3U * 589824U) : sc_cache_pool_slot_bytes(SC_POOL_C)) / MiB;
             uint32_t c1b = eng->mtp_pool_c_q4k ? 128U : 64U;
+            if (c1b > c_nexp) c1b = c_nexp;
             if ((double)c1b * sb_c > t1b_mib * 0.68) c1b = (uint32_t)((t1b_mib * 0.68) / sb_c);
             double r1b = t1b_mib - (double)c1b * sb_c;
             if (r1b < 0.0) r1b = 0.0;
             uint32_t c2 = (eng->mtp_pool_c_q4k && eng->cfg.max_ckpt_slots != 0 && t2_mib >= 350.0)
-                        ? (256U - c1b)
+                        ? ((c_nexp > c1b) ? (c_nexp - c1b) : 0U)
                         : ((t2_mib >= 200.0) ? (eng->mtp_pool_c_q4k ? 64U : 32U) : (uint32_t)((t2_mib * 0.20) / sb_c));
+            if (c1b + c2 > c_nexp) c2 = (c_nexp > c1b) ? (c_nexp - c1b) : 0U;
             double r2 = t2_mib - (double)c2 * sb_c;
             if (r2 < 0.0) r2 = 0.0;
 
@@ -3703,10 +3714,11 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
         for (uint32_t il = 0U; il < eng->hp.n_layers; ++il) {
             uint32_t cl = cache_layer_id(eng, il);
             if ((uint32_t)sc_cache_pool_for_layer(cl) != p) continue;
-            for (uint32_t eid = 0U; eid < eng->hp.n_experts; ++eid) {
+            uint32_t l_nexp = layer_n_experts(eng, il);
+            for (uint32_t eid = 0U; eid < l_nexp; ++eid) {
                 uint32_t fr = hf->freq[cl][eid];
                 if (fr == 0U && !(p == SC_POOL_C && eng->has_mtp && eng->cfg.max_ckpt_slots != 0 &&
-                                  cap >= eng->hp.n_experts)) continue;
+                                  cap >= l_nexp)) continue;
                 const sc_slice_loc_t *loc0 = &eng->gguf->expert_loc[il][eid][0];
                 if (loc0->logical_len == 0U) continue;
                 cand[nc].il       = il;
@@ -3929,7 +3941,8 @@ static bool load_scpack_stripes(
             return false;
         }
         for (uint32_t il = 0U; il < eng->hp.n_layers && il < SC_N_LAYERS; ++il) {
-            for (uint32_t eid = 0U; eid < eng->hp.n_experts && eid < SC_N_EXPERTS; ++eid) {
+            uint32_t l_nexp = layer_n_experts(eng, il);
+            for (uint32_t eid = 0U; eid < l_nexp && eid < SC_N_EXPERTS; ++eid) {
                 if (il >= shdr->n_layers) { out_off[p][il][eid] = UINT64_MAX; continue; }
                 uint64_t off = shdr->offset_table[il][eid];
                 out_off[p][il][eid] = off;
@@ -5204,7 +5217,7 @@ static int run_gpu_layer(
         .out_weights_bda  = eng->rb_router_w_bda,
         .out_shexp_bda    = eng->rb_shexp_gate_bda,
         .K                = D,
-        .n_experts        = hp->n_experts,
+        .n_experts        = layer_n_experts(eng, il),
         .top_k            = hp->n_experts_used,
         .M                = M,
         .weight_scale     = 1.0f,
@@ -5241,7 +5254,7 @@ static int run_gpu_layer(
             .out_weights_bda  = eng->rb_router_w_bda   + la_bytes,
             .out_shexp_bda    = 0ULL,
             .K                = D,
-            .n_experts        = hp->n_experts,
+            .n_experts        = layer_n_experts(eng, il + 1U),
             .top_k            = hp->n_experts_used,
             .M                = M,
             .weight_scale     = 1.0f,
@@ -6866,7 +6879,7 @@ static int forward_prefill_chunk_gpu(
                 .out_ids_bda      = eng->rb_router_ids_bda  + (uint64_t)sub * top_k * 4ULL,
                 .out_weights_bda  = eng->rb_router_w_bda    + (uint64_t)sub * top_k * 4ULL,
                 .out_shexp_bda    = eng->rb_shexp_gate_bda  + (uint64_t)sub * 4ULL,
-                .K = D, .n_experts = hp->n_experts, .top_k = top_k, .M = sm, .weight_scale = 1.0f, .pad = 1U
+                .K = D, .n_experts = layer_n_experts(eng, il), .top_k = top_k, .M = sm, .weight_scale = 1.0f, .pad = 1U
             };
             sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt, sm, 1U, 1U);
 

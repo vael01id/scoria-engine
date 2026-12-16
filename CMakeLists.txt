@@ -364,10 +364,24 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hobbit_q2.c")
     endif()
 endif()
 
-# Phase 4 P4-6a: REAP offline expert calibrator tests
+# Phase 4 P4-6b: REAP offline expert pruner tool
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/scoria_reap_prune.c")
+    add_executable(scoria_reap_prune
+        src/gguf_index.c
+        src/reap_calib.c
+        tools/scoria_reap_prune.c
+    )
+    target_include_directories(scoria_reap_prune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(scoria_reap_prune PRIVATE kernel32)
+    endif()
+endif()
+
+# Phase 4 P4-6a/b: REAP offline expert calibrator & pruner tests
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reap_calib.c")
     if(DEFINED SCORIA_VK_LIB AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c")
         add_executable(test_reap_calib
+            src/gguf_index.c
             src/reap_calib.c
             src/vk_core.c
             tests/test_reap_calib.c
@@ -383,6 +397,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reap_calib.c")
         endif()
     else()
         add_executable(test_reap_calib
+            src/gguf_index.c
             src/reap_calib.c
             tests/test_reap_calib.c
         )
@@ -390,5 +405,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reap_calib.c")
     endif()
     if(WIN32)
         target_link_libraries(test_reap_calib PRIVATE kernel32)
+    endif()
+    if(TARGET scoria_reap_prune)
+        add_dependencies(test_reap_calib scoria_reap_prune)
     endif()
 endif()

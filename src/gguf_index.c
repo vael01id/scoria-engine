@@ -376,6 +376,16 @@ static bool parse_expert_name(const char *name, uint32_t *out_layer, uint32_t *o
     return true;
 }
 
+static bool parse_router_name(const char *name, uint32_t *out_layer) {
+    if (strncmp(name, "blk.", 4) != 0) return false;
+    char *end = NULL;
+    unsigned long layer = strtoul(name + 4, &end, 10);
+    if (!end || *end != '.' || layer >= SC_N_LAYERS) return false;
+    if (strcmp(end + 1, "ffn_gate_inp.weight") != 0) return false;
+    *out_layer = (uint32_t)layer;
+    return true;
+}
+
 static int parse_shard(
     sc_gguf_index_t *idx,
     const char      *path,
@@ -482,12 +492,22 @@ static int parse_shard(
 
         uint32_t layer = 0, proj = 0;
         if (parse_expert_name(t->name, &layer, &proj)) {
-            if (t->n_dims != 3 || t->dims[2] != SC_N_EXPERTS || (t->nbytes % SC_N_EXPERTS) != 0) {
+            uint32_t exp_cnt = (t->n_dims == 3) ? (uint32_t)t->dims[2] : 0U;
+            bool is_mtp_layer = (idx->hp.nextn_predict_layers > 0U &&
+                                 idx->hp.n_layers > idx->hp.nextn_predict_layers &&
+                                 layer >= idx->hp.n_layers - idx->hp.nextn_predict_layers);
+            uint32_t want_exp = idx->hp.n_experts ? idx->hp.n_experts : SC_N_EXPERTS;
+            if (t->n_dims != 3 || exp_cnt == 0U || exp_cnt > SC_N_EXPERTS ||
+                exp_cnt < idx->hp.n_experts_used ||
+                (!is_mtp_layer && exp_cnt != want_exp) ||
+                (t->nbytes % exp_cnt) != 0ULL ||
+                (idx->layer_n_experts[layer] != 0U && idx->layer_n_experts[layer] != exp_cnt)) {
                 set_err(err_buf, err_cap, "unexpected expert tensor shape '%s'", t->name);
                 return -13;
             }
-            uint32_t slice_bytes = (uint32_t)(t->nbytes / SC_N_EXPERTS);
-            for (uint32_t e = 0; e < SC_N_EXPERTS; ++e) {
+            idx->layer_n_experts[layer] = exp_cnt;
+            uint32_t slice_bytes = (uint32_t)(t->nbytes / exp_cnt);
+            for (uint32_t e = 0; e < exp_cnt; ++e) {
                 uint64_t foff = t->file_off + (uint64_t)e * (uint64_t)slice_bytes;
                 idx->expert_loc[layer][e][proj] =
                     sc_make_slice_loc(foff, slice_bytes, shard_id, (uint8_t)t->ggml_type);
@@ -549,6 +569,19 @@ int sc_gguf_load(
     if (rc != 0) {
         free(idx);
         return rc;
+    }
+
+    for (uint32_t i = 0; i < idx->n_tensors; ++i) {
+        uint32_t layer = 0;
+        if (parse_router_name(idx->tensors[i].name, &layer)) {
+            uint32_t le = idx->layer_n_experts[layer] ? idx->layer_n_experts[layer] : idx->hp.n_experts;
+            if (le > 0U && (idx->tensors[i].n_dims < 2U || idx->tensors[i].dims[1] != le)) {
+                set_err(err_buf, err_cap, "router '%s' rows (%llu) != layer experts (%u)",
+                        idx->tensors[i].name, (unsigned long long)idx->tensors[i].dims[1], le);
+                free(idx);
+                return -16;
+            }
+        }
     }
 
     *out_idx = idx;

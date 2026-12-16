@@ -1042,7 +1042,7 @@ static bool run_moe_layer(
     float                *exp_o    /* [n_embd] */
 ) {
     const uint32_t n_embd = ctx->hp.hidden_size;
-    const uint32_t n_exp  = ctx->hp.n_experts;
+    const uint32_t n_exp  = (L->ffn_gate_inp.ne1 > 0U) ? L->ffn_gate_inp.ne1 : ctx->hp.n_experts;
     const uint32_t n_used = ctx->hp.n_experts_used;
     const uint32_t ff_exp = ctx->hp.moe_ff_dim;
 

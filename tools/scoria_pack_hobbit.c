@@ -199,8 +199,9 @@ int main(int argc, char **argv) {
     QueryPerformanceCounter(&t0);
 
     for (uint32_t il = 0U; il < n_layers; ++il) {
-        for (uint32_t e0 = 0U; e0 < n_experts; e0 += PACK_BATCH) {
-            uint32_t cnt = n_experts - e0;
+        const uint32_t l_nexp = (idx->layer_n_experts[il] > 0U) ? idx->layer_n_experts[il] : n_experts;
+        for (uint32_t e0 = 0U; e0 < l_nexp; e0 += PACK_BATCH) {
+            uint32_t cnt = l_nexp - e0;
             if (cnt > PACK_BATCH) cnt = PACK_BATCH;
 
             bool pr_contig[3] = { false, false, false };

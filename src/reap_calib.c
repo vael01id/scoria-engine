@@ -116,3 +116,73 @@ void sc_reap_calib_summarize(const sc_reap_calib_file_t *cf, FILE *fp) {
             dead, total, total > 0U ? (100.0 * (double)dead / (double)total) : 0.0,
             s_min, mean, s_max);
 }
+
+typedef struct {
+    uint32_t eid;
+    uint64_t count;
+    double   score;
+    double   tie;
+} sc_reap_rank_item_t;
+
+static int cmp_reap_rank_desc(const void *pa, const void *pb) {
+    const sc_reap_rank_item_t *a = (const sc_reap_rank_item_t *)pa;
+    const sc_reap_rank_item_t *b = (const sc_reap_rank_item_t *)pb;
+    int a_act = (a->count > 0ULL) ? 1 : 0;
+    int b_act = (b->count > 0ULL) ? 1 : 0;
+    if (a_act != b_act) return (a_act > b_act) ? -1 : 1;
+    if (a_act) {
+        if (a->score != b->score) return (a->score > b->score) ? -1 : 1;
+        if (a->count != b->count) return (a->count > b->count) ? -1 : 1;
+    }
+    if (a->tie != b->tie) return (a->tie > b->tie) ? -1 : 1;
+    return (a->eid < b->eid) ? -1 : (a->eid > b->eid ? 1 : 0);
+}
+
+static int cmp_u32_asc(const void *pa, const void *pb) {
+    uint32_t a = *(const uint32_t *)pa;
+    uint32_t b = *(const uint32_t *)pb;
+    return (a < b) ? -1 : (a > b ? 1 : 0);
+}
+
+int sc_reap_select_kept_experts(
+    const sc_reap_calib_file_t *cf,
+    uint32_t                    layer,
+    uint32_t                    orig_n,
+    uint32_t                    keep_n,
+    const double               *tie_scores,
+    uint32_t                   *out_kept_ids,
+    sc_reap_layer_summary_t    *out_summary
+) {
+    if (!cf || !reap_calib_valid(cf) || !out_kept_ids) return -1;
+    if (layer >= cf->n_layers || orig_n == 0U || orig_n > SC_N_EXPERTS || orig_n > cf->n_experts) return -2;
+    if (keep_n == 0U || keep_n > orig_n) return -3;
+
+    sc_reap_rank_item_t items[SC_N_EXPERTS];
+    uint32_t active = 0U, dead = 0U;
+    for (uint32_t e = 0U; e < orig_n; ++e) {
+        const sc_reap_expert_stat_t *st = &cf->stats[layer][e];
+        items[e].eid   = e;
+        items[e].count = st->count;
+        items[e].score = sc_reap_score(st);
+        items[e].tie   = (tie_scores && isfinite(tie_scores[e])) ? tie_scores[e] : 0.0;
+        if (st->count > 0ULL) active++;
+        else                  dead++;
+    }
+
+    qsort(items, orig_n, sizeof(items[0]), cmp_reap_rank_desc);
+    for (uint32_t k = 0U; k < keep_n; ++k) {
+        out_kept_ids[k] = items[k].eid;
+    }
+    qsort(out_kept_ids, keep_n, sizeof(uint32_t), cmp_u32_asc);
+
+    if (out_summary) {
+        memset(out_summary, 0, sizeof(*out_summary));
+        out_summary->orig_n           = orig_n;
+        out_summary->keep_n           = keep_n;
+        out_summary->active_count     = active;
+        out_summary->dead_count       = dead;
+        out_summary->min_kept_score   = items[keep_n - 1U].score;
+        out_summary->max_pruned_score = (keep_n < orig_n) ? items[keep_n].score : 0.0;
+    }
+    return 0;
+}

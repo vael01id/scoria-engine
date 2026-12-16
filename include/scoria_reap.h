@@ -57,9 +57,28 @@ void sc_reap_calib_init(
     uint32_t              top_k
 );
 
+typedef struct {
+    uint32_t orig_n;
+    uint32_t keep_n;
+    uint32_t active_count;
+    uint32_t dead_count;
+    double   min_kept_score;
+    double   max_pruned_score;
+} sc_reap_layer_summary_t;
+
 int sc_reap_calib_load(const char *path, sc_reap_calib_file_t *out);
 int sc_reap_calib_save_merge(const sc_reap_calib_file_t *cur, const char *path);
 void sc_reap_calib_summarize(const sc_reap_calib_file_t *cf, FILE *fp);
+
+int sc_reap_select_kept_experts(
+    const sc_reap_calib_file_t *cf,
+    uint32_t                    layer,
+    uint32_t                    orig_n,
+    uint32_t                    keep_n,
+    const double               *tie_scores,
+    uint32_t                   *out_kept_ids,
+    sc_reap_layer_summary_t    *out_summary
+);
 
 #ifdef __cplusplus
 }
