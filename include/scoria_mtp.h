@@ -63,6 +63,7 @@ typedef struct sc_spec_backend {
     /* Optional zero-copy GPU greedy callbacks (NULL = fallback to CPU logits/argmax) */
     int (*forward_batch_greedy)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_argmax_ids);
     int (*mtp_step_greedy)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t *out_argmax_id);
+    int (*forward_batch_greedy_regret)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_argmax_ids, float *out_regrets);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -70,8 +71,12 @@ typedef struct {
     uint32_t pld_max_k;            /* PLD draft depth: 0 = inherit max_draft_k (or 3 when PLD enabled) */
     bool     adaptive_k;           /* dynamically adjust K in [1..max_draft_k] via EMA accept rate */
     bool     enable_prompt_lookup; /* Phase 6: 0-cost O(1) N-gram context draft before MTP */
+    bool     enable_suffix_tree;   /* P4-4: SuffixDecoding multi-branch CPU suffix tree for PLD */
     uint32_t pld_window;           /* recent history window for PLD (0 -> default 4096) */
     float    ema_alpha;            /* EMA smoothing factor for adaptive_k (0 -> default 0.2f) */
+    float    asd_regret_thresh;    /* P4-4 opt-in ASD regret gate (<= 0.0f: 100% lossless default) */
+    uint32_t n_asd_protected;      /* count of protected stop/EOS tokens in asd_protected (0..2) */
+    int32_t  asd_protected[2];     /* tokens that ASD must never relax (e.g. EOS, <|im_end|>) */
     uint64_t rng_seed;             /* deterministic PRNG seed for stochastic sampling (0 -> default) */
 } sc_spec_config_t;
 
@@ -98,6 +103,7 @@ typedef struct {
     uint64_t mtp_accepted;
     uint64_t pld_drafted;
     uint64_t pld_accepted;
+    uint64_t asd_accepted;
     uint32_t current_k;
     float    ema_accept_rate;
     double   mtp_accept_rate;

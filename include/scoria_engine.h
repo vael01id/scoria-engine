@@ -153,6 +153,15 @@ int sc_engine_forward_greedy_top3(
     int32_t       *out_top3_ids /* [n_tokens * 3] */
 );
 
+/* Zero-copy GPU greedy forward + per-draft logit regret (z_top1 - z_draft) for P4-4 ASD */
+int sc_engine_forward_greedy_regret(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    int32_t       *out_argmax_ids,
+    float         *out_regrets /* [n_tokens - 1]: max(0, logit_top1 - logit_draft) */
+);
+
 int sc_engine_mtp_step_greedy(
     sc_engine_t *eng,
     int32_t      token,

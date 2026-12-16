@@ -46,6 +46,10 @@ static int vk_fb_greedy(void *ctx, const int32_t *toks, uint32_t n, int32_t *out
     return sc_engine_forward_greedy((sc_engine_t *)ctx, toks, n, out_ids);
 }
 
+static int vk_fb_greedy_regret(void *ctx, const int32_t *toks, uint32_t n, int32_t *out_ids, float *out_regrets) {
+    return sc_engine_forward_greedy_regret((sc_engine_t *)ctx, toks, n, out_ids, out_regrets);
+}
+
 static int vk_mtp_greedy(void *ctx, int32_t tok, uint32_t step_idx, uint32_t h_sel, int32_t *out_id) {
     return sc_engine_mtp_step_greedy((sc_engine_t *)ctx, tok, step_idx, h_sel, out_id);
 }
@@ -281,7 +285,9 @@ static void print_usage(void) {
         "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
         "  --adaptive-k             Adaptive MTP K via EMA acceptance rate\n"
         "  --prompt-lookup          Phase 6 0-cost N-gram prompt lookup drafting\n"
+        "  --suffix-tree            P4-4 opt-in SuffixDecoding multi-branch CPU suffix tree\n"
         "  --pld-max-k <k>          Max PLD draft depth 1..11 (default 3)\n"
+        "  --asd-regret <f>         P4-4 opt-in ASD regret threshold (0.0 = 100%% lossless)\n"
         "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
         "  --temp <f> --top-k <k> --top-p <p> --seed <u>\n"
@@ -363,9 +369,14 @@ int main(int argc, char **argv) {
             scfg.adaptive_k = true;
         } else if (strcmp(argv[i], "--prompt-lookup") == 0) {
             scfg.enable_prompt_lookup = true;
+        } else if (strcmp(argv[i], "--suffix-tree") == 0) {
+            scfg.enable_prompt_lookup = true;
+            scfg.enable_suffix_tree   = true;
         } else if (strcmp(argv[i], "--pld-max-k") == 0 && i + 1 < argc) {
             scfg.pld_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
             if (scfg.pld_max_k > SC_SPEC_MAX_K) scfg.pld_max_k = SC_SPEC_MAX_K;
+        } else if (strcmp(argv[i], "--asd-regret") == 0 && i + 1 < argc) {
+            scfg.asd_regret_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--prefetch-markov") == 0) {
             ecfg.prefetch_markov = true;
         } else if (strcmp(argv[i], "--prune-miss-thresh") == 0 && i + 1 < argc) {
@@ -462,6 +473,11 @@ int main(int argc, char **argv) {
     app.logits_buf = (float *)malloc((size_t)hp->vocab_size * sizeof(float));
     app.h_buf      = (float *)malloc((size_t)hp->hc_count * hp->hidden_size * sizeof(float));
 
+    if (app.eos_id >= 0) scfg.asd_protected[scfg.n_asd_protected++] = app.eos_id;
+    if (app.im_end_id >= 0 && app.im_end_id != app.eos_id) {
+        scfg.asd_protected[scfg.n_asd_protected++] = app.im_end_id;
+    }
+
     sc_spec_backend_t sb = {
         .ctx                  = app.eng,
         .vocab_size           = hp->vocab_size,
@@ -472,8 +488,9 @@ int main(int argc, char **argv) {
         .state_capture        = NULL,
         .state_restore        = vk_restore_pre,
         .state_truncate       = vk_trunc,
-        .forward_batch_greedy = vk_fb_greedy,
-        .mtp_step_greedy      = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy : NULL
+        .forward_batch_greedy        = vk_fb_greedy,
+        .mtp_step_greedy             = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy : NULL,
+        .forward_batch_greedy_regret = vk_fb_greedy_regret
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");
@@ -675,8 +692,9 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
 
-        fprintf(stderr, "[scoria] prompt=%d tok, max_gen=%d, mtp_k=%u, pld=%d, markov=%d\n",
+        fprintf(stderr, "[scoria] prompt=%d tok, max_gen=%d, mtp_k=%u, pld=%d, stree=%d, asd=%.2f, markov=%d\n",
                 n_ids, max_tok, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0,
+                scfg.enable_suffix_tree ? 1 : 0, scfg.asd_regret_thresh,
                 ecfg.prefetch_markov ? 1 : 0);
         int rc = run_generation(&app, pids, (size_t)n_ids, max_tok, &sp,
                                 0U, NULL, cli_emit_stdout, &app, NULL, NULL);
@@ -689,12 +707,13 @@ int main(int argc, char **argv) {
             sc_spec_stats_t ss;
             sc_spec_get_stats(app.spec, &ss);
             fprintf(stderr,
-                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu)\n",
+                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu) | ASD=%llu\n",
                     (unsigned long long)ss.total_steps, (unsigned long long)ss.total_emitted,
                     ss.avg_tokens_per_step, ss.mtp_accept_rate * 100.0,
                     (unsigned long long)ss.mtp_accepted, (unsigned long long)ss.mtp_drafted,
                     ss.pld_accept_rate * 100.0,
-                    (unsigned long long)ss.pld_accepted, (unsigned long long)ss.pld_drafted);
+                    (unsigned long long)ss.pld_accepted, (unsigned long long)ss.pld_drafted,
+                    (unsigned long long)ss.asd_accepted);
         }
     }
 

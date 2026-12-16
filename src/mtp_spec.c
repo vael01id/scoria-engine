@@ -20,6 +20,39 @@ typedef struct {
 #define SC_PLD_FILE_MAGIC  0x444C5053U /* "SPLD" */
 #define SC_PLD_FILE_VER    1U
 
+#define SC_ST_MAX_DEPTH    12U
+#define SC_ST_MAX_CTX      8U
+#define SC_ST_MAX_NODES    131072U /* 131072 * 24 B = 3.0 MiB (lazy when enable_suffix_tree) */
+#define SC_ST_ROOT_HT_BITS 13U
+#define SC_ST_ROOT_HT_SIZE (1U << SC_ST_ROOT_HT_BITS) /* 8192 * 4 B = 32 KB */
+#define SC_ST_ROOT_HT_MASK (SC_ST_ROOT_HT_SIZE - 1U)
+#define SC_ST_MAX_FANOUT   16U
+#define SC_ST_TOP_B        3U
+#define SC_ST_DFS_BUDGET   128U
+
+typedef struct {
+    int32_t  tok;
+    uint32_t count;
+    uint32_t last_end;
+    uint32_t prev_end;
+    uint32_t first_child;
+    uint32_t next_sibling;
+} sc_st_node_t;
+
+typedef struct {
+    sc_st_node_t *nodes;
+    uint32_t      n_nodes;
+    uint32_t     *root_ht;
+    uint32_t      active[SC_ST_MAX_DEPTH + 1U];
+} sc_suffix_tree_t;
+
+typedef struct {
+    int32_t tokens[SC_SPEC_MAX_K];
+    uint8_t len;
+    float   exp_accept;
+    uint32_t last_end;
+} sc_st_path_t;
+
 typedef struct {
     uint64_t key;                 /* 64-bit hash of exact 3- or 4-gram (0 = empty) */
     int32_t  next[SC_MTP_MAX_K];  /* up to 5 continuation tokens */
@@ -54,6 +87,7 @@ struct sc_spec_ctx {
     uint32_t  pld_h3[SC_PLD_HT_SIZE];
     uint32_t  pld_h4[SC_PLD_HT_SIZE];
     sc_pld_corpus_entry_t *pld_corpus; /* optional 65536-entry persistent cross-session table */
+    sc_suffix_tree_t      *suffix_tree; /* optional SuffixDecoding CPU suffix tree */
 
     /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
     float    *last_h;
@@ -79,6 +113,7 @@ struct sc_spec_ctx {
     uint64_t mtp_accepted;
     uint64_t pld_drafted;
     uint64_t pld_accepted;
+    uint64_t asd_accepted;
 };
 
 /* ---- Deterministic xorshift64* PRNG ---- */
@@ -203,6 +238,255 @@ static inline void pld_corpus_index_at(sc_spec_ctx_t *ctx, size_t idx) {
     }
 }
 
+static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft, bool high_conf_only);
+
+static inline uint32_t st_tok_hash(int32_t tok) {
+    uint32_t x = (uint32_t)tok * 2654435761U;
+    return (x ^ (x >> 16)) & SC_ST_ROOT_HT_MASK;
+}
+
+static int st_ensure(sc_spec_ctx_t *ctx) {
+    if (ctx->suffix_tree) return 0;
+    sc_suffix_tree_t *st = (sc_suffix_tree_t *)calloc(1U, sizeof(sc_suffix_tree_t));
+    if (!st) return -1;
+    st->nodes   = (sc_st_node_t *)calloc(SC_ST_MAX_NODES, sizeof(sc_st_node_t));
+    st->root_ht = (uint32_t *)calloc(SC_ST_ROOT_HT_SIZE, sizeof(uint32_t));
+    if (!st->nodes || !st->root_ht) {
+        free(st->nodes);
+        free(st->root_ht);
+        free(st);
+        return -1;
+    }
+    st->n_nodes = 1U; /* node 0 = root */
+    ctx->suffix_tree = st;
+    return 0;
+}
+
+static void st_reset(sc_suffix_tree_t *st) {
+    if (!st) return;
+    memset(st->nodes, 0, sizeof(sc_st_node_t));
+    memset(st->root_ht, 0, SC_ST_ROOT_HT_SIZE * sizeof(uint32_t));
+    memset(st->active, 0, sizeof(st->active));
+    st->n_nodes = 1U;
+}
+
+static void st_free(sc_suffix_tree_t *st) {
+    if (!st) return;
+    free(st->nodes);
+    free(st->root_ht);
+    free(st);
+}
+
+static uint32_t st_find_child_readonly(const sc_suffix_tree_t *st, uint32_t parent, int32_t tok) {
+    if (parent == 0U) {
+        uint32_t h = st_tok_hash(tok);
+        for (uint32_t p = 0U; p < 32U; ++p) {
+            uint32_t c = st->root_ht[(h + p) & SC_ST_ROOT_HT_MASK];
+            if (c == 0U) return 0U;
+            if (st->nodes[c].tok == tok) return c;
+        }
+        return 0U;
+    }
+    for (uint32_t c = st->nodes[parent].first_child; c != 0U; c = st->nodes[c].next_sibling) {
+        if (st->nodes[c].tok == tok) return c;
+    }
+    return 0U;
+}
+
+static uint32_t st_find_or_add_child(sc_suffix_tree_t *st, uint32_t parent, int32_t tok) {
+    if (parent == 0U) {
+        uint32_t h = st_tok_hash(tok);
+        for (uint32_t p = 0U; p < 32U; ++p) {
+            uint32_t slot = (h + p) & SC_ST_ROOT_HT_MASK;
+            uint32_t c = st->root_ht[slot];
+            if (c == 0U) {
+                if (st->n_nodes >= SC_ST_MAX_NODES) return 0U;
+                c = st->n_nodes++;
+                st->nodes[c] = (sc_st_node_t){
+                    .tok = tok, .count = 0U, .last_end = UINT32_MAX,
+                    .prev_end = UINT32_MAX, .first_child = 0U, .next_sibling = 0U
+                };
+                st->root_ht[slot] = c;
+                return c;
+            }
+            if (st->nodes[c].tok == tok) return c;
+        }
+        return 0U;
+    }
+    uint32_t n_sib = 0U;
+    for (uint32_t c = st->nodes[parent].first_child; c != 0U; c = st->nodes[c].next_sibling) {
+        if (st->nodes[c].tok == tok) return c;
+        n_sib++;
+    }
+    if (n_sib >= SC_ST_MAX_FANOUT || st->n_nodes >= SC_ST_MAX_NODES) return 0U;
+    uint32_t c = st->n_nodes++;
+    st->nodes[c] = (sc_st_node_t){
+        .tok = tok, .count = 0U, .last_end = UINT32_MAX,
+        .prev_end = UINT32_MAX, .first_child = 0U,
+        .next_sibling = st->nodes[parent].first_child
+    };
+    st->nodes[parent].first_child = c;
+    return c;
+}
+
+static inline void st_push(sc_suffix_tree_t *st, const int32_t *hist, size_t idx) {
+    if (!st) return;
+    const int32_t tok = hist[idx];
+    st->active[0] = 0U;
+    for (uint32_t d = SC_ST_MAX_DEPTH; d-- > 0U; ) {
+        uint32_t parent = st->active[d];
+        if (d > 0U && parent == 0U) {
+            st->active[d + 1U] = 0U;
+            continue;
+        }
+        uint32_t c = st_find_or_add_child(st, parent, tok);
+        if (c != 0U) {
+            st->nodes[c].count++;
+            if (st->nodes[c].last_end != (uint32_t)idx) {
+                st->nodes[c].prev_end = st->nodes[c].last_end;
+                st->nodes[c].last_end = (uint32_t)idx;
+            }
+        }
+        st->active[d + 1U] = c;
+    }
+}
+
+static void st_dfs_best(
+    const sc_suffix_tree_t *st,
+    const int32_t          *hist,
+    size_t                  hl,
+    size_t                  min_start,
+    uint32_t                node,
+    uint32_t                depth,
+    uint32_t                max_k,
+    float                   path_prob,
+    float                   cur_score,
+    bool                    high_conf_only,
+    uint32_t               *budget,
+    int32_t                 cur_path[SC_SPEC_MAX_K],
+    sc_st_path_t           *best
+) {
+    if (depth > 0U && (cur_score > best->exp_accept ||
+        (cur_score == best->exp_accept && depth > best->len))) {
+        best->len        = (uint8_t)depth;
+        best->exp_accept = cur_score;
+        best->last_end   = st->nodes[node].last_end;
+        memcpy(best->tokens, cur_path, (size_t)depth * sizeof(int32_t));
+    }
+    if (depth >= max_k || *budget == 0U) return;
+    (*budget)--;
+
+    uint32_t cands[SC_ST_TOP_B];
+    uint32_t cand_cnt[SC_ST_TOP_B];
+    uint32_t n_cand = 0U;
+    uint32_t tot_cnt = 0U;
+
+    for (uint32_t c = st->nodes[node].first_child; c != 0U; c = st->nodes[c].next_sibling) {
+        if ((size_t)st->nodes[c].last_end < min_start) continue;
+        uint32_t cnt = st->nodes[c].count;
+        tot_cnt += cnt;
+        uint32_t ins = n_cand;
+        while (ins > 0U && (cnt > cand_cnt[ins - 1U] ||
+               (cnt == cand_cnt[ins - 1U] && st->nodes[c].last_end > st->nodes[cands[ins - 1U]].last_end))) {
+            if (ins < SC_ST_TOP_B) {
+                cands[ins]    = cands[ins - 1U];
+                cand_cnt[ins] = cand_cnt[ins - 1U];
+            }
+            ins--;
+        }
+        if (ins < SC_ST_TOP_B) {
+            cands[ins]    = c;
+            cand_cnt[ins] = cnt;
+            if (n_cand < SC_ST_TOP_B) n_cand++;
+        }
+    }
+
+    if (tot_cnt == 0U) {
+        /* Leaf past SC_ST_MAX_DEPTH: continue along matching history slice if prior occurrence exists */
+        uint32_t ref_end = (st->nodes[node].last_end < (uint32_t)(hl - 1U))
+                         ? st->nodes[node].last_end : st->nodes[node].prev_end;
+        if (ref_end != UINT32_MAX && (size_t)ref_end >= min_start && (size_t)ref_end + 1U < hl) {
+            uint32_t d = depth;
+            float    s = cur_score;
+            size_t   p = (size_t)ref_end + 1U;
+            while (d < max_k && p < hl) {
+                cur_path[d++] = hist[p++];
+                s += path_prob;
+            }
+            if (d > depth && s > best->exp_accept) {
+                best->len        = (uint8_t)d;
+                best->exp_accept = s;
+                best->last_end   = (uint32_t)(p - 1U);
+                memcpy(best->tokens, cur_path, (size_t)d * sizeof(int32_t));
+            }
+        }
+        return;
+    }
+
+    const float min_prob = high_conf_only ? 0.25f : 0.08f;
+    for (uint32_t i = 0U; i < n_cand; ++i) {
+        uint32_t c = cands[i];
+        float p_edge   = (float)cand_cnt[i] / (float)tot_cnt;
+        float new_prob = path_prob * p_edge;
+        if (depth > 0U && new_prob < min_prob) continue;
+        cur_path[depth] = st->nodes[c].tok;
+        st_dfs_best(st, hist, hl, min_start, c, depth + 1U, max_k, new_prob,
+                    cur_score + new_prob, high_conf_only, budget, cur_path, best);
+    }
+}
+
+static uint32_t st_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft, bool high_conf_only) {
+    const sc_suffix_tree_t *st = ctx->suffix_tree;
+    const size_t hl = ctx->hist_len;
+    if (!st || !ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
+    if (max_k > SC_SPEC_MAX_K) max_k = SC_SPEC_MAX_K;
+    const int32_t *h = ctx->hist;
+    const size_t min_start = (ctx->cfg.pld_window > 0U && hl > (size_t)ctx->cfg.pld_window)
+                           ? (hl - (size_t)ctx->cfg.pld_window) : 0U;
+
+    uint32_t n_max = ((hl - 1U) < (size_t)SC_ST_MAX_CTX) ? (uint32_t)(hl - 1U) : SC_ST_MAX_CTX;
+    uint32_t n_min = (high_conf_only && hl > 16U) ? 3U : 2U;
+    if (n_min > n_max) return 0U;
+
+    for (uint32_t n = n_max; n >= n_min; --n) {
+        uint32_t u = (n <= SC_ST_MAX_DEPTH) ? st->active[n] : 0U;
+        if (u == 0U) {
+            u = 0U;
+            for (uint32_t j = 0U; j < n; ++j) {
+                u = st_find_child_readonly(st, u, h[hl - (size_t)n + (size_t)j]);
+                if (u == 0U) break;
+            }
+        }
+        if (u == 0U || st->nodes[u].count < 2U || st->nodes[u].prev_end == UINT32_MAX) continue;
+        if ((size_t)st->nodes[u].prev_end < min_start) continue;
+
+        /* Bypass noisy low-frequency 3-grams / 2-grams when MTP blk.40 is active */
+        if (high_conf_only && n <= 3U) {
+            uint32_t tot_c = 0U, best_c = 0U;
+            for (uint32_t c = st->nodes[u].first_child; c != 0U; c = st->nodes[c].next_sibling) {
+                if ((size_t)st->nodes[c].last_end < min_start) continue;
+                tot_c += st->nodes[c].count;
+                if (st->nodes[c].count > best_c) best_c = st->nodes[c].count;
+            }
+            if (tot_c == 0U || best_c < 2U || ((float)best_c / (float)tot_c) < 0.70f) continue;
+        }
+
+        int32_t cur_path[SC_SPEC_MAX_K];
+        sc_st_path_t best;
+        memset(&best, 0, sizeof(best));
+        uint32_t budget = SC_ST_DFS_BUDGET;
+        st_dfs_best(st, h, hl, min_start, u, 0U, max_k, 1.0f, 0.0f, high_conf_only, &budget, cur_path, &best);
+        if (best.len > 0U) {
+            for (uint32_t j = 0U; j < (uint32_t)best.len; ++j) out_draft[j] = best.tokens[j];
+            return (uint32_t)best.len;
+        }
+    }
+    if (ctx->pld_corpus) {
+        return pld_corpus_lookup(ctx, max_k, out_draft, high_conf_only);
+    }
+    return 0U;
+}
+
 static inline void pld_index_at(sc_spec_ctx_t *ctx, size_t idx) {
     const int32_t *h = ctx->hist;
     if (idx >= 3U) {
@@ -213,6 +497,7 @@ static inline void pld_index_at(sc_spec_ctx_t *ctx, size_t idx) {
         size_t s4 = idx - 4U;
         ctx->pld_h4[pld_hash4(h[s4], h[s4 + 1U], h[s4 + 2U], h[s4 + 3U])] = (uint32_t)(s4 + 1U);
     }
+    if (ctx->suffix_tree) st_push(ctx->suffix_tree, h, idx);
     if (ctx->pld_corpus) pld_corpus_index_at(ctx, idx);
 }
 
@@ -222,6 +507,8 @@ static int hist_push(sc_spec_ctx_t *ctx, int32_t tok) {
     ctx->hist[idx] = tok;
     if (ctx->cfg.enable_prompt_lookup) {
         pld_index_at(ctx, idx);
+    } else if (ctx->suffix_tree) {
+        st_push(ctx->suffix_tree, ctx->hist, idx);
     } else if (ctx->pld_corpus) {
         pld_corpus_index_at(ctx, idx);
     }
@@ -528,6 +815,14 @@ int sc_spec_create(
         }
     }
 
+    if (ctx->cfg.enable_suffix_tree) {
+        ctx->cfg.enable_prompt_lookup = true;
+        if (st_ensure(ctx) != 0) {
+            sc_spec_free(ctx);
+            return -2;
+        }
+    }
+
     *out_ctx = ctx;
     return 0;
 }
@@ -536,6 +831,7 @@ void sc_spec_free(sc_spec_ctx_t *ctx) {
     if (!ctx) return;
     free(ctx->hist);
     free(ctx->pld_corpus);
+    st_free(ctx->suffix_tree);
     free(ctx->last_h);
     free(ctx->h_all);
     free(ctx->h_mtp[0]);
@@ -559,6 +855,7 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->mtp_accepted   = 0ULL;
     ctx->pld_drafted    = 0ULL;
     ctx->pld_accepted   = 0ULL;
+    ctx->asd_accepted   = 0ULL;
     ctx->ema_accept     = 0.6f;
     ctx->pld_ema        = 0.7f;
     ctx->pld_cooldown   = 0U;
@@ -585,12 +882,16 @@ int sc_spec_reset(
         memset(ctx->pld_h3, 0, sizeof(ctx->pld_h3));
         memset(ctx->pld_h4, 0, sizeof(ctx->pld_h4));
     }
+    if (ctx->suffix_tree) st_reset(ctx->suffix_tree);
     if (prompt_tokens && n_prompt > 0U) {
         if (hist_reserve(ctx, n_prompt) != 0) return -2;
         memcpy(ctx->hist, prompt_tokens, n_prompt * sizeof(int32_t));
         ctx->hist_len = n_prompt;
         if (ctx->cfg.enable_prompt_lookup) {
-            for (size_t i = 3U; i < n_prompt; ++i) pld_index_at(ctx, i);
+            for (size_t i = 0U; i < n_prompt; ++i) {
+                if (i >= 3U) pld_index_at(ctx, i);
+                else if (ctx->suffix_tree) st_push(ctx->suffix_tree, ctx->hist, i);
+            }
         } else if (ctx->pld_corpus) {
             for (size_t i = 3U; i < n_prompt; ++i) pld_corpus_index_at(ctx, i);
         }
@@ -618,6 +919,7 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
     out_stats->mtp_accepted   = ctx->mtp_accepted;
     out_stats->pld_drafted    = ctx->pld_drafted;
     out_stats->pld_accepted   = ctx->pld_accepted;
+    out_stats->asd_accepted   = ctx->asd_accepted;
     out_stats->current_k      = ctx->cur_k;
     out_stats->ema_accept_rate = ctx->ema_accept;
     out_stats->mtp_accept_rate = ctx->mtp_drafted
@@ -695,6 +997,43 @@ uint32_t sc_spec_prompt_lookup(
     return 0U;
 }
 
+static inline bool is_asd_protected(const sc_spec_ctx_t *ctx, int32_t tok) {
+    for (uint32_t p = 0U; p < ctx->cfg.n_asd_protected && p < 2U; ++p) {
+        if (ctx->cfg.asd_protected[p] == tok) return true;
+    }
+    return false;
+}
+
+static bool try_asd_stochastic(
+    const sc_spec_ctx_t *ctx,
+    int32_t              d,
+    double               p_d,
+    float                asd_thresh,
+    float               *cum_regret
+) {
+    if (asd_thresh <= 0.0f || d < 0 || (uint32_t)d >= ctx->be.vocab_size ||
+        p_d <= 0.0 || is_asd_protected(ctx, d)) {
+        return false;
+    }
+    double max_p = 0.0;
+    int32_t top_id = 0;
+    const uint32_t V = ctx->be.vocab_size;
+    for (uint32_t v = 0U; v < V; ++v) {
+        double pv = (double)ctx->target_probs[v];
+        if (pv > max_p) {
+            max_p  = pv;
+            top_id = (int32_t)v;
+        }
+    }
+    if (is_asd_protected(ctx, top_id)) return false;
+    float regret = (max_p > p_d) ? (float)(log(max_p) - log(p_d)) : 0.0f;
+    if (regret <= asd_thresh && (*cum_regret + regret) <= asd_thresh) {
+        *cum_regret += regret;
+        return true;
+    }
+    return false;
+}
+
 int sc_spec_step(
     sc_spec_ctx_t                 *ctx,
     int32_t                        cur_tok,
@@ -704,8 +1043,10 @@ int sc_spec_step(
 ) {
     if (!ctx || !out_tokens) return -1;
 
-    const bool greedy = (!sp || sp->temperature <= 0.0f);
-    const uint32_t V  = ctx->be.vocab_size;
+    const bool  greedy     = (!sp || sp->temperature <= 0.0f);
+    const float asd_thresh = ctx->cfg.asd_regret_thresh;
+    const bool  use_asd    = (asd_thresh > 0.0f);
+    const uint32_t V       = ctx->be.vocab_size;
 
     if (!greedy && ensure_stochastic_bufs(ctx, false) != 0) return -2;
     if (hist_push(ctx, cur_tok) != 0) return -2;
@@ -719,7 +1060,8 @@ int sc_spec_step(
 
     /* Snapshot clean pre-step state before drafting/verifying whenever drafting is enabled */
     const uint32_t pld_k = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
-    const bool use_gpu_greedy = greedy && (ctx->be.forward_batch_greedy != NULL);
+    const bool use_gpu_greedy = greedy && (use_asd ? (ctx->be.forward_batch_greedy_regret != NULL)
+                                                   : (ctx->be.forward_batch_greedy != NULL));
     const bool has_mtp = (ctx->cur_k > 0U) &&
                          (use_gpu_greedy ? (ctx->be.mtp_step_greedy != NULL) : (ctx->be.mtp_step != NULL)) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
@@ -729,7 +1071,7 @@ int sc_spec_step(
         if (crc != 0) return crc;
     }
 
-    /* 1. Phase 6 O(1) Prompt-Lookup N-gram draft (0 GPU cost, adaptive 4-gram priority when MTP active) */
+    /* 1. Phase 6 / P4-4 SuffixDecoding Tree or O(1) Prompt-Lookup N-gram draft */
     uint32_t k_pld = 0U;
     if (pld_k > 0U && ctx->cfg.enable_prompt_lookup) {
         if (has_mtp && ctx->pld_cooldown > 0U) {
@@ -737,7 +1079,9 @@ int sc_spec_step(
         } else {
             uint32_t eff_pld_k = (has_mtp && ctx->cur_pld_k > 0U && ctx->cur_pld_k <= pld_k)
                                ? ctx->cur_pld_k : pld_k;
-            k_drafted = pld_lookup_fast(ctx, eff_pld_k, batch + 1U, has_mtp);
+            k_drafted = ctx->suffix_tree
+                      ? st_lookup(ctx, eff_pld_k, batch + 1U, has_mtp)
+                      : pld_lookup_fast(ctx, eff_pld_k, batch + 1U, has_mtp);
             k_pld     = k_drafted;
             if (k_drafted > 0U) {
                 draft_source = SC_DRAFT_PLD;
@@ -786,8 +1130,12 @@ int sc_spec_step(
     /* 3. Batched target verification: [cur_tok, draft_0, ..., draft_{k-1}] in ONE call */
     const uint32_t n_batch = 1U + k_drafted;
     int32_t greedy_ids[1U + SC_SPEC_MAX_K];
+    float   step_regrets[1U + SC_SPEC_MAX_K];
+    memset(step_regrets, 0, sizeof(step_regrets));
     if (use_gpu_greedy) {
-        int frc = ctx->be.forward_batch_greedy(ctx->be.ctx, batch, n_batch, greedy_ids);
+        int frc = use_asd
+                ? ctx->be.forward_batch_greedy_regret(ctx->be.ctx, batch, n_batch, greedy_ids, step_regrets)
+                : ctx->be.forward_batch_greedy(ctx->be.ctx, batch, n_batch, greedy_ids);
         if (frc != 0) return frc;
     } else {
         int frc = ctx->be.forward_batch(
@@ -798,17 +1146,39 @@ int sc_spec_step(
         if (frc != 0) return frc;
     }
 
-    /* 4. Exact lossless verification (greedy or stochastic rejection sampling) */
-    uint32_t accepted = 0U;
-    int32_t  next_tok = 0;
+    /* 4. Exact lossless verification (or opt-in ASD regret gate if asd_regret_thresh > 0) */
+    uint32_t accepted   = 0U;
+    uint64_t step_asd   = 0ULL;
+    float    cum_regret = 0.0f;
+    int32_t  next_tok   = 0;
 
     if (greedy) {
         for (uint32_t i = 0U; i < k_drafted; ++i) {
+            const int32_t d = batch[1U + i];
             int32_t t_tok = use_gpu_greedy
                           ? greedy_ids[i]
                           : argmax_logits(ctx->logits_all + (size_t)i * (size_t)V, V);
-            if (t_tok == batch[1U + i]) {
+            if (t_tok == d) {
                 out_tokens[accepted++] = t_tok;
+            } else if (use_asd && d >= 0 && (uint32_t)d < V &&
+                       !is_asd_protected(ctx, d) && !is_asd_protected(ctx, t_tok)) {
+                float regret = 1e30f;
+                if (use_gpu_greedy) {
+                    regret = step_regrets[i];
+                } else {
+                    const float *tl = ctx->logits_all + (size_t)i * (size_t)V;
+                    if (isfinite(tl[t_tok]) && isfinite(tl[d])) {
+                        regret = (tl[t_tok] > tl[d]) ? (tl[t_tok] - tl[d]) : 0.0f;
+                    }
+                }
+                if (regret <= asd_thresh && (cum_regret + regret) <= asd_thresh) {
+                    cum_regret += regret;
+                    out_tokens[accepted++] = d;
+                    step_asd++;
+                } else {
+                    next_tok = t_tok;
+                    goto verify_done;
+                }
             } else {
                 next_tok = t_tok;
                 goto verify_done;
@@ -823,15 +1193,18 @@ int sc_spec_step(
             const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
             if (logits_to_probs(ctx, t_logits, sp, ctx->target_probs) != 0) return -4;
 
-            const int32_t d   = batch[1U + i];
+            const int32_t d    = batch[1U + i];
             const bool    d_ok = (d >= 0) && ((uint32_t)d < V);
-            const double  p_d = d_ok ? (double)ctx->target_probs[d] : 0.0;
-            const double  u   = rng_uniform01(&ctx->rng);
+            const double  p_d  = d_ok ? (double)ctx->target_probs[d] : 0.0;
+            const double  u    = rng_uniform01(&ctx->rng);
 
             if (i < k_pld) {
-                /* Point-mass draft Q(d)=1: accept w.p. P(d); else residual P(x)/(1-P(d)) for x!=d */
+                /* Point-mass draft Q(d)=1: accept w.p. P(d); else ASD gate or residual P(x)/(1-P(d)) */
                 if (d_ok && u < p_d) {
                     out_tokens[accepted++] = d;
+                } else if (use_asd && try_asd_stochastic(ctx, d, p_d, asd_thresh, &cum_regret)) {
+                    out_tokens[accepted++] = d;
+                    step_asd++;
                 } else {
                     double sum_r = 0.0;
                     for (uint32_t v = 0U; v < V; ++v) {
@@ -851,11 +1224,14 @@ int sc_spec_step(
                     goto verify_done;
                 }
             } else {
-                /* General MTP draft Q: accept w.p. min(1, P(d)/Q(d)); else norm(max(0, P - Q)) */
+                /* General MTP draft Q: accept w.p. min(1, P(d)/Q(d)); else ASD gate or norm(max(0, P - Q)) */
                 const float *q_buf = ctx->draft_probs + (size_t)i * (size_t)V;
-                const double q_d   = (double)q_buf[d];
+                const double q_d   = d_ok ? (double)q_buf[d] : 0.0;
                 if (q_d > 0.0 && (u * q_d < p_d)) {
                     out_tokens[accepted++] = d;
+                } else if (use_asd && try_asd_stochastic(ctx, d, p_d, asd_thresh, &cum_regret)) {
+                    out_tokens[accepted++] = d;
+                    step_asd++;
                 } else {
                     double sum_r = 0.0;
                     for (uint32_t v = 0U; v < V; ++v) {
@@ -885,6 +1261,7 @@ int sc_spec_step(
     }
 
 verify_done:
+    ctx->asd_accepted += step_asd;
     out_tokens[accepted] = next_tok;
     const uint32_t n_emitted = accepted + 1U;
     const uint32_t new_pos   = pre_pos + n_emitted;

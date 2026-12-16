@@ -13,10 +13,11 @@ layout(push_constant) uniform Push {
     uint64_t a_bda;    /* m0: logits[M,vocab]   | m1: pval[M,256,3] | m2: emb[D] */
     uint64_t b_bda;    /* m0: pval[M,256,3]     | m1: pidx[M,256,3] | m2: h_in[hc*D] */
     uint64_t c_bda;    /* m0: pidx[M,256,3]     | m1: out_ids[M,3]  | m2: enorm[D] */
-    uint64_t d_bda;    /* m2: hnorm[hc*D] */
-    uint64_t e_bda;    /* m2: out_cat[hc, 2*D] */
+    uint64_t d_bda;    /* m1: optional logits_bda (for ASD)        | m2: hnorm[hc*D] */
+    uint64_t e_bda;    /* m1: optional out_vals[2*stride] (ASD)    | m2: out_cat[hc, 2*D] */
+    uint64_t f_bda;    /* m1: optional draft_ids[M] (ASD) */
     uint     vocab;    /* full vocab stride per M */
-    uint     r0_len;   /* m0: range0 [0..r0_len) | m2: D */
+    uint     r0_len;   /* m0: range0 [0..r0_len) | m1: ASD val stride | m2: D */
     uint     r1_start; /* m0: range1 start       | m2: hc */
     uint     r1_len;   /* m0: range1 len (0 or 40) */
     uint     mode;     /* 0, 1, or 2 */
@@ -139,6 +140,15 @@ void main() {
             I32Buf(pc.c_bda).d[o + 0u] = int(win.i0);
             I32Buf(pc.c_bda).d[o + 1u] = int(win.i1);
             I32Buf(pc.c_bda).d[o + 2u] = int(win.i2);
+            if (pc.e_bda != 0ul) {
+                F32Buf(pc.e_bda).d[m] = win.v0;
+                if (pc.d_bda != 0ul && pc.f_bda != 0ul) {
+                    int did = I32Buf(pc.f_bda).d[m];
+                    if (did >= 0 && uint(did) < pc.vocab) {
+                        F32Buf(pc.e_bda).d[pc.r0_len + m] = F32Buf(pc.d_bda).d[m * pc.vocab + uint(did)];
+                    }
+                }
+            }
         }
     }
 }

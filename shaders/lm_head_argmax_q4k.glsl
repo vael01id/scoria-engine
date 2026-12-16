@@ -23,12 +23,17 @@ layout(push_constant) uniform Push {
     uint64_t x_bda;    /* BlockQ8_1 [M, K/32] */
     uint64_t pval_bda; /* F32 [M, 256, 3] */
     uint64_t pidx_bda; /* U32 [M, 256, 3] */
+    uint64_t dval_bda; /* optional F32 [4] draft logit output (0 = skip) */
     uint     N;        /* full vocab_size (for SOA header offset) */
     uint     K;        /* hidden_size */
     uint     M;        /* 1..4 */
     uint     r0_len;   /* range 0: [0 .. r0_len) */
     uint     r1_start; /* range 1 start */
     uint     r1_len;   /* range 1 len (0 or 40) */
+    int      d0;       /* draft token IDs for m=0..3 (-1 = skip) */
+    int      d1;
+    int      d2;
+    int      d3;
 } pc;
 
 shared float s_v[4][16][3];
@@ -135,6 +140,12 @@ void main() {
         if (MAX_M > 3u && pc.M > 3u) {
             acc3 = subgroupAdd(acc3);
             sc_top3_insert(b3, acc3, row);
+        }
+        if (pc.dval_bda != 0ul) {
+            if (int(row) == pc.d0 && subgroupElect()) F32Buf(pc.dval_bda).d[0] = acc0;
+            if (MAX_M > 1u && pc.M > 1u && int(row) == pc.d1 && subgroupElect()) F32Buf(pc.dval_bda).d[1] = acc1;
+            if (MAX_M > 2u && pc.M > 2u && int(row) == pc.d2 && subgroupElect()) F32Buf(pc.dval_bda).d[2] = acc2;
+            if (MAX_M > 3u && pc.M > 3u && int(row) == pc.d3 && subgroupElect()) F32Buf(pc.dval_bda).d[3] = acc3;
         }
     }
 

@@ -1312,6 +1312,271 @@ static void test_unified_pld_mtp_fallback(void) {
     }
 }
 
+typedef struct {
+    int32_t logits_top[8];
+    int32_t draft_tok[8];
+    float   regrets[8];
+    uint32_t n_calls;
+} asd_mock_t;
+
+static int asd_mock_fwd_regret(
+    void          *ctx,
+    const int32_t *tokens,
+    uint32_t       n,
+    int32_t       *out_argmax_ids,
+    float         *out_regrets
+) {
+    (void)tokens;
+    asd_mock_t *am = (asd_mock_t *)ctx;
+    am->n_calls++;
+    for (uint32_t i = 0U; i < n; ++i) {
+        out_argmax_ids[i] = am->logits_top[i];
+        if (out_regrets && i + 1U < n) {
+            out_regrets[i] = am->regrets[i];
+        }
+    }
+    return 0;
+}
+
+static int asd_mock_fwd_greedy(
+    void          *ctx,
+    const int32_t *tokens,
+    uint32_t       n,
+    int32_t       *out_argmax_ids
+) {
+    return asd_mock_fwd_regret(ctx, tokens, n, out_argmax_ids, NULL);
+}
+
+static int asd_mock_fwd_logits(
+    void          *ctx,
+    const int32_t *tokens,
+    uint32_t       n,
+    float         *out_logits_all,
+    float         *out_h_all
+) {
+    (void)tokens;
+    (void)out_h_all;
+    asd_mock_t *am = (asd_mock_t *)ctx;
+    for (uint32_t i = 0U; i < n; ++i) {
+        float *dst = out_logits_all + (size_t)i * 8U;
+        for (uint32_t v = 0U; v < 8U; ++v) dst[v] = -10.0f;
+        dst[am->logits_top[i]] = 10.0f;
+        if (i + 1U < n && am->draft_tok[i] != am->logits_top[i]) {
+            dst[am->draft_tok[i]] = 10.0f - am->regrets[i];
+        }
+    }
+    return 0;
+}
+
+static int asd_mock_mtp_greedy(
+    void     *ctx,
+    int32_t   token,
+    uint32_t  step_idx,
+    uint32_t  h_select_idx,
+    int32_t  *out_argmax_id
+) {
+    (void)token;
+    (void)h_select_idx;
+    asd_mock_t *am = (asd_mock_t *)ctx;
+    *out_argmax_id = am->draft_tok[step_idx];
+    return 0;
+}
+
+static int asd_mock_noop_trunc(void *ctx, uint32_t new_pos) {
+    (void)ctx; (void)new_pos; return 0;
+}
+
+static void test_p4_4_asd_and_suffix_tree(void) {
+    /* 1. SuffixDecoding CPU Suffix Tree: multi-branch DP beats recency-only 4-gram, longest match, 3-gram conf gate, 0.0 rollback */
+    {
+        /* History: [10,11,12,13] followed twice by [20,21,22,23] (expected=4*0.4=1.6),
+         * twice by [30,31]/[30,32] (branches), and ONCE at the very end by [99] (most recent!).
+         * Old pld_h4 returns [99]; SuffixDecoding DP picks [20,21,22,23]! */
+        const int32_t prompt[] = {
+            10, 11, 12, 13, 20, 21, 22, 23,
+            10, 11, 12, 13, 20, 21, 22, 23,
+            10, 11, 12, 13, 30, 31,
+            10, 11, 12, 13, 30, 32,
+            10, 11, 12, 13, 99,
+            10, 11, 12
+        };
+        const size_t n_prompt = sizeof(prompt) / sizeof(prompt[0]);
+
+        mock_model_t *m_spec = mock_create();
+        mock_model_t *m_gold = mock_create();
+        m_spec->use_replay_mode = true;
+        mock_reset(m_spec);
+        mock_reset(m_gold);
+
+        float log_g[MOCK_VOCAB];
+        for (size_t i = 0; i < n_prompt; ++i) {
+            mock_step_one(m_spec, prompt[i], NULL, NULL);
+            mock_step_one(m_gold, prompt[i], NULL, NULL);
+        }
+
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m_spec; be.vocab_size = MOCK_VOCAB; be.h_dim = 0U; be.snap = &snap;
+        be.forward_batch = mock_forward_batch; be.state_capture = mock_state_capture;
+        be.state_restore = mock_state_restore; be.state_truncate = mock_state_truncate;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 0U; cfg.pld_max_k = 4U;
+        cfg.enable_prompt_lookup = true; cfg.enable_suffix_tree = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p4-4 st create");
+        CHECK(sc_spec_reset(spec, prompt, n_prompt, (uint32_t)n_prompt, NULL) == 0, "p4-4 st reset");
+
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+        /* cur_tok = 13 completes [10,11,12,13] */
+        int n_em = sc_spec_step(spec, 13, &sp, out, &info);
+        CHECK(n_em >= 1 && info.draft_source == SC_DRAFT_PLD && info.k_drafted == 4U,
+              "p4-4 st expected k_drafted=4 from SuffixTree (src=%d k=%u)", (int)info.draft_source, info.k_drafted);
+
+        /* Verify 100% lossless greedy parity & 0.0 rollback diff against unspeculated golden model */
+        mock_step_one(m_gold, 13, log_g, NULL);
+        for (int j = 0; j < n_em; ++j) {
+            int32_t g_tok = sc_spec_sample_logits(spec, log_g, &sp);
+            CHECK(g_tok == out[j], "p4-4 st lossless mismatch at %d: %d != %d", j, out[j], g_tok);
+            if (j + 1 < n_em) mock_step_one(m_gold, out[j], log_g, NULL);
+        }
+        CHECK(state_max_diff(&m_spec->st, &m_gold->st) == 0.0f, "p4-4 st rollback diff != 0");
+        sc_spec_free(spec);
+        mock_destroy(m_spec);
+        mock_destroy(m_gold);
+
+        /* Also verify SuffixTree selects the exact [20,21,22,23] DP path over recency [99] */
+        asd_mock_t am;
+        memset(&am, 0, sizeof(am));
+        am.logits_top[0] = 20; am.logits_top[1] = 21; am.logits_top[2] = 22; am.logits_top[3] = 23;
+        sc_spec_backend_t abe;
+        memset(&abe, 0, sizeof(abe));
+        abe.ctx = &am; abe.vocab_size = 64U; abe.h_dim = 0U;
+        abe.forward_batch = mock_forward_batch; /* unused because greedy callback is provided */
+        abe.forward_batch_greedy = asd_mock_fwd_greedy;
+        abe.state_truncate = asd_mock_noop_trunc;
+        /* wait: forward_batch_greedy_regret isn't needed when asd_regret_thresh == 0 */
+        sc_spec_ctx_t *spec2 = NULL;
+        CHECK(sc_spec_create(&spec2, &abe, &cfg) == 0, "p4-4 st2 create");
+        CHECK(sc_spec_reset(spec2, prompt, n_prompt, (uint32_t)n_prompt, NULL) == 0, "p4-4 st2 reset");
+        am.logits_top[4] = 24;
+        n_em = sc_spec_step(spec2, 13, &sp, out, &info);
+        CHECK(n_em == 5 && out[0] == 20 && out[1] == 21 && out[2] == 22 && out[3] == 23 && out[4] == 24,
+              "p4-4 st expected DP path [20,21,22,23,24], got n_em=%d [%d,%d,%d,%d]",
+              n_em, out[0], out[1], out[2], out[3]);
+        sc_spec_free(spec2);
+    }
+
+    /* 2. SuffixTree with active MTP: 1-hit 3-gram bypassed, 2-hit deterministic 3-gram accepted */
+    {
+        int32_t prompt[24];
+        for (int i = 0; i < 24; ++i) prompt[i] = 100 + i;
+        prompt[2] = 7; prompt[3] = 8; prompt[4] = 9; prompt[5] = 42;
+        prompt[22] = 7; prompt[23] = 8; /* 1-hit 3-gram (7,8,9) -> bypass */
+        asd_mock_t am;
+        memset(&am, 0, sizeof(am));
+        am.draft_tok[0] = 55; am.logits_top[0] = 55; am.logits_top[1] = 56;
+        sc_spec_backend_t abe;
+        memset(&abe, 0, sizeof(abe));
+        abe.ctx = &am; abe.vocab_size = 200U; abe.h_dim = 0U;
+        abe.forward_batch = asd_mock_fwd_logits;
+        abe.forward_batch_greedy = asd_mock_fwd_greedy;
+        abe.mtp_step_greedy = asd_mock_mtp_greedy;
+        abe.state_truncate = asd_mock_noop_trunc;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 1U; cfg.pld_max_k = 3U; cfg.adaptive_k = false;
+        cfg.enable_prompt_lookup = true; cfg.enable_suffix_tree = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &abe, &cfg) == 0, "p4-4 st 3g create");
+        CHECK(sc_spec_reset(spec, prompt, 24U, 24U, NULL) == 0, "p4-4 st 3g reset");
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+        CHECK(sc_spec_step(spec, 9, &sp, out, &info) == 2 && info.draft_source == SC_DRAFT_MTP,
+              "p4-4 st expected 1-hit 3-gram bypass to MTP (src=%d)", (int)info.draft_source);
+
+        /* Now repeat (7,8,9)->42,43 twice -> deterministic 2-hit 3-gram should fire! */
+        prompt[5] = 42; prompt[6] = 43;
+        prompt[7] = 7;  prompt[8] = 8; prompt[9] = 9; prompt[10] = 42; prompt[11] = 43;
+        am.logits_top[0] = 42; am.logits_top[1] = 43; am.logits_top[2] = 44;
+        CHECK(sc_spec_reset(spec, prompt, 24U, 24U, NULL) == 0, "p4-4 st 3g2 reset");
+        int n_em = sc_spec_step(spec, 9, &sp, out, &info);
+        CHECK(n_em >= 2 && info.draft_source == SC_DRAFT_PLD && out[0] == 42 && out[1] == 43,
+              "p4-4 st expected 2-hit 3-gram PLD hit (src=%d out0=%d out1=%d)",
+              (int)info.draft_source, out[0], out[1]);
+        sc_spec_free(spec);
+    }
+
+    /* 3. ASD Relaxed Verification: regret gate, cumulative cap, protected stop token, GPU regret callback & CPU logits */
+    {
+        asd_mock_t am;
+        memset(&am, 0, sizeof(am));
+        am.draft_tok[0]  = 3; am.draft_tok[1]  = 4; am.draft_tok[2]  = 5;
+        am.logits_top[0] = 1; am.logits_top[1] = 2; am.logits_top[2] = 5; am.logits_top[3] = 6;
+        am.regrets[0]    = 0.30f; /* small regret -> pass under threshold 0.50 */
+        am.regrets[1]    = 0.35f; /* cum = 0.65 > 0.50 -> must stop here! */
+        am.regrets[2]    = 0.00f;
+
+        sc_spec_backend_t abe;
+        memset(&abe, 0, sizeof(abe));
+        abe.ctx = &am; abe.vocab_size = 8U; abe.h_dim = 0U;
+        abe.forward_batch = asd_mock_fwd_logits;
+        abe.forward_batch_greedy = asd_mock_fwd_greedy;
+        abe.forward_batch_greedy_regret = asd_mock_fwd_regret;
+        abe.mtp_step_greedy = asd_mock_mtp_greedy;
+        abe.state_truncate = asd_mock_noop_trunc;
+
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+
+        /* 3a. Default lossless (asd_regret_thresh = 0.0f): rejects draft[0]=3 and emits logits_top[0]=1 */
+        sc_spec_config_t cfg0 = sc_spec_default_config();
+        cfg0.max_draft_k = 3U; cfg0.adaptive_k = false; cfg0.enable_prompt_lookup = false;
+        cfg0.asd_regret_thresh = 0.0f;
+        sc_spec_ctx_t *s0 = NULL;
+        CHECK(sc_spec_create(&s0, &abe, &cfg0) == 0, "p4-4 asd0 create");
+        int n0 = sc_spec_step(s0, 0, &sp, out, &info);
+        CHECK(n0 == 1 && out[0] == 1 && info.k_accepted == 0U,
+              "p4-4 asd0 expected exact reject (n=%d out0=%d)", n0, out[0]);
+        sc_spec_free(s0);
+
+        /* 3b. Opt-in ASD (asd_regret_thresh = 0.50f) via GPU regret callback: accepts draft[0]=3, rejects draft[1] due to cum cap */
+        sc_spec_config_t cfg1 = cfg0;
+        cfg1.asd_regret_thresh = 0.50f;
+        sc_spec_ctx_t *s1 = NULL;
+        CHECK(sc_spec_create(&s1, &abe, &cfg1) == 0, "p4-4 asd1 create");
+        int n1 = sc_spec_step(s1, 0, &sp, out, &info);
+        sc_spec_stats_t st1;
+        sc_spec_get_stats(s1, &st1);
+        CHECK(n1 == 2 && out[0] == 3 && out[1] == 2 && info.k_accepted == 1U && st1.asd_accepted == 1ULL,
+              "p4-4 asd1 expected [3,2] cum-cap (n=%d [%d,%d] asd=%llu)",
+              n1, out[0], out[1], (unsigned long long)st1.asd_accepted);
+
+        /* 3c. Bridge mismatch + exact suffix match (cum=0.30, draft[1]==top[1], draft[2]==top[2] -> emit 4 tokens!) */
+        am.logits_top[1] = 4; am.regrets[1] = 0.0f; am.regrets[2] = 0.0f;
+        sc_spec_reset(s1, NULL, 0U, 0U, NULL);
+        int n2 = sc_spec_step(s1, 0, &sp, out, &info);
+        CHECK(n2 == 4 && out[0] == 3 && out[1] == 4 && out[2] == 5 && out[3] == 6,
+              "p4-4 asd bridge suffix expected [3,4,5,6], got n=%d", n2);
+
+        /* 3d. Protected stop token must NEVER be approx-accepted */
+        cfg1.n_asd_protected = 1U; cfg1.asd_protected[0] = 3;
+        sc_spec_ctx_t *s_prot = NULL;
+        CHECK(sc_spec_create(&s_prot, &abe, &cfg1) == 0, "p4-4 prot create");
+        int n_prot = sc_spec_step(s_prot, 0, &sp, out, &info);
+        CHECK(n_prot == 1 && out[0] == 1, "p4-4 protected token must reject (n=%d out0=%d)", n_prot, out[0]);
+        sc_spec_free(s_prot);
+        sc_spec_free(s1);
+    }
+
+    printf("PASS: P4-4 SuffixDecoding CPU Suffix Tree + ASD Regret Gate (lossless=0.0e+00, DP path, cum-cap, protected)\n");
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -1320,6 +1585,7 @@ int main(void) {
     test_stochastic_distribution();
     test_pld_persistent_corpus();
     test_unified_pld_mtp_fallback();
+    test_p4_4_asd_and_suffix_tree();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

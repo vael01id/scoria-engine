@@ -1008,7 +1008,20 @@ static int run_self_test(bool validate) {
         CHECK(sc_engine_state_truncate(vk, 4U) == 0 && sc_engine_pos(vk) == 4U, "M=8 ckpt truncate to 4");
         CHECK(sc_engine_forward(vk, &m12_toks[4], 1U, m12_re, NULL) == 0, "M=8 post-ckpt fwd");
         CHECK(max_abs_err(m1_ref[4], m12_re, SYNTH_VOCAB) == 0.0f, "M=8 rollback not bit-exact");
-        printf("      [3c] P4-3 M=12 Top-3 (36/36) + M=8 ckpt/ckpt0 rollback bit-exact (diff=0.00e+00)\n");
+        sc_engine_reset_state(vk);
+        int32_t r12_ids[12];
+        float   r12_reg[12];
+        CHECK(sc_engine_forward_greedy_regret(vk, m12_toks, 12U, r12_ids, r12_reg) == 0, "m12 greedy_regret");
+        for (uint32_t t = 0U; t < 12U; ++t) {
+            int32_t top1 = argmax_f32(m1_ref[t], SYNTH_VOCAB);
+            CHECK(r12_ids[t] == top1, "m12 regret top1 mismatch t=%u", t);
+            if (t + 1U < 12U) {
+                float exp_r = m1_ref[t][top1] - m1_ref[t][m12_toks[t + 1U]];
+                if (exp_r < 0.0f) exp_r = 0.0f;
+                CHECK(fabsf(r12_reg[t] - exp_r) < 1e-4f, "m12 regret diff t=%u: got=%.6f exp=%.6f", t, r12_reg[t], exp_r);
+            }
+        }
+        printf("      [3c] P4-3 M=12 Top-3 (36/36) + P4-4 M=12 regret + M=8 ckpt/ckpt0 rollback bit-exact (diff=0.00e+00)\n");
     }
 
     /* 4. Phase 6 --prefetch-markov Lossless Parity (2 passes so Markov learns cnt>=2 & actually prefetches!) */
@@ -1075,6 +1088,29 @@ static int run_self_test(bool validate) {
         float hp_diff = max_abs_err(h_m1, h_p20, SYNTH_VOCAB);
         printf("      [Bonus-PF] Hybrid-Q4 P=20 prefill vs M=1 GPU: max_diff=%.2e\n", hp_diff);
         CHECK(hp_diff < 1e-5f, "Hybrid-Q4 P=20 prefill MISMATCH vs M=1: max_diff=%.6e", hp_diff);
+
+        /* P4-4: verify fused Q4_K lm_head_argmax_q4k M=4 greedy regret extraction vs full logits */
+        float q4_lg[4][SYNTH_VOCAB];
+        sc_engine_reset_state(vkh);
+        CHECK(sc_engine_forward(vkh, toks, 4U, &q4_lg[0][0], NULL) == 0, "hybrid M=4 full logits");
+        sc_engine_reset_state(vkh);
+        int32_t q4_ids[4];
+        float   q4_reg[4];
+        CHECK(sc_engine_forward_greedy_regret(vkh, toks, 4U, q4_ids, q4_reg) == 0, "hybrid M=4 greedy_regret");
+        for (uint32_t t = 0U; t < 4U; ++t) {
+            int32_t top1 = argmax_f32(q4_lg[t], SYNTH_VOCAB);
+            CHECK(q4_ids[t] == top1, "hybrid M=4 regret top1 mismatch t=%u", t);
+            if (t + 1U < 4U) {
+                float exp_r = q4_lg[t][top1] - q4_lg[t][toks[t + 1U]];
+                if (exp_r < 0.0f) exp_r = 0.0f;
+                CHECK(fabsf(q4_reg[t] - exp_r) < 1e-4f, "hybrid M=4 regret diff t=%u: got=%.6f exp=%.6f", t, q4_reg[t], exp_r);
+            }
+        }
+        sc_engine_get_telemetry(vkh, &htel);
+        CHECK(htel.vk_validation_errors == 0U && htel.vk_validation_warnings == 0U,
+              "hybrid-q4 validation after regret err=%u warn=%u",
+              htel.vk_validation_errors, htel.vk_validation_warnings);
+        printf("      [Bonus-ASD] Hybrid-Q4 M=4 lm_head_argmax_q4k regret exact (<1e-4, val=0/0)\n");
         sc_engine_destroy(vkh);
     }
 #endif
