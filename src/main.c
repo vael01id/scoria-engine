@@ -306,6 +306,7 @@ static void print_usage(void) {
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --hobbit-thresh <f>      P4-5b optional router-weight threshold keeping high-w misses full-prec\n"
+        "  --reap-calib <path>      P4-6a opt-in REAP activation*router-gate calibration collector (.reap)\n"
     );
 }
 
@@ -425,6 +426,8 @@ int main(int argc, char **argv) {
             ecfg.hobbit_odd_path  = argv[++i];
         } else if (strcmp(argv[i], "--hobbit-thresh") == 0 && i + 1 < argc) {
             ecfg.hobbit_full_thresh = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--reap-calib") == 0 && i + 1 < argc) {
+            ecfg.reap_calib_path = argv[++i];
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
@@ -733,6 +736,18 @@ cleanup:
     }
     if (save_hot_path && app.eng) {
         sc_engine_save_hot_cache(app.eng, save_hot_path);
+    }
+    if (ecfg.reap_calib_path && app.eng) {
+        if (sc_engine_save_reap_calib(app.eng, ecfg.reap_calib_path) == 0) {
+            sc_reap_calib_file_t *rcf = (sc_reap_calib_file_t *)malloc(sizeof(sc_reap_calib_file_t));
+            if (rcf && sc_reap_calib_load(ecfg.reap_calib_path, rcf) == 0) {
+                fprintf(stderr, "[scoria] saved REAP calibration -> %s\n", ecfg.reap_calib_path);
+                sc_reap_calib_summarize(rcf, stderr);
+            }
+            free(rcf);
+        } else {
+            fprintf(stderr, "[scoria] failed saving REAP calibration -> %s\n", ecfg.reap_calib_path);
+        }
     }
     sc_spec_free(app.spec);
     free(app.logits_buf);

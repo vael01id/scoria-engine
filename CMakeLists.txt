@@ -199,6 +199,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             src/vk_core.c
             src/io_win32_ioring.c
             src/cache_s3fifo.c
+            src/reap_calib.c
             src/vk_engine.c
         )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/requant_backbone.c")
@@ -240,6 +241,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             src/io_win32_ioring.c
             src/cache_s3fifo.c
             src/requant_backbone.c
+            src/reap_calib.c
             src/mtp_spec.c
             src/http_server.c
             src/vk_engine.c
@@ -359,5 +361,34 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hobbit_q2.c")
     endif()
     if(WIN32)
         target_link_libraries(test_hobbit_q2 PRIVATE kernel32)
+    endif()
+endif()
+
+# Phase 4 P4-6a: REAP offline expert calibrator tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reap_calib.c")
+    if(DEFINED SCORIA_VK_LIB AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c")
+        add_executable(test_reap_calib
+            src/reap_calib.c
+            src/vk_core.c
+            tests/test_reap_calib.c
+        )
+        target_include_directories(test_reap_calib PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${SCORIA_VK_INCLUDE}"
+        )
+        target_compile_definitions(test_reap_calib PRIVATE SCORIA_HAS_VK=1)
+        target_link_libraries(test_reap_calib PRIVATE "${SCORIA_VK_LIB}")
+        if(TARGET scoria_shaders)
+            add_dependencies(test_reap_calib scoria_shaders)
+        endif()
+    else()
+        add_executable(test_reap_calib
+            src/reap_calib.c
+            tests/test_reap_calib.c
+        )
+        target_include_directories(test_reap_calib PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    endif()
+    if(WIN32)
+        target_link_libraries(test_reap_calib PRIVATE kernel32)
     endif()
 endif()

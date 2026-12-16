@@ -2,15 +2,19 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common_bda.glsl"
 
-/* GPU Canonical Rank-Order MoE Reduction + Fused HC Post-Combine (mode 0),
+/* GPU Canonical Rank-Order MoE Reduction + Fused HC Post-Combine (mode 0/3),
  * Fused Hybrid-Q4 Shared Expert SiLU * up * shexp_gate -> BlockQ8_1 (mode 1),
- * AND Batched Multi-Expert Q8_1 Quantize via ExpDescBuf (mode 2).
+ * Batched Multi-Expert Q8_1 Quantize via ExpDescBuf (mode 2),
+ * AND REAP per-(token, expert) weighted L2 norm collector (mode 4 decode / mode 5 prefill).
  *
  *   mode = 0: Dispatch gx = ceil(D / 128), gy = M, gz = 1
  *   mode = 1: Dispatch gx = ceil((D / 32) / 4), gy = M, gz = 1 (Wave32, 0 barriers!)
  *   mode = 2: Dispatch gx = ceil((D / 32) / 4), gy = M, gz = n_batch (Wave32, 0 barriers!)
+ *   mode = 4/5: Dispatch gx = top_k, gy = M, gz = 1 (writes F32 norms to shexp_bda[M * top_k])
  */
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float s_reap_sg[16];
 
 struct ExpDesc {
     uint64_t gate_bda;
@@ -47,6 +51,34 @@ layout(push_constant) uniform Push {
 } pc;
 
 void main() {
+    if (pc.mode == 4u || pc.mode == 5u) {
+        uint k = gl_WorkGroupID.x;
+        uint m = gl_WorkGroupID.y;
+        if (k >= pc.top_k || m >= pc.M) return;
+        uint idx       = m * pc.top_k + k;
+        uint slot_or_u = U32Buf(pc.map_bda).d[idx];
+        float ss = 0.0;
+        if (slot_or_u != 0xFFFFFFFFu) {
+            F32Buf EXP = F32Buf(pc.exp_bda);
+            uint vec_off = (pc.mode == 4u)
+                ? ((slot_or_u * pc.M + m) * pc.D)
+                : (slot_or_u * pc.D);
+            for (uint i = gl_LocalInvocationID.x; i < pc.D; i += 128u) {
+                float v = EXP.d[vec_off + i];
+                ss += v * v;
+            }
+        }
+        float sg_ss = subgroupAdd(ss);
+        if (subgroupElect()) s_reap_sg[gl_SubgroupID] = sg_ss;
+        barrier();
+        if (gl_LocalInvocationID.x == 0u) {
+            float tot = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += s_reap_sg[s];
+            F32Buf(pc.shexp_bda).d[idx] = sqrt(tot);
+        }
+        return;
+    }
+
     uint m = gl_WorkGroupID.y;
 
     if (pc.mode == 0u || pc.mode == 3u) {

@@ -8,6 +8,7 @@
 #include "scoria_gguf.h"
 #include "scoria_io.h"
 #include "scoria_quant.h"
+#include "scoria_reap.h"
 #include "scoria_types.h"
 #include "scoria_vk.h"
 
@@ -741,6 +742,7 @@ struct sc_engine {
     VkDeviceAddress    rb_moe_shexp_bda;    float    *rb_moe_shexp;
     VkDeviceAddress    rb_moe_sum_bda;      float    *rb_moe_sum;
     VkDeviceAddress    rb_moe_exp_bda;      float    *rb_moe_exp;
+    VkDeviceAddress    rb_reap_norms_bda;   float    *rb_reap_norms;
     bool               pending_ffn_combine;
     uint32_t           pending_ffn_M;
 
@@ -753,6 +755,7 @@ struct sc_engine {
     uint8_t            in_cache[SC_N_LAYERS][SC_N_EXPERTS];
     uint32_t           exp_freq[SC_N_LAYERS][SC_N_EXPERTS];
     uint64_t           exp_freq_tokens;
+    struct sc_reap_state *reap; /* P4-6a opt-in REAP calibration collector (NULL when disabled) */
 
     /* Per-position GPU MTP checkpoint tracking */
     uint32_t           ckpt_cap;
@@ -1293,6 +1296,65 @@ static void finish_open_promo_gpu(sc_engine_t *eng) {
     eng->n_deferred_t1a_t2 = 0U;
 }
 
+typedef struct sc_reap_state {
+    sc_reap_calib_file_t file;
+    bool                 pend_valid;
+    uint32_t             pend_il;
+    uint32_t             pend_M_collect;
+    uint32_t             pend_top_k;
+    uint32_t             pend_eids[SC_PREFILL_MAX_P * 16U];
+    float                pend_rw[SC_PREFILL_MAX_P * 16U];
+} sc_reap_state_t;
+
+static void reap_stage_pending(
+    sc_engine_t    *eng,
+    uint32_t        il,
+    uint32_t        M_collect,
+    uint32_t        top_k,
+    const uint32_t *ids,
+    const float    *rw,
+    uint32_t        row_stride
+) {
+    if (!eng || !eng->reap || il >= eng->n_trunk) return;
+    sc_reap_state_t *rs = eng->reap;
+    if (M_collect > SC_PREFILL_MAX_P) M_collect = SC_PREFILL_MAX_P;
+    if (top_k > 16U) top_k = 16U;
+    rs->pend_valid     = true;
+    rs->pend_il        = il;
+    rs->pend_M_collect = M_collect;
+    rs->pend_top_k     = top_k;
+    for (uint32_t m = 0U; m < M_collect; ++m) {
+        memcpy(&rs->pend_eids[m * top_k], &ids[m * row_stride], (size_t)top_k * sizeof(uint32_t));
+        memcpy(&rs->pend_rw[m * top_k],   &rw[m * row_stride],  (size_t)top_k * sizeof(float));
+    }
+}
+
+static void reap_flush_pending(sc_engine_t *eng) {
+    if (!eng || !eng->reap || !eng->reap->pend_valid || !eng->rb_reap_norms) return;
+    sc_reap_state_t *rs = eng->reap;
+    rs->pend_valid = false;
+    const uint32_t il = rs->pend_il;
+    const uint32_t M  = rs->pend_M_collect;
+    const uint32_t tk = rs->pend_top_k;
+    if (il >= eng->n_trunk || il >= SC_N_LAYERS) return;
+    if (il == 0U) rs->file.total_tokens += (uint64_t)M;
+    for (uint32_t m = 0U; m < M; ++m) {
+        for (uint32_t k = 0U; k < tk; ++k) {
+            uint32_t idx = m * tk + k;
+            uint32_t eid = rs->pend_eids[idx];
+            float    rw  = rs->pend_rw[idx];
+            if (eid >= eng->hp.n_experts || eid >= SC_N_EXPERTS || rw <= 0.0f) continue;
+            float norm_w = eng->rb_reap_norms[idx];
+            if (!isfinite(norm_w) || norm_w < 0.0f) continue;
+            sc_reap_expert_stat_t *st = &rs->file.stats[il][eid];
+            st->count++;
+            st->sum_reap     += (double)norm_w;
+            st->sum_act_norm += (double)norm_w / (double)rw;
+            st->sum_rw       += (double)rw;
+        }
+    }
+}
+
 static void flush_open_cmd(sc_engine_t *eng) {
     if (eng->open_cmd != VK_NULL_HANDLE) {
         VkCommandBuffer cmd = eng->open_cmd;
@@ -1305,6 +1367,7 @@ static void flush_open_cmd(sc_engine_t *eng) {
         comp_wait(eng, v);
         collect_prev_moe_ts(eng, has_ts, n_pairs);
         finish_open_promo_gpu(eng);
+        reap_flush_pending(eng);
     }
 }
 
@@ -3178,7 +3241,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     uint64_t logits_bytes = (uint64_t)SC_MAX_BATCH_GPU * hp->vocab_size * 4ULL;
     uint64_t moe_one_sz   = (uint64_t)SC_MAX_BATCH_GPU * D * 4ULL;
     uint64_t moe_exp_sz   = (uint64_t)(SC_MAX_BATCH_GPU * 16U) * moe_one_sz;
-    uint64_t rb_sz = (logits_bytes + moe_exp_sz + 2ULL * moe_one_sz + 2ULL * 1024ULL * 1024ULL + 4095ULL) & ~4095ULL;
+    uint64_t reap_sz      = eng->reap ? ((uint64_t)SC_PREFILL_MAX_P * 16ULL * 4ULL) : 0ULL;
+    uint64_t rb_sz = (logits_bytes + moe_exp_sz + 2ULL * moe_one_sz + reap_sz + 2ULL * 1024ULL * 1024ULL + 4095ULL) & ~4095ULL;
     if (!sc_vk_slab_alloc(&eng->vk, rb_sz, SC_VK_MEM_HOST_CACHED, 0, &eng->rb_slab)) {
         set_err(err_buf, err_cap, "rb_slab alloc failed");
         return -6;
@@ -3205,6 +3269,10 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     eng->rb_argmax = (int32_t *)p_tmp;
     sc_vk_slab_suballoc(&eng->rb_slab, 256ULL, 64, NULL, &eng->rb_argmax_vals_bda, &p_tmp);
     eng->rb_argmax_vals = (float *)p_tmp;
+    if (eng->reap) {
+        sc_vk_slab_suballoc(&eng->rb_slab, reap_sz, 64, NULL, &eng->rb_reap_norms_bda, &p_tmp);
+        eng->rb_reap_norms = (float *)p_tmp;
+    }
 
     /* 6. Dynamic S3-FIFO 3-Tier Expert Cache Sizing strictly clamped <= 90% heap & <= 10.0 GB */
     sc_vk_mem_status_t ms;
@@ -3509,6 +3577,7 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     eng->ckpt_count          = 0U;
     eng->in_mtp_draft        = false;
     eng->pending_ffn_combine = false;
+    if (eng->reap) eng->reap->pend_valid = false;
 }
 
 /* ---- Persistent Hot-Expert Frequency File & Double-Buffered Sequential Pre-Warm ---- */
@@ -3919,6 +3988,13 @@ int sc_engine_create(
     eng->hp      = eng->gguf->hp;
     eng->n_trunk = eng->hp.n_layers - eng->hp.nextn_predict_layers;
     eng->max_ctx = cfg->max_ctx ? cfg->max_ctx : (cfg->kv_f16 ? 8192U : 16384U);
+    if (cfg->reap_calib_path && cfg->reap_calib_path[0] != '\0') {
+        eng->reap = (sc_reap_state_t *)calloc(1U, sizeof(sc_reap_state_t));
+        if (!eng->reap) { set_err(err_buf, err_cap, "OOM sc_reap_state_t"); sc_engine_destroy(eng); return -2; }
+        sc_reap_calib_init(&eng->reap->file, eng->hp.n_layers, eng->hp.n_experts,
+                           eng->n_trunk, eng->hp.n_experts_used);
+        fprintf(stderr, "[scoria] REAP streaming calibration ON -> %s\n", cfg->reap_calib_path);
+    }
 
     const sc_tensor_info_t *te = sc_gguf_find_tensor(eng->gguf, "token_embd.weight");
     if (!te) {
@@ -4184,6 +4260,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     free(eng->mtp_hnorm_host);
     free(eng->mtp_rq_tmp);
     free(eng->markov);
+    free(eng->reap);
     free(eng->kv_tokens);
     free(eng);
 }
@@ -5177,6 +5254,7 @@ static int run_gpu_layer(
     uint64_t vr = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
     comp_wait(eng, vr);
     finish_open_promo_gpu(eng);
+    reap_flush_pending(eng);
     if (eng->cfg.enable_profile) {
         collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
         if (L->has_ple && has_ple_pending) eng->prof_ple_ms += ts_delta_ms(eng, 2U, 3U);
@@ -5589,7 +5667,19 @@ static int run_gpu_layer(
     };
     sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pmr, (D + 127U) / 128U, M, 1U);
     cmd_ts_mark(eng, cmd, 1U);
-    sc_vk_cmd_barrier_compute(cmd);
+    if (eng->reap && il < eng->n_trunk) {
+        pc_moe_reduce_t pm_reap = {
+            .exp_bda   = eng->bda_moe_exp,
+            .shexp_bda = eng->rb_reap_norms_bda,
+            .map_bda   = eng->bar_ctrl_bda + 4096ULL,
+            .D = D, .hc = hc, .M = M, .top_k = top_k, .mode = 4U
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm_reap, top_k, M, 1U);
+        reap_stage_pending(eng, il, save_ckpts ? 1U : M, top_k, &top_ids[0][0], &top_w[0][0], 16U);
+        cmd_barrier_compute_to_all(cmd);
+    } else {
+        sc_vk_cmd_barrier_compute(cmd);
+    }
     eng->open_cmd_has_moe_ts = true;
     eng->open_moe_ts_pairs   = moe_ts_pairs;
     markov_drain_layer(eng, il, (il + 1U == eng->n_trunk));
@@ -5846,6 +5936,7 @@ static int forward_chunk_gpu(
         uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vh);
         finish_open_promo_gpu(eng);
+        reap_flush_pending(eng);
         if (eng->cfg.enable_profile) {
             collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
             eng->prof_lm_head_ms += ts_delta_ms(eng, 2U, 3U);
@@ -6369,6 +6460,7 @@ static int forward_prefill_chunk_gpu(
                 uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
                 comp_wait(eng, v_ch);
                 chained_cmd = VK_NULL_HANDLE;
+                reap_flush_pending(eng);
                 if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_red;
             }
             double t_ple = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
@@ -6796,6 +6888,7 @@ static int forward_prefill_chunk_gpu(
         }
         uint64_t vr = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vr);
+        reap_flush_pending(eng);
         if (eng->cfg.enable_profile) {
             double pa_ms = now_ms(eng) - t_pa;
             if (is_recr) eng->prof_deltanet_ms += pa_ms;
@@ -7183,7 +7276,20 @@ static int forward_prefill_chunk_gpu(
             .D = D, .hc = hc, .M = P, .top_k = top_k, .mode = 3U
         };
         sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pmr, (D + 127U) / 128U, P, 1U);
-        sc_vk_cmd_barrier_compute(cmd);
+        if (eng->reap && il < eng->n_trunk) {
+            pc_moe_reduce_t pm_reap = {
+                .exp_bda   = eng->bda_pf_moe_exp,
+                .shexp_bda = eng->rb_reap_norms_bda,
+                .map_bda   = eng->bar_pf_ctrl_bda,
+                .D = D, .hc = hc, .M = P, .top_k = top_k, .mode = 5U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm_reap, top_k, P, 1U);
+            reap_stage_pending(eng, il, save_ckpts ? 1U : P, top_k,
+                               eng->rb_router_ids, eng->rb_router_w, top_k);
+            cmd_barrier_compute_to_all(cmd);
+        } else {
+            sc_vk_cmd_barrier_compute(cmd);
+        }
         chained_cmd = cmd;
         if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_red_rec;
     }
@@ -7195,6 +7301,7 @@ static int forward_prefill_chunk_gpu(
             uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
             comp_wait(eng, v_ch);
         }
+        if (eng->reap) eng->reap->pend_valid = false;
         return rc;
     }
 
@@ -7263,6 +7370,7 @@ static int forward_prefill_chunk_gpu(
         }
         uint64_t vlm = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vlm);
+        reap_flush_pending(eng);
         if (need_h) {
             size_t h_cnt = (size_t)(last_h_only ? 1U : P) * hc_dim;
             memcpy(out_h_nextn, eng->rb_h_nextn, h_cnt * sizeof(float));
@@ -7298,6 +7406,7 @@ static int forward_prefill_chunk_gpu(
         uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, v_ch);
         chained_cmd = VK_NULL_HANDLE;
+        reap_flush_pending(eng);
         if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_tail;
     }
 
@@ -7454,6 +7563,7 @@ int sc_engine_mtp_step(
         uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vh);
         finish_open_promo_gpu(eng);
+        reap_flush_pending(eng);
         collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs);
 
         if (out_h_nextn_next) memcpy(out_h_nextn_next, eng->rb_h_nextn, (size_t)hc_dim * sizeof(float));
@@ -7976,4 +8086,15 @@ int sc_engine_save_hot_cache(const sc_engine_t *eng, const char *path) {
     free(hf);
     free(mt);
     return wok ? 0 : -4;
+}
+
+int sc_engine_save_reap_calib(const sc_engine_t *eng, const char *path) {
+    if (!eng || !eng->reap || !path || path[0] == '\0') return -1;
+    return sc_reap_calib_save_merge(&eng->reap->file, path);
+}
+
+int sc_engine_get_reap_calib(const sc_engine_t *eng, sc_reap_calib_file_t *out) {
+    if (!eng || !eng->reap || !out) return -1;
+    *out = eng->reap->file;
+    return 0;
 }

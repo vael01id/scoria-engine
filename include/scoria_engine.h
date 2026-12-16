@@ -2,6 +2,7 @@
 #define SCORIA_ENGINE_H
 
 #include "scoria_gguf.h"
+#include "scoria_reap.h"
 #include "scoria_types.h"
 
 #include <stdbool.h>
@@ -35,6 +36,7 @@ typedef struct {
     const char *hobbit_even_path;        /* P4-5b opt-in: even-eid Q2_K shadow .scpack (C:) */
     const char *hobbit_odd_path;         /* P4-5b opt-in: odd-eid Q2_K shadow .scpack (D:) */
     float       hobbit_full_thresh;      /* P4-5b optional: >0 keeps misses w/ max(rw)>=thresh full-prec */
+    const char *reap_calib_path;         /* P4-6a opt-in: REAP streaming calibration output (.reap) */
 } sc_engine_config_t;
 
 typedef struct {
@@ -199,6 +201,10 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp);
 
 /* Persist (merge) observed expert routing frequencies (~42 KB) for sequential startup pre-warm */
 int  sc_engine_save_hot_cache(const sc_engine_t *eng, const char *path);
+
+/* Persist (merge) or read REAP calibration statistics (P4-6a) */
+int  sc_engine_save_reap_calib(const sc_engine_t *eng, const char *path);
+int  sc_engine_get_reap_calib(const sc_engine_t *eng, sc_reap_calib_file_t *out);
 
 #ifdef __cplusplus
 }

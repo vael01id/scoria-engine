@@ -1,0 +1,68 @@
+#ifndef SCORIA_REAP_H
+#define SCORIA_REAP_H
+
+#include "scoria_types.h"
+
+#include <stdint.h>
+#include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SC_REAP_MAGIC   0x50414552U /* "REAP" */
+#define SC_REAP_VERSION 1U
+
+typedef struct {
+    uint64_t count;        /* |X_j|: routed activation count */
+    double   sum_reap;     /* sum_{x in X_j} || g_j(x) * E_j(x) ||_2 */
+    double   sum_act_norm; /* sum_{x in X_j} || E_j(x) ||_2 */
+    double   sum_rw;       /* sum_{x in X_j} g_j(x) */
+} sc_reap_expert_stat_t;
+
+_Static_assert(sizeof(sc_reap_expert_stat_t) == 32, "sc_reap_expert_stat_t must be 32 bytes");
+
+typedef struct {
+    uint32_t              magic;
+    uint32_t              version;
+    uint32_t              n_layers;
+    uint32_t              n_experts;
+    uint32_t              n_trunk;
+    uint32_t              top_k;
+    uint64_t              total_tokens;
+    uint64_t              reserved[4];
+    sc_reap_expert_stat_t stats[SC_N_LAYERS][SC_N_EXPERTS];
+} sc_reap_calib_file_t;
+
+_Static_assert(sizeof(sc_reap_calib_file_t) == 64U + (size_t)SC_N_LAYERS * SC_N_EXPERTS * 32U,
+               "sc_reap_calib_file_t layout size");
+
+static inline double sc_reap_score(const sc_reap_expert_stat_t *s) {
+    return (s && s->count > 0ULL) ? (s->sum_reap / (double)s->count) : 0.0;
+}
+
+static inline double sc_reap_mean_act_norm(const sc_reap_expert_stat_t *s) {
+    return (s && s->count > 0ULL) ? (s->sum_act_norm / (double)s->count) : 0.0;
+}
+
+static inline double sc_reap_mean_rw(const sc_reap_expert_stat_t *s) {
+    return (s && s->count > 0ULL) ? (s->sum_rw / (double)s->count) : 0.0;
+}
+
+void sc_reap_calib_init(
+    sc_reap_calib_file_t *cf,
+    uint32_t              n_layers,
+    uint32_t              n_experts,
+    uint32_t              n_trunk,
+    uint32_t              top_k
+);
+
+int sc_reap_calib_load(const char *path, sc_reap_calib_file_t *out);
+int sc_reap_calib_save_merge(const sc_reap_calib_file_t *cur, const char *path);
+void sc_reap_calib_summarize(const sc_reap_calib_file_t *cf, FILE *fp);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCORIA_REAP_H */
