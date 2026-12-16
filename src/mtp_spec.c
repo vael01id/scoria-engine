@@ -57,13 +57,13 @@ struct sc_spec_ctx {
 
     /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
     float    *last_h;
-    float    *h_all;       /* [(1 + SC_MTP_MAX_K) * h_dim] */
+    float    *h_all;       /* [(1 + SC_SPEC_MAX_K) * h_dim] */
     float    *h_mtp[2];    /* ping-pong buffers [h_dim] for iterative MTP */
     bool      has_last_h;
     uint32_t  last_h_slot; /* GPU-resident h_nextn slot index for zero-copy greedy MTP */
 
     /* Logit & probability scratch buffers */
-    float          *logits_all;    /* [(1 + SC_MTP_MAX_K) * vocab_size] */
+    float          *logits_all;    /* [(1 + SC_SPEC_MAX_K) * vocab_size] */
     float          *draft_logits;  /* [vocab_size] */
     float          *draft_probs;   /* lazily allocated: [SC_MTP_MAX_K * vocab_size] */
     float          *target_probs;  /* lazily allocated: [vocab_size] */
@@ -260,7 +260,7 @@ static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int3
 static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft, bool high_conf_only) {
     const size_t hl = ctx->hist_len;
     if (!ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
-    if (max_k > SC_MTP_MAX_K) max_k = SC_MTP_MAX_K;
+    if (max_k > SC_SPEC_MAX_K) max_k = SC_SPEC_MAX_K;
     const int32_t *h = ctx->hist;
     const size_t min_start = (ctx->cfg.pld_window > 0U && hl > (size_t)ctx->cfg.pld_window)
                            ? (hl - (size_t)ctx->cfg.pld_window) : 0U;
@@ -495,7 +495,7 @@ int sc_spec_create(
     ctx->be  = *backend;
     ctx->cfg = cfg ? *cfg : sc_spec_default_config();
     if (ctx->cfg.max_draft_k > SC_MTP_MAX_K) ctx->cfg.max_draft_k = SC_MTP_MAX_K;
-    if (ctx->cfg.pld_max_k > SC_MTP_MAX_K)   ctx->cfg.pld_max_k   = SC_MTP_MAX_K;
+    if (ctx->cfg.pld_max_k > SC_SPEC_MAX_K)  ctx->cfg.pld_max_k   = SC_SPEC_MAX_K;
     if (ctx->cfg.pld_window == 0U)           ctx->cfg.pld_window  = 4096U;
     if (ctx->cfg.ema_alpha <= 0.0f || ctx->cfg.ema_alpha > 1.0f) ctx->cfg.ema_alpha = 0.2f;
     ctx->rng = ctx->cfg.rng_seed ? ctx->cfg.rng_seed : 0x5C081A2026ULL;
@@ -509,7 +509,7 @@ int sc_spec_create(
     }
     ctx->ema_accept = 0.6f;
 
-    const size_t max_batch = (size_t)(1U + SC_MTP_MAX_K);
+    const size_t max_batch = (size_t)(1U + SC_SPEC_MAX_K);
     ctx->logits_all   = (float *)malloc(max_batch * (size_t)ctx->be.vocab_size * sizeof(float));
     ctx->draft_logits = (float *)malloc((size_t)ctx->be.vocab_size * sizeof(float));
     if (!ctx->logits_all || !ctx->draft_logits) {
@@ -660,7 +660,7 @@ uint32_t sc_spec_prompt_lookup(
     int32_t       *out_draft
 ) {
     if (!history || !out_draft || max_k == 0U || hist_len < 3U) return 0U;
-    if (max_k > SC_MTP_MAX_K) max_k = SC_MTP_MAX_K;
+    if (max_k > SC_SPEC_MAX_K) max_k = SC_SPEC_MAX_K;
 
     for (uint32_t n = 4U; n >= 2U; --n) {
         if (hist_len < (size_t)n + 1U) continue;
@@ -711,7 +711,7 @@ int sc_spec_step(
     if (hist_push(ctx, cur_tok) != 0) return -2;
 
     const uint32_t pre_pos = ctx->pos;
-    int32_t batch[1U + SC_MTP_MAX_K];
+    int32_t batch[1U + SC_SPEC_MAX_K];
     batch[0] = cur_tok;
 
     uint32_t          k_drafted    = 0U;
@@ -785,7 +785,7 @@ int sc_spec_step(
 
     /* 3. Batched target verification: [cur_tok, draft_0, ..., draft_{k-1}] in ONE call */
     const uint32_t n_batch = 1U + k_drafted;
-    int32_t greedy_ids[1U + SC_MTP_MAX_K];
+    int32_t greedy_ids[1U + SC_SPEC_MAX_K];
     if (use_gpu_greedy) {
         int frc = ctx->be.forward_batch_greedy(ctx->be.ctx, batch, n_batch, greedy_ids);
         if (frc != 0) return frc;

@@ -58,6 +58,16 @@ static int vk_trunc(void *ctx, uint32_t new_pos) {
     return SC_SPEC_NEED_REPLAY;
 }
 
+static int vk_restore_pre(void *ctx, void *snap) {
+    (void)snap;
+    sc_engine_t *eng = (sc_engine_t *)ctx;
+    uint32_t pre_pos = sc_engine_ckpt_pre_pos(eng);
+    if (sc_engine_has_checkpoint(eng, pre_pos)) {
+        return sc_engine_state_truncate(eng, pre_pos);
+    }
+    return -1;
+}
+
 /* ---- sc_http_engine_cb_t adapters ---- */
 
 static int http_cb_encode(void *ctx, const char *text, size_t len, int32_t *out_ids, size_t max_ids) {
@@ -176,7 +186,7 @@ static int run_generation(
     emitted++;
     if (is_stop_tok(app, cur_tok) || emitted >= max_tokens) return 0;
 
-    int32_t step_out[SC_MTP_MAX_K + 1U];
+    int32_t step_out[SC_SPEC_MAX_K + 1U];
     sc_spec_step_info_t sinfo;
     while (emitted < max_tokens && !g_stop_flag) {
         int n_em = sc_spec_step(app->spec, cur_tok, sp, step_out, &sinfo);
@@ -271,6 +281,7 @@ static void print_usage(void) {
         "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
         "  --adaptive-k             Adaptive MTP K via EMA acceptance rate\n"
         "  --prompt-lookup          Phase 6 0-cost N-gram prompt lookup drafting\n"
+        "  --pld-max-k <k>          Max PLD draft depth 1..11 (default 3)\n"
         "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
         "  --temp <f> --top-k <k> --top-p <p> --seed <u>\n"
@@ -352,6 +363,9 @@ int main(int argc, char **argv) {
             scfg.adaptive_k = true;
         } else if (strcmp(argv[i], "--prompt-lookup") == 0) {
             scfg.enable_prompt_lookup = true;
+        } else if (strcmp(argv[i], "--pld-max-k") == 0 && i + 1 < argc) {
+            scfg.pld_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (scfg.pld_max_k > SC_SPEC_MAX_K) scfg.pld_max_k = SC_SPEC_MAX_K;
         } else if (strcmp(argv[i], "--prefetch-markov") == 0) {
             ecfg.prefetch_markov = true;
         } else if (strcmp(argv[i], "--prune-miss-thresh") == 0 && i + 1 < argc) {
@@ -401,7 +415,7 @@ int main(int argc, char **argv) {
     }
 
     if (scfg.enable_prompt_lookup && scfg.pld_max_k == 0U) {
-        scfg.pld_max_k = 3U; /* G7: decoupled PLD(k=3) without forcing MTP k=3 */
+        scfg.pld_max_k = 3U; /* G7: decoupled PLD(k=3) default; pass --pld-max-k 4..11 for long matches */
     }
     if (scfg.adaptive_k && scfg.max_draft_k == 0U) {
         scfg.max_draft_k = 3U;
@@ -456,7 +470,7 @@ int main(int argc, char **argv) {
         .forward_batch        = vk_fb,
         .mtp_step             = sc_engine_has_mtp(app.eng) ? vk_mtp : NULL,
         .state_capture        = NULL,
-        .state_restore        = NULL,
+        .state_restore        = vk_restore_pre,
         .state_truncate       = vk_trunc,
         .forward_batch_greedy = vk_fb_greedy,
         .mtp_step_greedy      = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy : NULL
@@ -602,7 +616,7 @@ int main(int argc, char **argv) {
                     emitted++;
                 }
             }
-            int32_t step_out[SC_MTP_MAX_K + 1U];
+            int32_t step_out[SC_SPEC_MAX_K + 1U];
             sc_spec_step_info_t sinfo;
             while (!hit_stop && emitted < max_tok && !g_stop_flag) {
                 int n_em = sc_spec_step(app.spec, cur_tok, &sp, step_out, &sinfo);

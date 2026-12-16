@@ -981,6 +981,36 @@ static int run_self_test(bool validate) {
           (unsigned long long)ck_tel.decode_tokens, (unsigned long long)ck_tel.decode_forwarded_tokens);
     printf("PASS [3/5]: State snap + zero-replay GPU M=6 checkpoint rollback bit-exact (diff=0.00e+00, emitted=7/fwd=11)\n");
 
+    /* 3c. P4-3 M=8 & M=12 Prefill-Path Verify: Top-3 Greedy Parity + Pre-Ckpt0 Replay + Zero-Replay Truncate */
+    {
+        sc_engine_reset_state(vk);
+        int32_t m12_toks[12];
+        float   m1_ref[12][SYNTH_VOCAB];
+        for (uint32_t t = 0U; t < 12U; ++t) {
+            m12_toks[t] = toks[t % 10U];
+            CHECK(sc_engine_forward(vk, &m12_toks[t], 1U, m1_ref[t], NULL) == 0, "m12 ref t=%u", t);
+        }
+        sc_engine_reset_state(vk);
+        int32_t m12_top3[12][3];
+        CHECK(sc_engine_forward_greedy_top3(vk, m12_toks, 12U, &m12_top3[0][0]) == 0, "m12 greedy_top3");
+        for (uint32_t t = 0U; t < 12U; ++t) {
+            int32_t ref[3];
+            top3_f32(m1_ref[t], SYNTH_VOCAB, ref);
+            CHECK(m12_top3[t][0] == ref[0] && m12_top3[t][1] == ref[1] && m12_top3[t][2] == ref[2],
+                  "M=12 Top-3 mismatch t=%u", t);
+        }
+        CHECK(sc_engine_has_checkpoint(vk, 0U), "missing ckpt0 pre_pos for M=12");
+        CHECK(sc_engine_has_checkpoint(vk, 4U), "missing ckpt pos=4 for M=12");
+        CHECK(sc_engine_state_truncate(vk, sc_engine_ckpt_pre_pos(vk)) == 0 && sc_engine_pos(vk) == 0U,
+              "M=12 pre_pos truncate failed");
+        float m12_re[SYNTH_VOCAB];
+        CHECK(sc_engine_forward(vk, m12_toks, 8U, NULL, NULL) == 0 && sc_engine_pos(vk) == 8U, "M=8 fwd");
+        CHECK(sc_engine_state_truncate(vk, 4U) == 0 && sc_engine_pos(vk) == 4U, "M=8 ckpt truncate to 4");
+        CHECK(sc_engine_forward(vk, &m12_toks[4], 1U, m12_re, NULL) == 0, "M=8 post-ckpt fwd");
+        CHECK(max_abs_err(m1_ref[4], m12_re, SYNTH_VOCAB) == 0.0f, "M=8 rollback not bit-exact");
+        printf("      [3c] P4-3 M=12 Top-3 (36/36) + M=8 ckpt/ckpt0 rollback bit-exact (diff=0.00e+00)\n");
+    }
+
     /* 4. Phase 6 --prefetch-markov Lossless Parity (2 passes so Markov learns cnt>=2 & actually prefetches!) */
     sc_engine_config_t mk_cfg = cfg;
     mk_cfg.prefetch_markov = true;

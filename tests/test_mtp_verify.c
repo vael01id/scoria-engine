@@ -1254,6 +1254,62 @@ static void test_unified_pld_mtp_fallback(void) {
         CHECK(tvd0 < 0.005 && tvd1 < 0.015, "p4-0a stoch TVD too large: %.5f / %.5f", tvd0, tvd1);
         sc_spec_free(spec);
     }
+
+    /* 4. P4-3 Extended PLD M=9..12 (pld_max_k = 11) + replay rollback exactness */
+    {
+        int32_t prompt[40];
+        prompt[0] = 10; prompt[1] = 11; prompt[2] = 12; prompt[3] = 13;
+        for (int i = 0; i < 12; ++i) prompt[4 + i] = 20 + i;  /* 12 continuation tokens */
+        for (int i = 16; i < 36; ++i) prompt[i] = 100 + i;   /* unique middle tokens */
+        prompt[36] = 10; prompt[37] = 11; prompt[38] = 12; prompt[39] = 13;
+        int32_t p35_11[16];
+        uint32_t k11 = sc_spec_prompt_lookup(prompt, 40U, 4096U, SC_SPEC_MAX_K, p35_11);
+        CHECK(k11 == SC_SPEC_MAX_K, "P4-3 expected sc_spec_prompt_lookup k=%u, got %u", SC_SPEC_MAX_K, k11);
+
+        mock_model_t *m_spec = mock_create();
+        mock_model_t *m_gold = mock_create();
+        m_spec->use_replay_mode = true;
+        mock_reset(m_spec);
+        mock_reset(m_gold);
+
+        float log_g[MOCK_VOCAB];
+        for (size_t i = 0; i < 39U; ++i) {
+            mock_step_one(m_spec, prompt[i], NULL, NULL);
+            mock_step_one(m_gold, prompt[i], NULL, NULL);
+        }
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m_spec; be.vocab_size = MOCK_VOCAB; be.h_dim = 0U; be.snap = &snap;
+        be.forward_batch = mock_forward_batch; be.state_capture = mock_state_capture;
+        be.state_restore = mock_state_restore; be.state_truncate = mock_state_truncate;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 0U; cfg.pld_max_k = SC_SPEC_MAX_K; cfg.enable_prompt_lookup = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p4-3 pld11 create");
+        CHECK(sc_spec_reset(spec, prompt, 39U, 39U, NULL) == 0, "p4-3 pld11 reset");
+
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+        int32_t cur_tok = prompt[39]; /* completes 4-gram [10,11,12,13] -> drafts 11 tokens (M=12) */
+        int32_t out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+        int n_em = sc_spec_step(spec, cur_tok, &sp, out, &info);
+        CHECK(n_em >= 1 && info.k_drafted == SC_SPEC_MAX_K, "p4-3 expected k_drafted=%u, got %u",
+              SC_SPEC_MAX_K, info.k_drafted);
+
+        mock_step_one(m_gold, cur_tok, log_g, NULL);
+        for (int j = 0; j < n_em; ++j) {
+            int32_t g_tok = sc_spec_sample_logits(spec, log_g, &sp);
+            CHECK(g_tok == out[j], "p4-3 mismatch at %d: %d != %d", j, out[j], g_tok);
+            if (j + 1 < n_em) mock_step_one(m_gold, out[j], log_g, NULL);
+        }
+        CHECK(state_max_diff(&m_spec->st, &m_gold->st) == 0.0f, "p4-3 rollback diff != 0");
+        printf("PASS: P4-3 Extended PLD M=12 verify (k_drafted=%u, rollback=0.0e+00)\n", info.k_drafted);
+        sc_spec_free(spec);
+        mock_destroy(m_spec);
+        mock_destroy(m_gold);
+    }
 }
 
 int main(void) {

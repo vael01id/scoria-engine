@@ -98,7 +98,7 @@ uint32_t            sc_engine_mtp_pos(const sc_engine_t *eng);
 bool                sc_engine_has_mtp(const sc_engine_t *eng);
 
 /*
- * Forward n_tokens (supports 1..6 for decode, prefill chunks, and MTP 1+K verification).
+ * Forward n_tokens (supports 1..12+ for decode, prefill chunks, and M=5..12 spec verification).
  *   out_logits:  optional F32 [n_tokens, vocab_size] (pass NULL to skip LM head)
  *   out_h_nextn: optional F32 [n_tokens, hc_count * hidden_size]
  */
@@ -175,6 +175,7 @@ int                     sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine
 int                     sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t *snap);
 int                     sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos);
 bool                    sc_engine_has_checkpoint(const sc_engine_t *eng, uint32_t pos);
+uint32_t                sc_engine_ckpt_pre_pos(const sc_engine_t *eng);
 void                    sc_engine_state_snap_free(sc_engine_state_snap_t *snap);
 
 /* Telemetry & profiler */

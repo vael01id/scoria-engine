@@ -160,6 +160,13 @@ void main() {
             sv1 += d1 * kv;
             float o1 = subgroupAdd(dot(sv1, qv)) * SCALE;
             if (lane == 0u) s_vo[mm][sg_id + 8u] = o1;
+
+            uint m = m0 + mm;
+            if (m < pc.n_save) {
+                F32Vec4Buf CKS4 = F32Vec4Buf(pc.ckpt_bda + uint64_t(m) * pc.ckpt_stride);
+                CKS4.d[s0] = sv0;
+                CKS4.d[s1] = sv1;
+            }
         }
         barrier();
 

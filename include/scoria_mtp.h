@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define SC_MTP_MAX_K            5U
+#define SC_SPEC_MAX_K           11U /* max draft depth (M = 1 + 11 = 12 verify via prefill path) */
 #define SC_SPEC_NEED_REPLAY     1   /* state_truncate return: restore snap + replay accepted tokens */
 
 typedef enum {
@@ -22,7 +23,7 @@ typedef struct sc_spec_backend {
     void    *snap;       /* opaque snapshot handle passed to state_capture / state_restore */
 
     /*
-     * Forward `n` tokens (1 <= n <= 1 + SC_MTP_MAX_K) sequentially from current pos.
+     * Forward `n` tokens (1 <= n <= 1 + SC_SPEC_MAX_K) sequentially from current pos.
      * Writes logits for token i into out_logits_all + i * vocab_size (if out_logits_all != NULL).
      * Writes pre-head h_nextn for token i into out_h_all + i * h_dim (if out_h_all != NULL && h_dim > 0).
      * Returns 0 on success, negative on error.
@@ -156,9 +157,9 @@ uint32_t sc_spec_prompt_lookup(
 /*
  * Execute one speculative decode step for `cur_tok` (verified token not yet fed to trunk).
  * Writes `n_emitted = k_accepted + 1` verified continuation tokens into out_tokens
- * (caller buffer must hold at least SC_MTP_MAX_K + 1 int32s); out_tokens[n_emitted - 1]
+ * (caller buffer must hold at least SC_SPEC_MAX_K + 1 int32s); out_tokens[n_emitted - 1]
  * becomes the next step's `cur_tok`.
- * Returns n_emitted (1 .. SC_MTP_MAX_K + 1) on success, negative on error.
+ * Returns n_emitted (1 .. SC_SPEC_MAX_K + 1) on success, negative on error.
  */
 int sc_spec_step(
     sc_spec_ctx_t                 *ctx,
