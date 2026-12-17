@@ -1,5 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <conio.h>
+#include <io.h>
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
 
 #include "scoria_engine.h"
 #include "scoria_http.h"
@@ -247,6 +253,340 @@ static bool cli_emit_stdout(void *emit_ctx, int32_t token_id, const char *piece,
         fflush(stdout);
     }
     return true;
+}
+
+/* ---- Interactive Terminal Thinking UI (collapsed by default + live [T] peek + /v view) ---- */
+
+typedef enum {
+    SC_UI_INIT = 0,
+    SC_UI_THINK,
+    SC_UI_ANSWER
+} sc_think_stage_t;
+
+typedef struct {
+    sc_think_stage_t stage;
+    bool             live_show;
+    bool             use_ansi;
+    bool             is_tty_in;
+    char            *thought_buf;
+    size_t           thought_len;
+    size_t           thought_cap;
+    size_t           printed_len;
+    uint32_t         thought_toks;
+    LARGE_INTEGER    freq;
+    LARGE_INTEGER    t_think0;
+    double           thought_secs;
+    char             pending[32];
+    size_t           pending_len;
+    bool             answer_started;
+    ULONGLONG        last_draw_ms;
+} sc_think_ui_t;
+
+static void think_ui_init(sc_think_ui_t *ui) {
+    memset(ui, 0, sizeof(*ui));
+    QueryPerformanceFrequency(&ui->freq);
+    ui->is_tty_in = (_isatty(_fileno(stdin)) != 0);
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (hOut != INVALID_HANDLE_VALUE && _isatty(_fileno(stdout)) && GetConsoleMode(hOut, &mode)) {
+        if (SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+            ui->use_ansi = true;
+        }
+    }
+}
+
+static void think_ui_free(sc_think_ui_t *ui) {
+    free(ui->thought_buf);
+    ui->thought_buf = NULL;
+    ui->thought_len = ui->thought_cap = 0U;
+}
+
+static void think_ui_append_thought(sc_think_ui_t *ui, const char *s, size_t n) {
+    if (n == 0U) return;
+    if (ui->thought_len + n + 1U > ui->thought_cap) {
+        size_t nc = ui->thought_cap ? ui->thought_cap * 2U : 4096U;
+        while (nc < ui->thought_len + n + 1U) nc *= 2U;
+        char *nb = (char *)realloc(ui->thought_buf, nc);
+        if (!nb) return;
+        ui->thought_buf = nb;
+        ui->thought_cap = nc;
+    }
+    memcpy(ui->thought_buf + ui->thought_len, s, n);
+    ui->thought_len += n;
+    ui->thought_buf[ui->thought_len] = '\0';
+}
+
+static size_t think_suffix_partial_close(const char *s, size_t len) {
+    static const char tag[] = "</think>";
+    size_t max_k = (len < 7U) ? len : 7U;
+    for (size_t k = max_k; k > 0U; --k) {
+        if (memcmp(s + (len - k), tag, k) == 0) return k;
+    }
+    return 0U;
+}
+
+static void think_ui_draw_status(sc_think_ui_t *ui, bool force) {
+    if (!ui->use_ansi || ui->live_show) return;
+    ULONGLONG now = GetTickCount64();
+    if (!force && (now - ui->last_draw_ms) < 90ULL) return;
+    ui->last_draw_ms = now;
+    LARGE_INTEGER t1;
+    QueryPerformanceCounter(&t1);
+    double secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) / (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
+    static const char spin[4] = { '|', '/', '-', '\\' };
+    char sp = spin[(ui->thought_toks >> 1U) & 3U];
+    if (ui->is_tty_in) {
+        printf("\r\x1b[2K\x1b[36m[Thinking %c | %u tok | %.1fs]\x1b[0m \x1b[90m[T: intip]\x1b[0m",
+               sp, ui->thought_toks, secs);
+    } else {
+        printf("\r\x1b[2K\x1b[36m[Thinking %c | %u tok | %.1fs]\x1b[0m",
+               sp, ui->thought_toks, secs);
+    }
+    fflush(stdout);
+}
+
+static void think_ui_poll_key(sc_think_ui_t *ui) {
+    if (!ui->is_tty_in || ui->stage != SC_UI_THINK) return;
+    while (_kbhit()) {
+        int ch = _getch();
+        if (ch == 0 || ch == 0xE0) {
+            if (_kbhit()) (void)_getch();
+            continue;
+        }
+        if (ch == 't' || ch == 'T') {
+            ui->live_show = !ui->live_show;
+            if (ui->live_show) {
+                if (ui->use_ansi) printf("\r\x1b[2K\x1b[90m--- [Thinking (tekan T sembunyikan)] ---\n");
+                else printf("\n--- [Thinking] ---\n");
+                size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
+                size_t safe_len = ui->thought_len - hold;
+                if (safe_len > 0U) fwrite(ui->thought_buf, 1U, safe_len, stdout);
+                ui->printed_len = safe_len;
+                fflush(stdout);
+            } else {
+                if (ui->use_ansi) printf("\x1b[0m\n");
+                else printf("\n");
+                think_ui_draw_status(ui, true);
+            }
+        }
+    }
+}
+
+static void think_ui_begin_turn(sc_think_ui_t *ui, bool no_think) {
+    ui->thought_len    = 0U;
+    ui->printed_len    = 0U;
+    ui->thought_toks   = 0U;
+    ui->thought_secs   = 0.0;
+    ui->pending_len    = 0U;
+    ui->answer_started = false;
+    ui->last_draw_ms   = 0ULL;
+    QueryPerformanceCounter(&ui->t_think0);
+    if (no_think) {
+        ui->stage = SC_UI_ANSWER;
+        ui->answer_started = true;
+        printf("Scoria> ");
+        fflush(stdout);
+    } else {
+        ui->stage = SC_UI_INIT;
+    }
+}
+
+static void think_ui_print_full(const sc_think_ui_t *ui) {
+    if (ui->thought_len == 0U || !ui->thought_buf) {
+        printf("[scoria] Belum ada thinking di turn terakhir.\n");
+        return;
+    }
+    if (ui->use_ansi) {
+        printf("\x1b[36m=== [Thinking: %u tok | %.1fs] ===\x1b[0m\n\x1b[90m",
+               ui->thought_toks, ui->thought_secs);
+    } else {
+        printf("=== [Thinking: %u tok | %.1fs] ===\n", ui->thought_toks, ui->thought_secs);
+    }
+    fwrite(ui->thought_buf, 1U, ui->thought_len, stdout);
+    if (ui->thought_buf[ui->thought_len - 1U] != '\n') printf("\n");
+    if (ui->use_ansi) printf("\x1b[0m\x1b[36m=== [End Thinking] ===\x1b[0m\n");
+    else printf("=== [End Thinking] ===\n");
+    fflush(stdout);
+}
+
+static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
+    char buf[512];
+    int n = sc_tok_decode(&app->tok, &tid, 1U, buf, sizeof(buf));
+    if (n <= 0) return;
+    size_t len = (size_t)n;
+
+    if (ui->stage == SC_UI_ANSWER) {
+        if (!ui->answer_started) {
+            printf("Scoria> ");
+            ui->answer_started = true;
+        }
+        fwrite(buf, 1U, len, stdout);
+        fflush(stdout);
+        return;
+    }
+
+    if (ui->stage == SC_UI_INIT) {
+        ui->thought_toks++;
+        size_t copy_n = len;
+        if (ui->pending_len + copy_n > sizeof(ui->pending)) {
+            copy_n = sizeof(ui->pending) - ui->pending_len;
+        }
+        memcpy(ui->pending + ui->pending_len, buf, copy_n);
+        ui->pending_len += copy_n;
+
+        size_t ws = 0U;
+        while (ws < ui->pending_len &&
+               (ui->pending[ws] == ' ' || ui->pending[ws] == '\t' ||
+                ui->pending[ws] == '\n' || ui->pending[ws] == '\r')) {
+            ws++;
+        }
+        static const char open_tag[] = "<think>";
+        size_t rem = ui->pending_len - ws;
+        if (rem >= 7U && memcmp(ui->pending + ws, open_tag, 7U) == 0) {
+            ui->stage = SC_UI_THINK;
+            QueryPerformanceCounter(&ui->t_think0);
+            if (ui->live_show) {
+                if (ui->use_ansi) printf("\x1b[90m--- [Thinking (tekan T sembunyikan)] ---\n");
+                else printf("--- [Thinking] ---\n");
+                fflush(stdout);
+            } else {
+                think_ui_draw_status(ui, true);
+            }
+            size_t after = ws + 7U;
+            if (after < ui->pending_len && ui->pending[after] == '\n') after++;
+            if (after < ui->pending_len) {
+                think_ui_append_thought(ui, ui->pending + after, ui->pending_len - after);
+            }
+            if (len > copy_n) {
+                think_ui_append_thought(ui, buf + copy_n, len - copy_n);
+            }
+            ui->pending_len = 0U;
+            return;
+        }
+        if (rem == 0U || (rem < 7U && memcmp(ui->pending + ws, open_tag, rem) == 0 &&
+                          ui->pending_len < sizeof(ui->pending))) {
+            return;
+        }
+        /* No <think> tag: switch directly to answer */
+        ui->stage = SC_UI_ANSWER;
+        ui->thought_toks = 0U;
+        ui->answer_started = true;
+        printf("Scoria> ");
+        fwrite(ui->pending, 1U, ui->pending_len, stdout);
+        if (len > copy_n) fwrite(buf + copy_n, 1U, len - copy_n, stdout);
+        fflush(stdout);
+        ui->pending_len = 0U;
+        return;
+    }
+
+    /* SC_UI_THINK */
+    ui->thought_toks++;
+    think_ui_poll_key(ui);
+    size_t old_len = ui->thought_len;
+    think_ui_append_thought(ui, buf, len);
+    if (!ui->thought_buf) return;
+
+    size_t scan_from = (old_len >= 7U) ? (old_len - 7U) : 0U;
+    size_t close_pos = SIZE_MAX;
+    if (ui->thought_len >= 8U) {
+        for (size_t p = scan_from; p + 8U <= ui->thought_len; ++p) {
+            if (memcmp(ui->thought_buf + p, "</think>", 8U) == 0) {
+                close_pos = p;
+                break;
+            }
+        }
+    }
+
+    if (close_pos != SIZE_MAX) {
+        LARGE_INTEGER t1;
+        QueryPerformanceCounter(&t1);
+        ui->thought_secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
+                           (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
+        if (ui->live_show) {
+            if (close_pos > ui->printed_len) {
+                fwrite(ui->thought_buf + ui->printed_len, 1U, close_pos - ui->printed_len, stdout);
+            }
+            if (ui->use_ansi) {
+                printf("\x1b[0m\n\x1b[36m[Thought: %u tok | %.1fs]\x1b[0m\n",
+                       ui->thought_toks, ui->thought_secs);
+            } else {
+                printf("\n[Thought: %u tok | %.1fs]\n", ui->thought_toks, ui->thought_secs);
+            }
+        } else {
+            if (ui->use_ansi) {
+                printf("\r\x1b[2K\x1b[36m[Thought: %u tok | %.1fs]\x1b[0m \x1b[33m[Ketik /v untuk lihat thinking]\x1b[0m\n",
+                       ui->thought_toks, ui->thought_secs);
+            } else {
+                printf("[Thought: %u tok | %.1fs] [Ketik /v untuk lihat thinking]\n",
+                       ui->thought_toks, ui->thought_secs);
+            }
+        }
+
+        size_t after = close_pos + 8U;
+        while (after < ui->thought_len && (ui->thought_buf[after] == '\n' || ui->thought_buf[after] == '\r')) {
+            after++;
+        }
+        size_t ans_len = ui->thought_len - after;
+        char ans_tmp[512];
+        if (ans_len > sizeof(ans_tmp)) ans_len = sizeof(ans_tmp);
+        if (ans_len > 0U) memcpy(ans_tmp, ui->thought_buf + after, ans_len);
+
+        while (close_pos > 0U &&
+               (ui->thought_buf[close_pos - 1U] == '\n' || ui->thought_buf[close_pos - 1U] == '\r')) {
+            close_pos--;
+        }
+        ui->thought_len = close_pos;
+        ui->thought_buf[ui->thought_len] = '\0';
+
+        ui->stage = SC_UI_ANSWER;
+        ui->answer_started = true;
+        printf("Scoria> ");
+        if (ans_len > 0U) fwrite(ans_tmp, 1U, ans_len, stdout);
+        fflush(stdout);
+        return;
+    }
+
+    if (ui->live_show) {
+        size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
+        size_t safe_len = ui->thought_len - hold;
+        if (safe_len > ui->printed_len) {
+            fwrite(ui->thought_buf + ui->printed_len, 1U, safe_len - ui->printed_len, stdout);
+            fflush(stdout);
+            ui->printed_len = safe_len;
+        }
+    } else {
+        think_ui_draw_status(ui, false);
+    }
+}
+
+static void think_ui_end_turn(sc_think_ui_t *ui) {
+    if (ui->stage == SC_UI_INIT) {
+        ui->answer_started = true;
+        printf("Scoria> ");
+        if (ui->pending_len > 0U) fwrite(ui->pending, 1U, ui->pending_len, stdout);
+        fflush(stdout);
+        ui->pending_len = 0U;
+    } else if (ui->stage == SC_UI_THINK) {
+        LARGE_INTEGER t1;
+        QueryPerformanceCounter(&t1);
+        ui->thought_secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
+                           (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
+        if (ui->live_show) {
+            if (ui->thought_len > ui->printed_len) {
+                fwrite(ui->thought_buf + ui->printed_len, 1U, ui->thought_len - ui->printed_len, stdout);
+            }
+            if (ui->use_ansi) printf("\x1b[0m\n\x1b[33m[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\x1b[0m\n",
+                                     ui->thought_toks, ui->thought_secs);
+            else printf("\n[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\n",
+                        ui->thought_toks, ui->thought_secs);
+        } else {
+            if (ui->use_ansi) printf("\r\x1b[2K\x1b[33m[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\x1b[0m\n",
+                                     ui->thought_toks, ui->thought_secs);
+            else printf("[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\n",
+                        ui->thought_toks, ui->thought_secs);
+        }
+        fflush(stdout);
+    }
 }
 
 static bool find_shards_in_dir(const char *dir, char *s1, size_t cap1, char *s2, size_t cap2) {
@@ -563,10 +903,14 @@ int main(int argc, char **argv) {
         const size_t   hist_cap = (size_t)eff_ctx + 64U;
         int32_t       *hist     = (int32_t *)malloc(hist_cap * sizeof(int32_t));
         size_t         hist_len = 0U;
-        char           line[8192];
+        const size_t   line_cap = 65536U;
+        char          *line     = (char *)malloc(line_cap);
+        sc_think_ui_t  tui;
+        think_ui_init(&tui);
 
         fprintf(stderr,
-                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d, think=%s). Commands: /think, /reset, /exit\n",
+                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d, think=%s).\n"
+                "[scoria] Commands: /v (lihat thinking), /think (on/off), /reset, /exit | Tekan [T] saat thinking untuk intip live.\n",
                 eff_ctx, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0, max_tok,
                 no_think ? "off" : "on");
         sc_engine_reset_state(app.eng);
@@ -575,7 +919,7 @@ int main(int argc, char **argv) {
             g_stop_flag = 0;
             printf("\nYou> ");
             fflush(stdout);
-            if (!fgets(line, (int)sizeof(line), stdin)) {
+            if (!fgets(line, (int)line_cap, stdin)) {
                 printf("\n");
                 break;
             }
@@ -583,6 +927,11 @@ int main(int argc, char **argv) {
             while (llen > 0U && (line[llen - 1U] == '\n' || line[llen - 1U] == '\r')) line[--llen] = '\0';
             if (llen == 0U) continue;
             if (strcmp(line, "/exit") == 0 || strcmp(line, "/quit") == 0) break;
+            if (strcmp(line, "/v") == 0 || strcmp(line, "/view") == 0 ||
+                strcmp(line, "/thought") == 0 || strcmp(line, "/thoughts") == 0) {
+                think_ui_print_full(&tui);
+                continue;
+            }
             if (strcmp(line, "/think") == 0) {
                 no_think = !no_think;
                 fprintf(stderr, "[scoria] thinking mode: %s\n", no_think ? "OFF (direct answer)" : "ON");
@@ -591,6 +940,7 @@ int main(int argc, char **argv) {
             if (strcmp(line, "/reset") == 0) {
                 sc_engine_reset_state(app.eng);
                 hist_len = 0U;
+                tui.thought_len = 0U;
                 fprintf(stderr, "[scoria] conversation cleared.\n");
                 continue;
             }
@@ -606,7 +956,7 @@ int main(int argc, char **argv) {
             }
             int need_ids = sc_tok_encode(&app.tok, msg_buf, strlen(msg_buf), NULL, 0U, true);
             if (need_ids < 0) need_ids = -need_ids;
-            if (hist_len + (size_t)need_ids + (size_t)max_tok + 8U >= hist_cap) {
+            if (hist_len + (size_t)need_ids + 512U >= hist_cap) {
                 fprintf(stderr, "[scoria] context limit reached, resetting conversation.\n");
                 sc_engine_reset_state(app.eng);
                 hist_len = 0U;
@@ -643,40 +993,45 @@ int main(int argc, char **argv) {
             QueryPerformanceFrequency(&qf);
             QueryPerformanceCounter(&qt0);
 
-            printf("Scoria> ");
-            fflush(stdout);
+            int32_t turn_max = max_tok;
+            size_t ctx_room = ((size_t)eff_ctx > hist_len) ? ((size_t)eff_ctx - hist_len) : 0U;
+            if ((size_t)turn_max > ctx_room) turn_max = (int32_t)ctx_room;
+
+            think_ui_begin_turn(&tui, no_think);
             int32_t cur_tok = sc_spec_sample_logits(app.spec, app.logits_buf, &sp);
             int32_t emitted = 0;
             bool hit_stop   = false;
-            if (max_tok > 0) {
+            if (turn_max > 0) {
                 if (is_stop_tok(&app, cur_tok)) {
                     hit_stop = true;
                     if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
                 } else {
-                    cli_emit_stdout(&app, cur_tok, NULL, 0U);
+                    think_ui_feed_tok(&tui, &app, cur_tok);
                     if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
                     emitted++;
                 }
             }
             int32_t step_out[SC_SPEC_MAX_K + 1U];
             sc_spec_step_info_t sinfo;
-            while (!hit_stop && emitted < max_tok && !g_stop_flag) {
+            while (!hit_stop && emitted < turn_max && !g_stop_flag) {
+                think_ui_poll_key(&tui);
                 int n_em = sc_spec_step(app.spec, cur_tok, &sp, step_out, &sinfo);
                 if (n_em <= 0) { fprintf(stderr, "\n[scoria] decode error: %d\n", n_em); break; }
-                for (int j = 0; j < n_em && emitted < max_tok; ++j) {
+                for (int j = 0; j < n_em && emitted < turn_max; ++j) {
                     int32_t tid = step_out[j];
                     if (is_stop_tok(&app, tid)) {
                         hit_stop = true;
                         if (hist_len < hist_cap) hist[hist_len++] = tid;
                         break;
                     }
-                    cli_emit_stdout(&app, tid, NULL, 0U);
+                    think_ui_feed_tok(&tui, &app, tid);
                     if (hist_len < hist_cap) hist[hist_len++] = tid;
                     emitted++;
                 }
                 if (hit_stop) break;
                 cur_tok = step_out[n_em - 1];
             }
+            think_ui_end_turn(&tui);
             if (!hit_stop && app.im_end_id >= 0 && hist_len < hist_cap) {
                 hist[hist_len++] = app.im_end_id;
             }
@@ -688,9 +1043,11 @@ int main(int argc, char **argv) {
             }
             QueryPerformanceCounter(&qt1);
             double secs = (double)(qt1.QuadPart - qt0.QuadPart) / (double)(qf.QuadPart ? qf.QuadPart : 1LL);
-            fprintf(stderr, "\n[%d tok | %.2f tok/s | ctx %zu]\n",
-                    emitted, secs > 1e-6 ? (double)emitted / secs : 0.0, hist_len);
+            fprintf(stderr, "\n[%d tok | %.2f tok/s | ctx %zu/%u]\n",
+                    emitted, secs > 1e-6 ? (double)emitted / secs : 0.0, hist_len, eff_ctx);
         }
+        think_ui_free(&tui);
+        free(line);
         free(hist);
         sc_engine_print_telemetry(app.eng, stderr);
     } else {
