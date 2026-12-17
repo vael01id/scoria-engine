@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-set "CTX=131072"
-set "MAX_CACHE_MIB=0"
+set "CTX=32768"
+set "MAX_CACHE_MIB=7600"
 set "MAX_TOK=32768"
 set "THINK_BUDGET=768"
 set "SHARD1=C:\models\qwen4-35b-a3b\reap160_shard1.gguf"
@@ -14,7 +14,7 @@ set "HOBBIT_EVEN=C:\models\qwen4-35b-a3b\reap160_q2k_even.scpack"
 set "HOBBIT_ODD=D:\scoria_cache\reap160_q2k_odd.scpack"
 set "ACE_PROXY=C:\models\qwen4-35b-a3b\reap_30k.reap"
 
-echo [Scoria] Starting interactive terminal chat (ctx=%CTX% [128K], max_tok=%MAX_TOK% [32K], think_budget=%THINK_BUDGET%, cache=AUTO<=10GB)...
+echo [Scoria] Starting interactive terminal chat (ctx=%CTX%, max_tok=%MAX_TOK%, think_budget=%THINK_BUDGET%, cache=%MAX_CACHE_MIB%MiB^<=10GB)...
 .\build\scoria.exe ^
   -m "%SHARD1%" "%SHARD2%" ^
   -i ^
@@ -26,14 +26,16 @@ echo [Scoria] Starting interactive terminal chat (ctx=%CTX% [128K], max_tok=%MAX
   --mtp 1 ^
   --suffix-tree ^
   --pld-max-k 8 ^
+  --asd-regret 0.8 ^
   --temp 0.6 ^
   --top-k 20 ^
   --top-p 0.95 ^
   --repeat-penalty 1.08 ^
   --presence-penalty 0.4 ^
   --think-budget %THINK_BUDGET% ^
-  --ace-thresh 0.35 ^
-  --ace-min-k 5 ^
+  --ace-thresh 0.55 ^
+  --ace-min-k 4 ^
+  --prune-miss-thresh 0.12 ^
   --ace-proxy "%ACE_PROXY%" ^
   --hot-cache ".\hot_experts_reap.bin" ^
   --pld-cache ".\pld_suffix.bin" ^

@@ -761,8 +761,10 @@ struct sc_engine {
 
     /* Per-position GPU MTP checkpoint tracking */
     uint32_t           ckpt_cap;
+    uint32_t           live_state_slot;
     uint32_t           ckpt_count;
     uint32_t           ckpt_pos[SC_MTP_MAX_CKPTS];
+    uint32_t           ckpt_ring_slot[SC_MTP_MAX_CKPTS];
     int32_t            ckpt_ple_prev[SC_MTP_MAX_CKPTS][2];
     uint32_t           ckpt_pre_pos;
     uint32_t           ckpt_mtp_base;
@@ -1406,7 +1408,9 @@ static inline int shexp_fused_ec(const sc_gpu_layer_t *L) {
 
 static const sc_vk_pipeline_t *matvec_pipe(const sc_engine_t *eng, uint32_t type, bool is_q4k_soa, uint32_t M, uint32_t K) {
     uint32_t ms = m_spec_idx(M);
-    bool w64 = (K >= 2048U) && (eng->vk.max_subgroup_size >= 64U);
+    /* Q4_K / Q5_K use 64 elems/lane -> K=2048 saturates 32 lanes (Wave64 leaves 32 lanes idle). */
+    const uint32_t w64_k = (type == SC_TYPE_Q4_K || type == SC_TYPE_Q5_K) ? 4096U : 2048U;
+    bool w64 = (K >= w64_k) && (eng->vk.max_subgroup_size >= 64U);
     switch (type) {
         case SC_TYPE_F32:    return &eng->p_mv_f32;
         case SC_TYPE_F16:    return &eng->p_mv_f16;
@@ -1969,6 +1973,7 @@ typedef struct {
     bool            is_repromote;
     bool            stage_src_from_t1b;
     bool            gpu_written_staging;
+    bool            t1bt2_done;
 } sc_pending_promo_t;
 
 static bool copy_buf_on_compute(
@@ -2035,6 +2040,7 @@ static void execute_promotions(
             const sc_cache_xfer_t *xf = &pl->xfers[order[oi]];
             if (xf->kind == SC_XFER_DEMOTE) {
                 if (xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
+                    if (pr->t1bt2_done) continue;
                     if (gpu_copies > 0) {
                         sc_vk_cmd_barrier_transfer_to_compute(cmd);
                         uint64_t sv = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -3141,6 +3147,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         set_err(err_buf, err_cap, "state_slab alloc (%llu B) failed", (unsigned long long)st_total);
         return -3;
     }
+    /* Zero-copy O(1) state slot ring helpers (live_state_slot in [0..ckpt_cap]) */
+    eng->live_state_slot = eng->ckpt_cap;
     for (uint32_t r = 0; r < eng->n_recr; ++r) {
         eng->recr[r].ssm_bda  = eng->state_slab.bda + eng->recr[r].ssm_off;
         eng->recr[r].conv_bda = eng->state_slab.bda + eng->recr[r].conv_off;
@@ -3163,6 +3171,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             }
         }
     }
+    eng->live_state_slot = eng->ckpt_cap;
 
     /* 4. Allocate Compute Scratch slab (heap[0], 72 MiB for P=512 + SC_PF_SUB=64 Phase A) */
     uint64_t scratch_sz = 72ULL * 1024ULL * 1024ULL;
@@ -3592,6 +3601,45 @@ static void record_mem_peaks(sc_engine_t *eng) {
     }
 }
 
+static VkBuffer state_slot_buf(
+    const sc_engine_t *eng,
+    uint32_t           slot,
+    uint64_t          *out_off,
+    VkDeviceAddress   *out_bda
+) {
+    if (slot < eng->ckpt_cap && eng->ckpt_slab.buffer != VK_NULL_HANDLE) {
+        uint64_t off = (uint64_t)slot * eng->state_slab.size;
+        if (out_off) *out_off = off;
+        if (out_bda) *out_bda = eng->ckpt_slab.bda + off;
+        return eng->ckpt_slab.buffer;
+    }
+    if (out_off) *out_off = 0ULL;
+    if (out_bda) *out_bda = eng->state_slab.bda;
+    return eng->state_slab.buffer;
+}
+
+static void set_live_state_slot(sc_engine_t *eng, uint32_t slot) {
+    VkDeviceAddress base_bda = 0ULL;
+    (void)state_slot_buf(eng, slot, NULL, &base_bda);
+    eng->live_state_slot = slot;
+    for (uint32_t r = 0U; r < eng->n_recr; ++r) {
+        eng->recr[r].ssm_bda  = base_bda + eng->recr[r].ssm_off;
+        eng->recr[r].conv_bda = base_bda + eng->recr[r].conv_off;
+    }
+    eng->ple_hist_bda = base_bda + eng->ple_hist_off;
+}
+
+static bool ensure_live_in_state_slab(sc_engine_t *eng) {
+    if (eng->live_state_slot == eng->ckpt_cap) return true;
+    uint64_t src_off = 0ULL;
+    VkBuffer src_buf = state_slot_buf(eng, eng->live_state_slot, &src_off, NULL);
+    if (!copy_buf_on_compute(eng, src_buf, src_off, eng->state_slab.buffer, 0ULL, eng->state_slab.size)) {
+        return false;
+    }
+    set_live_state_slot(eng, eng->ckpt_cap);
+    return true;
+}
+
 void sc_engine_reset_state(sc_engine_t *eng) {
     if (!eng) return;
     flush_open_cmd(eng);
@@ -3600,6 +3648,7 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     xfer_wait(eng, eng->xfer_val);
     markov_drain_unused(eng);
 
+    set_live_state_slot(eng, eng->ckpt_cap);
     VkCommandBuffer cmd = comp_begin(eng);
     vkCmdFillBuffer(cmd, eng->state_slab.buffer, 0, eng->state_slab.size, 0U);
     sc_vk_cmd_barrier_transfer_to_compute(cmd);
@@ -4572,6 +4621,56 @@ static void cmd_dispatch_expert_batch(
 
 /* Record promotions directly onto an OPEN command buffer (zero extra submit+wait!).
  * Returns true if recorded inline into cmd (caller keeps cmd open), false if synced fallback ran. */
+/* Execute T1B->T2 CPU copies during Wave B I/O wait only when no earlier promo aliases dst or T1B src. */
+static void run_promo_t1bt2_cpu_safe(
+    sc_engine_t        *eng,
+    sc_pending_promo_t *promos,
+    uint32_t            n_promos
+) {
+    for (uint32_t i = 0; i < n_promos; ++i) {
+        sc_pending_promo_t    *pr = &promos[i];
+        const sc_cache_plan_t *pl = &pr->plan;
+        bool has_t1bt2 = false, safe = true;
+        for (uint32_t j = 0; j < pl->n_xfers && safe; ++j) {
+            const sc_cache_xfer_t *xf = &pl->xfers[j];
+            if (xf->kind != SC_XFER_DEMOTE || xf->src.tier != SC_TIER_1B || xf->dst.tier != SC_TIER_2) continue;
+            has_t1bt2 = true;
+            for (uint32_t pi = 0; pi < i && safe; ++pi) {
+                const sc_cache_plan_t *ppl = &promos[pi].plan;
+                for (uint32_t pj = 0; pj < ppl->n_xfers; ++pj) {
+                    const sc_cache_xfer_t *pxf = &ppl->xfers[pj];
+                    if (pxf->kind == SC_XFER_LOAD_NVME && pxf->dst.tier == SC_TIER_2 &&
+                        pxf->dst.host_ptr == xf->dst.host_ptr) {
+                        safe = false;
+                        break;
+                    }
+                    if (pxf->dst.tier == SC_TIER_1B &&
+                        pxf->dst.pool == xf->src.pool &&
+                        pxf->dst.slab_id == xf->src.slab_id &&
+                        pxf->dst.slot_offset == xf->src.slot_offset) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!has_t1bt2 || !safe) continue;
+        for (uint32_t j = 0; j < pl->n_xfers; ++j) {
+            const sc_cache_xfer_t *xf = &pl->xfers[j];
+            if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
+                eng->prof_promo_t1bt2++;
+                if (xf->src.host_ptr && xf->dst.host_ptr) {
+                    double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+                    promo_pool_wait_dst(&eng->promo_pool, xf->dst.host_ptr);
+                    promo_pool_sync_copy(&eng->promo_pool, xf->dst.host_ptr, xf->src.host_ptr, xf->nbytes);
+                    if (eng->cfg.enable_profile) eng->prof_promo_t1bt2_ms += now_ms(eng) - t0;
+                }
+            }
+        }
+        pr->t1bt2_done = true;
+    }
+}
+
 static bool record_promotions_inline(
     sc_engine_t        *eng,
     VkCommandBuffer     cmd,
@@ -4681,15 +4780,17 @@ static bool record_promotions_inline(
     for (uint32_t i = 0; i < n_promos; ++i) {
         const sc_pending_promo_t *pr = &promos[i];
         const sc_cache_plan_t    *pl = &pr->plan;
-        for (uint32_t j = 0; j < pl->n_xfers; ++j) {
-            const sc_cache_xfer_t *xf = &pl->xfers[j];
-            if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
-                eng->prof_promo_t1bt2++;
-                if (xf->src.host_ptr && xf->dst.host_ptr) {
-                    double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-                    promo_pool_wait_dst(&eng->promo_pool, xf->dst.host_ptr);
-                    promo_pool_sync_copy(&eng->promo_pool, xf->dst.host_ptr, xf->src.host_ptr, xf->nbytes);
-                    if (eng->cfg.enable_profile) eng->prof_promo_t1bt2_ms += now_ms(eng) - t0;
+        if (!pr->t1bt2_done) {
+            for (uint32_t j = 0; j < pl->n_xfers; ++j) {
+                const sc_cache_xfer_t *xf = &pl->xfers[j];
+                if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
+                    eng->prof_promo_t1bt2++;
+                    if (xf->src.host_ptr && xf->dst.host_ptr) {
+                        double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+                        promo_pool_wait_dst(&eng->promo_pool, xf->dst.host_ptr);
+                        promo_pool_sync_copy(&eng->promo_pool, xf->dst.host_ptr, xf->src.host_ptr, xf->nbytes);
+                        if (eng->cfg.enable_profile) eng->prof_promo_t1bt2_ms += now_ms(eng) - t0;
+                    }
                 }
             }
         }
@@ -4861,6 +4962,34 @@ static bool record_promotions_inline(
     return true;
 }
 
+static void append_miss_promo(
+    sc_engine_t           *eng,
+    uint32_t               cl,
+    const sc_active_exp_t *a,
+    bool                   is_mtp_q4k,
+    sc_pending_promo_t    *promos,
+    uint32_t              *io_n_promos
+) {
+    sc_pending_promo_t *pr = &promos[*io_n_promos];
+    memset(pr, 0, sizeof(*pr));
+    if (sc_cache_insert(eng->cache, cl, a->eid, &pr->plan) == 0) {
+        if (pr->plan.evicted_any) {
+            eng->in_cache[pr->plan.evicted_layer][pr->plan.evicted_expert]     = 0U;
+            eng->in_cache_q2k[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
+        }
+        eng->in_cache[cl][a->eid]     = 1U;
+        eng->in_cache_q2k[cl][a->eid] = a->is_q2k ? 1U : 0U;
+        pr->st_slot             = a->st_slot;
+        pr->src_is_padded       = true;
+        pr->gpu_written_staging = is_mtp_q4k;
+        pr->cache_layer         = cl;
+        pr->eid                 = a->eid;
+        memcpy(pr->loc, a->loc, sizeof(pr->loc));
+        memcpy(pr->data_off, a->data_off, sizeof(pr->data_off));
+        (*io_n_promos)++;
+    }
+}
+
 static uint32_t alloc_staging_slot_or_reclaim(
     sc_engine_t           *eng,
     bool                  *st_used,
@@ -5023,13 +5152,15 @@ static int run_gpu_layer(
                 };
                 sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p2, (hc * D + 127U) / 128U, 1U, 1U);
                 if (m < n_save) {
+                    uint64_t live_off = 0ULL;
+                    VkBuffer live_buf = state_slot_buf(eng, eng->live_state_slot, &live_off, NULL);
                     sc_vk_cmd_barrier_compute_to_transfer(cmd);
                     VkBufferCopy cc = {
-                        eng->ple_hist_off,
+                        live_off + eng->ple_hist_off,
                         (uint64_t)(ckpt_base + m) * eng->state_slab.size + eng->ple_hist_off,
                         eng->state_ple_bytes
                     };
-                    vkCmdCopyBuffer(cmd, eng->state_slab.buffer, eng->ckpt_slab.buffer, 1U, &cc);
+                    vkCmdCopyBuffer(cmd, live_buf, eng->ckpt_slab.buffer, 1U, &cc);
                     cmd_barrier_ckpt_post_copy(cmd);
                 } else {
                     sc_vk_cmd_barrier_compute(cmd);
@@ -5625,6 +5756,10 @@ static int run_gpu_layer(
     uint32_t   moe_ts_pairs = 0U;
     cmd = VK_NULL_HANDLE;
 
+    sc_pending_promo_t promos[SC_MAX_BATCH_GPU * 16U];
+    uint32_t n_promos = 0U;
+    bool     early_misses_done = false;
+
     if (!has_followup) {
         cmd = comp_begin(eng);
         cmd_ts_reset_begin(eng, cmd, 16U);
@@ -5704,6 +5839,20 @@ static int run_gpu_layer(
                 cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
                                           false, L, shexp_is_q8, shexp_g);
             }
+        }
+
+        /* Overlap S3-FIFO miss planning + T1B->T2 CPU copies with in-flight NVMe/Wave A instead of idling GPU! */
+        if (remain_io > 0U && !is_mtp_q4k) {
+            double pt_early = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+            for (uint32_t u = 0; u < n_act; ++u) {
+                const sc_active_exp_t *a = &act[u];
+                if (!a->is_miss_io) continue;
+                if (save_ckpts && a->rw[0] == 0.0f && a->rw[1] == 0.0f) continue;
+                append_miss_promo(eng, cl, a, false, promos, &n_promos);
+            }
+            run_promo_t1bt2_cpu_safe(eng, promos, n_promos);
+            early_misses_done = true;
+            if (eng->cfg.enable_profile) eng->prof_promo_ms += now_ms(eng) - pt_early;
         }
 
         /* ---- Wave B: Poll IoRing CQ & Queue Remaining Misses in Zero-Wait Overlapped Passes ---- */
@@ -5796,32 +5945,13 @@ static int run_gpu_layer(
     markov_drain_layer(eng, il, (il + 1U == eng->n_trunk));
 
     /* ---- Phase C: Plan S3-FIFO Promotions WHILE Hits Still Pinned (Zero Eviction of Active Slots!), Then Unpin ---- */
-    sc_pending_promo_t promos[SC_MAX_BATCH_GPU * 16U];
-    uint32_t n_promos = 0;
-
     uint32_t n_t1b_promos = 0U, n_t2_promos = 0U;
     for (uint32_t u = 0; u < n_act; ++u) {
         const sc_active_exp_t *a = &act[u];
         if (a->is_miss_io) {
+            if (early_misses_done) continue;
             if (save_ckpts && a->rw[0] == 0.0f && a->rw[1] == 0.0f) continue;
-            sc_pending_promo_t *pr = &promos[n_promos];
-            memset(pr, 0, sizeof(*pr));
-            if (sc_cache_insert(eng->cache, cl, a->eid, &pr->plan) == 0) {
-                if (pr->plan.evicted_any) {
-                    eng->in_cache[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
-                    eng->in_cache_q2k[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
-                }
-                eng->in_cache[cl][a->eid]     = 1U;
-                eng->in_cache_q2k[cl][a->eid] = a->is_q2k ? 1U : 0U;
-                pr->st_slot             = a->st_slot;
-                pr->src_is_padded       = true;
-                pr->gpu_written_staging = is_mtp_q4k;
-                pr->cache_layer         = cl;
-                pr->eid           = a->eid;
-                memcpy(pr->loc, a->loc, sizeof(pr->loc));
-                memcpy(pr->data_off, a->data_off, sizeof(pr->data_off));
-                n_promos++;
-            }
+            append_miss_promo(eng, cl, a, is_mtp_q4k, promos, &n_promos);
         } else if (a->is_hit_gpu && a->cslot.tier == SC_TIER_1B && a->cslot.freq >= 3U &&
                    eng->exp_freq[cl][a->eid] >= 4U && n_t1b_promos < 1U) {
             /* GPU-only T1B <-> T1A swap with hysteresis: only evict colder T1A victim (freq <= 1) */
@@ -5898,6 +6028,7 @@ static int forward_chunk_gpu(
     uint32_t       gpu_h_slot_base,
     bool           save_ckpts,
     uint32_t       ckpt_base,
+    uint32_t       ckpt_phys_base,
     uint32_t       n_save
 ) {
     if (M == 0U || M > SC_MAX_BATCH_GPU) return -1;
@@ -5928,6 +6059,7 @@ static int forward_chunk_gpu(
             eng->ple_prev_tok[0] = tokens[m];
             if (save_ckpts && m < n_save) {
                 eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
+                eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_phys_base + m;
                 eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
                 eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
             }
@@ -5951,6 +6083,7 @@ static int forward_chunk_gpu(
     } else if (save_ckpts && n_save > 0U) {
         for (uint32_t m = 0; m < n_save; ++m) {
             eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
+            eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_phys_base + m;
             eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
             eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
         }
@@ -5979,7 +6112,7 @@ static int forward_chunk_gpu(
     uint32_t prev_top0 = SC_N_EXPERTS;
     for (uint32_t il = 0; il < eng->n_trunk; ++il) {
         int rc = run_gpu_layer(eng, il, pos0, M, has_ple_pending, ple_io_tag, ple_row_offs, &prev_top0,
-                               save_ckpts, ckpt_base, n_save);
+                               save_ckpts, ckpt_phys_base, n_save);
         if (rc != 0) { flush_open_cmd(eng); return rc; }
         if (eng->layers[il].has_ple) has_ple_pending = false;
     }
@@ -6155,17 +6288,31 @@ static int forward_tokens_impl(
             uint32_t chunk = n_tokens - done;
             if (chunk > SC_MAX_BATCH_GPU) chunk = SC_MAX_BATCH_GPU;
             uint32_t n_save = 0U;
+            uint32_t ck_phys_base = 0U;
             if (save_ckpts && done < eng->ckpt_cap) {
                 uint32_t want  = (done + chunk < n_tokens) ? chunk : (chunk - 1U);
                 uint32_t avail = eng->ckpt_cap - done;
                 n_save = (want < avail) ? want : avail;
+                if (n_save > 0U) {
+                    if (n_tokens > SC_MAX_BATCH_GPU) {
+                        if (!ensure_live_in_state_slab(eng)) return -2;
+                        ck_phys_base = done;
+                    } else if (eng->live_state_slot >= n_save) {
+                        ck_phys_base = 0U;
+                    } else if (eng->live_state_slot + 1U + n_save <= eng->ckpt_cap) {
+                        ck_phys_base = eng->live_state_slot + 1U;
+                    } else {
+                        if (!ensure_live_in_state_slab(eng)) return -2;
+                        ck_phys_base = 0U;
+                    }
+                }
             }
             float   *lg = out_logits  ? (out_logits  + (size_t)done * vocab)  : NULL;
             float   *hn = out_h_nextn ? (out_h_nextn + (size_t)done * hc_dim) : NULL;
             int32_t *gi = out_ids     ? (out_ids     + (size_t)done * stride) : NULL;
             uint32_t gh_base = (eng->has_mtp && done + chunk <= SC_SPEC_MAX_VERIFY_M) ? done : UINT32_MAX;
             int rc = forward_chunk_gpu(eng, tokens + done, chunk, want_logits, false, lg, gi, top3, out_regrets, hn, false, gh_base,
-                                       save_ckpts && n_save > 0U, done, n_save);
+                                       save_ckpts && n_save > 0U, done, ck_phys_base, n_save);
             if (rc != 0) return rc;
             done += chunk;
         }
@@ -6477,6 +6624,7 @@ static int forward_prefill_chunk_gpu(
     promo_pool_wait_all(&eng->promo_pool);
     markov_drain_unused(eng);
     eng->pending_ffn_combine = false;
+    if (!ensure_live_in_state_slab(eng)) return -2;
     if (eng->cfg.enable_profile) eng->prof_pf_sync_ms += now_ms(eng) - t_psync0;
 
     const sc_hparams_t *hp = &eng->hp;
@@ -6507,6 +6655,7 @@ static int forward_prefill_chunk_gpu(
     /* 2. Precompute exact sequential PLE row IDs for all P tokens (+ optional GPU checkpoint metadata) */
     if (save_ckpts && save_pre_ckpt0 && eng->ckpt_cap >= 1U) {
         eng->ckpt_pos[0]         = pos0;
+        eng->ckpt_ring_slot[0]   = 0U;
         eng->ckpt_ple_prev[0][0] = eng->ple_prev_tok[0];
         eng->ckpt_ple_prev[0][1] = eng->ple_prev_tok[1];
     }
@@ -6522,6 +6671,7 @@ static int forward_prefill_chunk_gpu(
             eng->ple_prev_tok[0] = tokens[m];
             if (save_ckpts && m < n_save) {
                 eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
+                eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_base + m;
                 eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
                 eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
             }
@@ -6529,6 +6679,7 @@ static int forward_prefill_chunk_gpu(
     } else if (save_ckpts && n_save > 0U) {
         for (uint32_t m = 0U; m < n_save; ++m) {
             eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
+            eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_base + m;
             eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
             eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
         }
@@ -7584,7 +7735,7 @@ int sc_engine_prefill(
                                        NULL, false, NULL,
                                        is_last ? out_last_h_nextn : NULL,
                                        true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
-                                       false, 0U, 0U);
+                                       false, 0U, 0U, 0U);
             if (rc != 0) return rc;
             done += chunk;
         }
@@ -7865,12 +8016,14 @@ int sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap)
     xfer_wait(eng, eng->xfer_val);
     markov_drain_unused(eng);
 
-    /* Copy heap[0] state_slab -> staging_slab -> host VirtualAlloc in <= 64 MiB chunks */
+    /* Copy live state slot -> staging_slab -> host VirtualAlloc in <= 64 MiB chunks */
+    uint64_t live_off = 0ULL;
+    VkBuffer live_buf = state_slot_buf(eng, eng->live_state_slot, &live_off, NULL);
     uint64_t done = 0;
     while (done < eng->state_slab.size) {
         uint64_t chunk = eng->state_slab.size - done;
         if (chunk > SC_UPLOAD_CHUNK_BYTES) chunk = SC_UPLOAD_CHUNK_BYTES;
-        if (!copy_buf_on_compute(eng, eng->state_slab.buffer, done,
+        if (!copy_buf_on_compute(eng, live_buf, live_off + done,
                                  eng->staging_slab.buffer, 0ULL, chunk)) {
             return -2;
         }
@@ -7916,6 +8069,7 @@ int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t 
         return 0;
     }
 
+    set_live_state_slot(eng, eng->ckpt_cap);
     uint64_t done = 0;
     while (done < eng->state_slab.size) {
         uint64_t chunk = eng->state_slab.size - done;
@@ -7965,11 +8119,8 @@ int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
             if (eng->ckpt_pos[c] == new_pos) { found = c; break; }
         }
         if (found != UINT32_MAX && eng->ckpt_slab.buffer != VK_NULL_HANDLE) {
-            if (!copy_buf_on_compute(eng, eng->ckpt_slab.buffer,
-                                     (uint64_t)found * eng->state_slab.size,
-                                     eng->state_slab.buffer, 0ULL, eng->state_slab.size)) {
-                return -2;
-            }
+            /* Zero-copy O(1) slot swap: promote ckpt_ring_slot[found] directly as live state! */
+            set_live_state_slot(eng, eng->ckpt_ring_slot[found]);
             eng->pos             = new_pos;
             eng->ple_prev_tok[0] = eng->ckpt_ple_prev[found][0];
             eng->ple_prev_tok[1] = eng->ckpt_ple_prev[found][1];

@@ -68,6 +68,14 @@ typedef struct {
     uint32_t n_valid;
 } sc_pld_file_hdr_t;
 
+#define SC_SPARSE_PROB_MAX 256U
+
+typedef struct {
+    uint32_t n;
+    int32_t  id[SC_SPARSE_PROB_MAX];
+    float    p[SC_SPARSE_PROB_MAX];
+} sc_sparse_prob_t;
+
 struct sc_spec_ctx {
     sc_spec_backend_t be;
     sc_spec_config_t  cfg;
@@ -103,6 +111,8 @@ struct sc_spec_ctx {
     float          *target_probs;  /* lazily allocated: [vocab_size] */
     float          *resid_probs;   /* lazily allocated: [vocab_size] */
     sc_prob_item_t *cand_buf;      /* lazily allocated: [vocab_size] */
+    sc_sparse_prob_t draft_sp[SC_MTP_MAX_K];
+    sc_sparse_prob_t target_sp;
 
     /* Telemetry counters */
     uint64_t total_steps;
@@ -607,6 +617,68 @@ static inline bool sample_has_penalty(const sc_spec_sample_params_t *sp) {
     return sp && (sp->repeat_penalty > 1.0f || sp->presence_penalty > 0.0f);
 }
 
+static inline float apply_one_penalty(float v, float rp, float pp) {
+    if (rp > 1.0f) v = (v > 0.0f) ? (v / rp) : (v * rp);
+    if (pp > 0.0f) v -= pp;
+    return v;
+}
+
+static uint32_t gather_penalty_tokens(
+    const sc_spec_ctx_t *ctx,
+    const int32_t       *extra,
+    uint32_t             n_extra,
+    int32_t              seen[144],
+    uint64_t             bloom[64]
+) {
+    const uint32_t V = ctx->be.vocab_size;
+    uint32_t n_seen = 0U;
+    if (bloom) memset(bloom, 0, 64U * sizeof(uint64_t));
+    size_t h_end = ctx->hist_len;
+    size_t h_beg = (h_end > 128U) ? (h_end - 128U) : 0U;
+    for (size_t k = h_beg; k < h_end && n_seen < 144U; ++k) {
+        int32_t t = ctx->hist[k];
+        if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
+        bool dup = false;
+        for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
+        if (!dup) {
+            seen[n_seen++] = t;
+            if (bloom) {
+                uint32_t u = (uint32_t)t;
+                bloom[(u >> 6U) & 63U] |= (1ULL << (u & 63U));
+            }
+        }
+    }
+    for (uint32_t k = 0U; k < n_extra && n_seen < 144U; ++k) {
+        int32_t t = extra[k];
+        if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
+        bool dup = false;
+        for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
+        if (!dup) {
+            seen[n_seen++] = t;
+            if (bloom) {
+                uint32_t u = (uint32_t)t;
+                bloom[(u >> 6U) & 63U] |= (1ULL << (u & 63U));
+            }
+        }
+    }
+    return n_seen;
+}
+
+static inline bool is_penalized_token(
+    uint32_t        id,
+    const int32_t  *seen,
+    uint32_t        n_seen,
+    const uint64_t  bloom[64]
+) {
+    if (n_seen == 0U) return false;
+    if (((bloom[(id >> 6U) & 63U] >> (id & 63U)) & 1ULL) == 0ULL) return false;
+    int32_t tid = (int32_t)id;
+    for (uint32_t s = 0U; s < n_seen; ++s) {
+        if (seen[s] == tid) return true;
+    }
+    return false;
+}
+
 static void apply_penalties_buf(
     const sc_spec_ctx_t           *ctx,
     const sc_spec_sample_params_t *sp,
@@ -621,31 +693,11 @@ static void apply_penalties_buf(
 
     const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
     const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
-
     int32_t  seen[144];
-    uint32_t n_seen = 0U;
-    size_t   h_end  = ctx->hist_len;
-    size_t   h_beg  = (h_end > 128U) ? (h_end - 128U) : 0U;
-    for (size_t k = h_beg; k < h_end && n_seen < 144U; ++k) {
-        int32_t t = ctx->hist[k];
-        if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
-        bool dup = false;
-        for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
-        if (!dup) seen[n_seen++] = t;
-    }
-    for (uint32_t k = 0U; k < n_extra && n_seen < 144U; ++k) {
-        int32_t t = extra[k];
-        if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
-        bool dup = false;
-        for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
-        if (!dup) seen[n_seen++] = t;
-    }
+    uint32_t n_seen = gather_penalty_tokens(ctx, extra, n_extra, seen, NULL);
     for (uint32_t s = 0U; s < n_seen; ++s) {
         int32_t t = seen[s];
-        float   v = dst[t];
-        if (rp > 1.0f) v = (v > 0.0f) ? (v / rp) : (v * rp);
-        if (pp > 0.0f) v -= pp;
-        dst[t] = v;
+        dst[t] = apply_one_penalty(dst[t], rp, pp);
     }
 }
 
@@ -656,6 +708,40 @@ static int32_t argmax_logits(const float *logits, uint32_t vocab_size) {
         if (logits[i] > bval) {
             bval = logits[i];
             best = (int32_t)i;
+        }
+    }
+    return best;
+}
+
+static int32_t argmax_penalized(
+    const sc_spec_ctx_t           *ctx,
+    const sc_spec_sample_params_t *sp,
+    const float                   *logits,
+    const int32_t                 *extra,
+    uint32_t                       n_extra
+) {
+    const uint32_t V = ctx->be.vocab_size;
+    if (!sample_has_penalty(sp)) return argmax_logits(logits, V);
+
+    const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+    const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+    int32_t  seen[144];
+    uint64_t bloom[64];
+    uint32_t n_seen = gather_penalty_tokens(ctx, extra, n_extra, seen, bloom);
+    if (n_seen == 0U) return argmax_logits(logits, V);
+
+    int32_t best = 0;
+    float   bval = -FLT_MAX;
+    for (uint32_t i = 0U; i < V; ++i) {
+        float v = logits[i];
+        if (v > bval) {
+            if (is_penalized_token(i, seen, n_seen, bloom)) {
+                v = apply_one_penalty(v, rp, pp);
+            }
+            if (v > bval) {
+                bval = v;
+                best = (int32_t)i;
+            }
         }
     }
     return best;
@@ -690,18 +776,131 @@ static int ensure_stochastic_bufs(sc_spec_ctx_t *ctx, bool need_cand) {
     return 0;
 }
 
-static int logits_to_probs(
+static int logits_to_probs_ex(
     sc_spec_ctx_t                 *ctx,
     const float                   *logits,
     const sc_spec_sample_params_t *sp,
     float                         *probs,
+    sc_sparse_prob_t              *sp_out,
     const int32_t                 *extra,
     uint32_t                       n_extra
 ) {
-    const uint32_t V       = ctx->be.vocab_size;
-    const float    inv_t   = 1.0f / sp->temperature;
-    const bool     use_pen = sample_has_penalty(sp);
-    const float   *src_lg  = logits;
+    const uint32_t V         = ctx->be.vocab_size;
+    const float    inv_t     = 1.0f / sp->temperature;
+    const bool     use_pen   = sample_has_penalty(sp);
+    const bool     need_topk = (sp->top_k > 0) && ((uint32_t)sp->top_k < V);
+    const bool     need_topp = (sp->top_p > 0.0f) && (sp->top_p < 1.0f);
+
+    if (sp_out) sp_out->n = 0U;
+
+    /* Fast single-cutoff sparse softmax for large vocabularies (Qwen4 V=248K):
+     * Avoids 1 MB memcpy, 248K expf() calls, and dense buffer writes/scans. */
+    if (sp_out && V > 2048U && need_topk && (uint32_t)sp->top_k <= SC_SPARSE_PROB_MAX) {
+        const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+        const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+        int32_t  seen[144];
+        uint64_t bloom[64];
+        uint32_t n_seen = use_pen ? gather_penalty_tokens(ctx, extra, n_extra, seen, bloom) : 0U;
+
+        float   max_v   = -FLT_MAX;
+        int32_t max_id  = 0;
+        for (uint32_t i = 0U; i < V; ++i) {
+            float v = logits[i];
+            if (isfinite(v) && v > max_v) {
+                if (n_seen > 0U && is_penalized_token(i, seen, n_seen, bloom)) {
+                    v = apply_one_penalty(v, rp, pp);
+                }
+                if (v > max_v) {
+                    max_v  = v;
+                    max_id = (int32_t)i;
+                }
+            }
+        }
+        if (max_v == -FLT_MAX) {
+            sp_out->n = 1U;
+            sp_out->id[0] = 0;
+            sp_out->p[0]  = 1.0f;
+            return 0;
+        }
+
+        const float max_z    = max_v * inv_t;
+        const float raw_cut  = (max_z - 21.0f) * sp->temperature;
+        if (!ctx->cand_buf) {
+            ctx->cand_buf = (sc_prob_item_t *)malloc((size_t)V * sizeof(sc_prob_item_t));
+            if (!ctx->cand_buf) return -1;
+        }
+        sc_prob_item_t *cand = ctx->cand_buf;
+        uint32_t nc  = 0U;
+        double   sum = 0.0;
+        for (uint32_t i = 0U; i < V; ++i) {
+            float v = logits[i];
+            if (!isfinite(v) || v < raw_cut) continue;
+            if (n_seen > 0U && is_penalized_token(i, seen, n_seen, bloom)) {
+                v = apply_one_penalty(v, rp, pp);
+                if (v < raw_cut) continue;
+            }
+            float e = expf(v * inv_t - max_z);
+            if (e > 0.0f) {
+                cand[nc].p  = e;
+                cand[nc].id = i;
+                sum += (double)e;
+                nc++;
+            }
+        }
+        if (sum <= 0.0 || nc == 0U) {
+            sp_out->n = 1U;
+            sp_out->id[0] = max_id;
+            sp_out->p[0]  = 1.0f;
+            return 0;
+        }
+        const double inv_sum = 1.0 / sum;
+        uint32_t n_filt = 0U;
+        for (uint32_t i = 0U; i < nc; ++i) {
+            float p = (float)((double)cand[i].p * inv_sum);
+            if (p > 1e-8f) {
+                cand[n_filt].p  = p;
+                cand[n_filt].id = cand[i].id;
+                n_filt++;
+            }
+        }
+        if (n_filt == 0U) {
+            sp_out->n = 1U;
+            sp_out->id[0] = max_id;
+            sp_out->p[0]  = 1.0f;
+            return 0;
+        }
+        qsort(cand, n_filt, sizeof(sc_prob_item_t), cmp_prob_desc);
+        if ((uint32_t)sp->top_k < n_filt) n_filt = (uint32_t)sp->top_k;
+        if (need_topp) {
+            double   cum  = 0.0;
+            uint32_t keep = 0U;
+            for (uint32_t i = 0U; i < n_filt; ++i) {
+                cum += (double)cand[i].p;
+                keep = i + 1U;
+                if (cum >= (double)sp->top_p) break;
+            }
+            if (keep < 1U) keep = 1U;
+            n_filt = keep;
+        }
+        double kept_sum = 0.0;
+        for (uint32_t i = 0U; i < n_filt; ++i) kept_sum += (double)cand[i].p;
+        if (kept_sum <= 0.0) {
+            sp_out->n = 1U;
+            sp_out->id[0] = (int32_t)cand[0].id;
+            sp_out->p[0]  = 1.0f;
+        } else {
+            const double inv_kept = 1.0 / kept_sum;
+            sp_out->n = n_filt;
+            for (uint32_t i = 0U; i < n_filt; ++i) {
+                sp_out->id[i] = (int32_t)cand[i].id;
+                sp_out->p[i]  = (float)((double)cand[i].p * inv_kept);
+            }
+        }
+        return 0;
+    }
+
+    if (ensure_stochastic_bufs(ctx, true) != 0) return -1;
+    const float *src_lg = logits;
     if (use_pen) {
         apply_penalties_buf(ctx, sp, logits, probs, extra, n_extra);
         src_lg = probs;
@@ -735,8 +934,6 @@ static int logits_to_probs(
         probs[i] = (float)((double)probs[i] * inv_sum);
     }
 
-    const bool need_topk = (sp->top_k > 0) && ((uint32_t)sp->top_k < V);
-    const bool need_topp = (sp->top_p > 0.0f) && (sp->top_p < 1.0f);
     if (!need_topk && !need_topp) return 0;
 
     if (ensure_stochastic_bufs(ctx, true) != 0) return -1;
@@ -811,6 +1008,23 @@ static int32_t sample_from_probs(sc_spec_ctx_t *ctx, const float *probs) {
         }
     }
     return last_nz;
+}
+
+static inline float sparse_prob_of(const sc_sparse_prob_t *sp, int32_t id) {
+    for (uint32_t i = 0U; i < sp->n; ++i) {
+        if (sp->id[i] == id) return sp->p[i];
+    }
+    return 0.0f;
+}
+
+static int32_t sample_from_sparse(sc_spec_ctx_t *ctx, const sc_sparse_prob_t *sp) {
+    const double u = rng_uniform01(&ctx->rng);
+    double cdf = 0.0;
+    for (uint32_t i = 0U; i < sp->n; ++i) {
+        cdf += (double)sp->p[i];
+        if (u < cdf) return sp->id[i];
+    }
+    return (sp->n > 0U) ? sp->id[sp->n - 1U] : 0;
 }
 
 /* ---- Public API ---- */
@@ -1004,19 +1218,20 @@ int32_t sc_spec_sample_logits(
 ) {
     if (!ctx || !logits) return 0;
     if (!sp || sp->temperature <= 0.0f) {
-        if (sample_has_penalty(sp) && ensure_stochastic_bufs(ctx, false) == 0) {
-            apply_penalties_buf(ctx, sp, logits, ctx->target_probs, NULL, 0U);
-            return argmax_logits(ctx->target_probs, ctx->be.vocab_size);
-        }
-        return argmax_logits(logits, ctx->be.vocab_size);
+        return sample_has_penalty(sp)
+             ? argmax_penalized(ctx, sp, logits, NULL, 0U)
+             : argmax_logits(logits, ctx->be.vocab_size);
     }
-    if (ensure_stochastic_bufs(ctx, false) != 0) {
-        return argmax_logits(logits, ctx->be.vocab_size);
+    const uint32_t V = ctx->be.vocab_size;
+    if (!(V > 2048U && sp->top_k > 0 && (uint32_t)sp->top_k <= SC_SPARSE_PROB_MAX)) {
+        if (ensure_stochastic_bufs(ctx, false) != 0) return argmax_logits(logits, V);
     }
-    if (logits_to_probs(ctx, logits, sp, ctx->target_probs, NULL, 0U) != 0) {
-        return argmax_logits(logits, ctx->be.vocab_size);
+    if (logits_to_probs_ex(ctx, logits, sp, ctx->target_probs, &ctx->target_sp, NULL, 0U) != 0) {
+        return argmax_logits(logits, V);
     }
-    return sample_from_probs(ctx, ctx->target_probs);
+    return (ctx->target_sp.n > 0U)
+         ? sample_from_sparse(ctx, &ctx->target_sp)
+         : sample_from_probs(ctx, ctx->target_probs);
 }
 
 uint32_t sc_spec_prompt_lookup(
@@ -1060,6 +1275,28 @@ uint32_t sc_spec_prompt_lookup(
         }
     }
     return 0U;
+}
+
+static bool try_asd_stochastic_sparse(
+    const sc_spec_ctx_t   *ctx,
+    int32_t                d,
+    double                 p_d,
+    float                  asd_thresh,
+    float                 *cum_regret,
+    const sc_sparse_prob_t *sp
+) {
+    if (asd_thresh <= 0.0f || d < 0 || (uint32_t)d >= ctx->be.vocab_size ||
+        p_d <= 0.0 || is_asd_protected(ctx, d) || !sp || sp->n == 0U) {
+        return false;
+    }
+    if (is_asd_protected(ctx, sp->id[0])) return false;
+    double max_p = (double)sp->p[0];
+    float regret = (max_p > p_d) ? (float)(log(max_p) - log(p_d)) : 0.0f;
+    if (regret <= asd_thresh && (*cum_regret + regret) <= asd_thresh) {
+        *cum_regret += regret;
+        return true;
+    }
+    return false;
 }
 
 static bool try_asd_stochastic(
@@ -1107,7 +1344,8 @@ int sc_spec_step(
     const bool  use_asd     = (asd_thresh > 0.0f);
     const uint32_t V        = ctx->be.vocab_size;
 
-    if ((!greedy || has_penalty) && ensure_stochastic_bufs(ctx, false) != 0) return -2;
+    if ((!greedy && !(V > 2048U && sp->top_k > 0 && (uint32_t)sp->top_k <= SC_SPARSE_PROB_MAX)) &&
+        ensure_stochastic_bufs(ctx, false) != 0) return -2;
     if (hist_push(ctx, cur_tok) != 0) return -2;
 
     const uint32_t pre_pos = ctx->pos;
@@ -1170,16 +1408,16 @@ int sc_spec_step(
                 if (j >= k_pld) {
                     int32_t d_tok = 0;
                     if (greedy) {
-                        if (has_penalty) {
-                            apply_penalties_buf(ctx, sp, ctx->draft_logits, ctx->target_probs, batch + 1U, j);
-                            d_tok = argmax_logits(ctx->target_probs, V);
-                        } else {
-                            d_tok = argmax_logits(ctx->draft_logits, V);
-                        }
+                        d_tok = has_penalty
+                              ? argmax_penalized(ctx, sp, ctx->draft_logits, batch + 1U, j)
+                              : argmax_logits(ctx->draft_logits, V);
                     } else {
-                        float *q_buf = ctx->draft_probs + (size_t)j * (size_t)V;
-                        if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf, batch + 1U, j) != 0) return -3;
-                        d_tok = sample_from_probs(ctx, q_buf);
+                        float *q_buf = ctx->draft_probs ? (ctx->draft_probs + (size_t)j * (size_t)V) : NULL;
+                        if (logits_to_probs_ex(ctx, ctx->draft_logits, sp, q_buf, &ctx->draft_sp[j],
+                                               batch + 1U, j) != 0) return -3;
+                        d_tok = (ctx->draft_sp[j].n > 0U)
+                              ? sample_from_sparse(ctx, &ctx->draft_sp[j])
+                              : sample_from_probs(ctx, q_buf);
                     }
                     batch[1U + j] = d_tok;
                     k_drafted++;
@@ -1221,14 +1459,10 @@ int sc_spec_step(
         for (uint32_t i = 0U; i < k_drafted; ++i) {
             const int32_t d = batch[1U + i];
             const float *tl_raw = ctx->logits_all + (size_t)i * (size_t)V;
-            const float *tl = tl_raw;
-            if (!use_gpu_greedy && has_penalty) {
-                apply_penalties_buf(ctx, sp, tl_raw, ctx->target_probs, batch + 1U, i);
-                tl = ctx->target_probs;
-            }
             int32_t t_tok = use_gpu_greedy
                           ? greedy_ids[i]
-                          : argmax_logits(tl, V);
+                          : (has_penalty ? argmax_penalized(ctx, sp, tl_raw, batch + 1U, i)
+                                         : argmax_logits(tl_raw, V));
             if (t_tok == d) {
                 out_tokens[accepted++] = t_tok;
             } else if (use_asd && d >= 0 && (uint32_t)d < V &&
@@ -1236,10 +1470,21 @@ int sc_spec_step(
                 float regret = 1e30f;
                 if (use_gpu_greedy) {
                     regret = step_regrets[i];
-                } else {
-                    if (isfinite(tl[t_tok]) && isfinite(tl[d])) {
-                        regret = (tl[t_tok] > tl[d]) ? (tl[t_tok] - tl[d]) : 0.0f;
+                } else if (!has_penalty) {
+                    if (isfinite(tl_raw[t_tok]) && isfinite(tl_raw[d])) {
+                        regret = (tl_raw[t_tok] > tl_raw[d]) ? (tl_raw[t_tok] - tl_raw[d]) : 0.0f;
                     }
+                } else {
+                    const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+                    const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+                    int32_t seen[144];
+                    uint64_t bloom[64];
+                    uint32_t ns = gather_penalty_tokens(ctx, batch + 1U, i, seen, bloom);
+                    float vt = tl_raw[t_tok];
+                    float vd = tl_raw[d];
+                    if (is_penalized_token((uint32_t)t_tok, seen, ns, bloom)) vt = apply_one_penalty(vt, rp, pp);
+                    if (is_penalized_token((uint32_t)d, seen, ns, bloom))     vd = apply_one_penalty(vd, rp, pp);
+                    if (isfinite(vt) && isfinite(vd)) regret = (vt > vd) ? (vt - vd) : 0.0f;
                 }
                 if (regret <= asd_thresh && (cum_regret + regret) <= asd_thresh) {
                     cum_regret += regret;
@@ -1255,32 +1500,58 @@ int sc_spec_step(
             }
         }
         /* All k drafts accepted -> emit bonus token from logits_all[k] */
-        if (!use_gpu_greedy && has_penalty) {
-            apply_penalties_buf(ctx, sp, ctx->logits_all + (size_t)k_drafted * (size_t)V,
-                                ctx->target_probs, batch + 1U, k_drafted);
-            next_tok = argmax_logits(ctx->target_probs, V);
+        if (use_gpu_greedy) {
+            next_tok = greedy_ids[k_drafted];
         } else {
-            next_tok = use_gpu_greedy
-                     ? greedy_ids[k_drafted]
-                     : argmax_logits(ctx->logits_all + (size_t)k_drafted * (size_t)V, V);
+            const float *tl_raw = ctx->logits_all + (size_t)k_drafted * (size_t)V;
+            next_tok = has_penalty
+                     ? argmax_penalized(ctx, sp, tl_raw, batch + 1U, k_drafted)
+                     : argmax_logits(tl_raw, V);
         }
     } else {
         for (uint32_t i = 0U; i < k_drafted; ++i) {
             const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
-            if (logits_to_probs(ctx, t_logits, sp, ctx->target_probs, batch + 1U, i) != 0) return -4;
+            if (logits_to_probs_ex(ctx, t_logits, sp, ctx->target_probs, &ctx->target_sp,
+                                   batch + 1U, i) != 0) return -4;
 
             const int32_t d    = batch[1U + i];
             const bool    d_ok = (d >= 0) && ((uint32_t)d < V);
-            const double  p_d  = d_ok ? (double)ctx->target_probs[d] : 0.0;
+            const bool    sp_t = (ctx->target_sp.n > 0U);
+            const double  p_d  = d_ok ? (double)(sp_t ? sparse_prob_of(&ctx->target_sp, d) : ctx->target_probs[d]) : 0.0;
             const double  u    = rng_uniform01(&ctx->rng);
 
             if (i < k_pld) {
                 /* Point-mass draft Q(d)=1: accept w.p. P(d); else ASD gate or residual P(x)/(1-P(d)) */
                 if (d_ok && u < p_d) {
                     out_tokens[accepted++] = d;
-                } else if (use_asd && try_asd_stochastic(ctx, d, p_d, asd_thresh, &cum_regret)) {
+                } else if (use_asd && (sp_t ? try_asd_stochastic_sparse(ctx, d, p_d, asd_thresh, &cum_regret, &ctx->target_sp)
+                                            : try_asd_stochastic(ctx, d, p_d, asd_thresh, &cum_regret))) {
                     out_tokens[accepted++] = d;
                     step_asd++;
+                } else if (sp_t) {
+                    sc_sparse_prob_t resid_sp;
+                    resid_sp.n = 0U;
+                    double sum_r = 0.0;
+                    for (uint32_t r = 0U; r < ctx->target_sp.n; ++r) {
+                        int32_t rid = ctx->target_sp.id[r];
+                        float rv = (d_ok && rid == d) ? 0.0f : ctx->target_sp.p[r];
+                        if (rv > 0.0f) {
+                            resid_sp.id[resid_sp.n] = rid;
+                            resid_sp.p[resid_sp.n]  = rv;
+                            resid_sp.n++;
+                            sum_r += (double)rv;
+                        }
+                    }
+                    if (sum_r > 1e-12) {
+                        const double inv_r = 1.0 / sum_r;
+                        for (uint32_t r = 0U; r < resid_sp.n; ++r) {
+                            resid_sp.p[r] = (float)((double)resid_sp.p[r] * inv_r);
+                        }
+                        next_tok = sample_from_sparse(ctx, &resid_sp);
+                    } else {
+                        next_tok = sample_from_sparse(ctx, &ctx->target_sp);
+                    }
+                    goto verify_done;
                 } else {
                     double sum_r = 0.0;
                     for (uint32_t v = 0U; v < V; ++v) {
@@ -1301,13 +1572,40 @@ int sc_spec_step(
                 }
             } else {
                 /* General MTP draft Q: accept w.p. min(1, P(d)/Q(d)); else ASD gate or norm(max(0, P - Q)) */
-                const float *q_buf = ctx->draft_probs + (size_t)i * (size_t)V;
-                const double q_d   = d_ok ? (double)q_buf[d] : 0.0;
+                const sc_sparse_prob_t *q_sp = &ctx->draft_sp[i];
+                const bool use_sp_both = sp_t && (q_sp->n > 0U);
+                const float *q_buf = ctx->draft_probs ? (ctx->draft_probs + (size_t)i * (size_t)V) : NULL;
+                const double q_d   = d_ok ? (double)(use_sp_both ? sparse_prob_of(q_sp, d) : q_buf[d]) : 0.0;
                 if (q_d > 0.0 && (u * q_d < p_d)) {
                     out_tokens[accepted++] = d;
-                } else if (use_asd && try_asd_stochastic(ctx, d, p_d, asd_thresh, &cum_regret)) {
+                } else if (use_asd && (sp_t ? try_asd_stochastic_sparse(ctx, d, p_d, asd_thresh, &cum_regret, &ctx->target_sp)
+                                            : try_asd_stochastic(ctx, d, p_d, asd_thresh, &cum_regret))) {
                     out_tokens[accepted++] = d;
                     step_asd++;
+                } else if (use_sp_both) {
+                    sc_sparse_prob_t resid_sp;
+                    resid_sp.n = 0U;
+                    double sum_r = 0.0;
+                    for (uint32_t r = 0U; r < ctx->target_sp.n; ++r) {
+                        int32_t rid = ctx->target_sp.id[r];
+                        float diff = ctx->target_sp.p[r] - sparse_prob_of(q_sp, rid);
+                        if (diff > 0.0f) {
+                            resid_sp.id[resid_sp.n] = rid;
+                            resid_sp.p[resid_sp.n]  = diff;
+                            resid_sp.n++;
+                            sum_r += (double)diff;
+                        }
+                    }
+                    if (sum_r > 1e-12) {
+                        const double inv_r = 1.0 / sum_r;
+                        for (uint32_t r = 0U; r < resid_sp.n; ++r) {
+                            resid_sp.p[r] = (float)((double)resid_sp.p[r] * inv_r);
+                        }
+                        next_tok = sample_from_sparse(ctx, &resid_sp);
+                    } else {
+                        next_tok = sample_from_sparse(ctx, &ctx->target_sp);
+                    }
+                    goto verify_done;
                 } else {
                     double sum_r = 0.0;
                     for (uint32_t v = 0U; v < V; ++v) {
@@ -1330,11 +1628,13 @@ int sc_spec_step(
             }
         }
         /* All k drafts accepted -> sample bonus token from logits_all[k] */
-        if (logits_to_probs(ctx, ctx->logits_all + (size_t)k_drafted * (size_t)V, sp,
-                            ctx->target_probs, batch + 1U, k_drafted) != 0) {
+        if (logits_to_probs_ex(ctx, ctx->logits_all + (size_t)k_drafted * (size_t)V, sp,
+                               ctx->target_probs, &ctx->target_sp, batch + 1U, k_drafted) != 0) {
             return -4;
         }
-        next_tok = sample_from_probs(ctx, ctx->target_probs);
+        next_tok = (ctx->target_sp.n > 0U)
+                 ? sample_from_sparse(ctx, &ctx->target_sp)
+                 : sample_from_probs(ctx, ctx->target_probs);
     }
 
 verify_done:
