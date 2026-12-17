@@ -80,6 +80,19 @@ int sc_reap_select_kept_experts(
     sc_reap_layer_summary_t    *out_summary
 );
 
+/*
+ * Extract per-layer normalized mean L2 activation proxies [n_trunk, stride_experts] (P5-2 ACE).
+ * Falls back to 1.0f for missing/invalid path or uncalibrated experts.
+ * Maps 256-expert .reap stats onto pruned models (cf->n_experts > n_experts) automatically.
+ */
+int sc_reap_load_proxies(
+    const char *path,
+    uint32_t    n_trunk,
+    uint32_t    n_experts,
+    uint32_t    stride_experts,
+    float      *out_proxies
+);
+
 #ifdef __cplusplus
 }
 #endif

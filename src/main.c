@@ -308,6 +308,9 @@ static void print_usage(void) {
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --hobbit-thresh <f>      P4-5b optional router-weight threshold keeping high-w misses full-prec\n"
         "  --reap-calib <path>      P4-6a opt-in REAP activation*router-gate calibration collector (.reap)\n"
+        "  --ace-thresh <f>         P5-2 opt-in ACE token-adaptive expert skip threshold (0.0 = OFF)\n"
+        "  --ace-min-k <n>          P5-2 minimum kept experts per token (default 5)\n"
+        "  --ace-proxy <path>       P5-2 optional .reap file for per-expert L2 activation proxies\n"
     );
 }
 
@@ -431,6 +434,12 @@ int main(int argc, char **argv) {
             ecfg.hobbit_full_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--reap-calib") == 0 && i + 1 < argc) {
             ecfg.reap_calib_path = argv[++i];
+        } else if (strcmp(argv[i], "--ace-thresh") == 0 && i + 1 < argc) {
+            ecfg.ace_thresh = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--ace-min-k") == 0 && i + 1 < argc) {
+            ecfg.ace_min_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--ace-proxy") == 0 && i + 1 < argc) {
+            ecfg.ace_proxy_path = argv[++i];
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();

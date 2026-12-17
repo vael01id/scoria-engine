@@ -13,8 +13,9 @@ set "EVEN_PACK=C:\models\qwen4-35b-a3b\reap160_even.scpack"
 set "ODD_PACK=D:\scoria_cache\reap160_odd.scpack"
 set "HOBBIT_EVEN=C:\models\qwen4-35b-a3b\reap160_q2k_even.scpack"
 set "HOBBIT_ODD=D:\scoria_cache\reap160_q2k_odd.scpack"
+set "ACE_PROXY=C:\models\qwen4-35b-a3b\reap_30k.reap"
 
-echo [Scoria] Starting OpenAI server (REAP-160 + HOBBIT) on http://127.0.0.1:%PORT%/v1 (ctx=%CTX%, cache=%MAX_CACHE_MIB% MiB)...
+echo [Scoria] Starting OpenAI server (REAP-160 + HOBBIT + ACE) on http://127.0.0.1:%PORT%/v1 (ctx=%CTX%, cache=%MAX_CACHE_MIB% MiB)...
 .\build\scoria.exe ^
   -m "%SHARD1%" "%SHARD2%" ^
   --serve %PORT% ^
@@ -27,6 +28,9 @@ echo [Scoria] Starting OpenAI server (REAP-160 + HOBBIT) on http://127.0.0.1:%PO
   --suffix-tree ^
   --pld-max-k 8 ^
   --asd-regret 0.8 ^
+  --ace-thresh 0.35 ^
+  --ace-min-k 5 ^
+  --ace-proxy "%ACE_PROXY%" ^
   --hot-cache ".\hot_experts_reap.bin" ^
   --pld-cache ".\pld_suffix.bin" ^
   --expert-stripe "%EVEN_PACK%" "%ODD_PACK%" ^

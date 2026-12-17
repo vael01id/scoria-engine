@@ -540,9 +540,47 @@ static void test_reap_gpu_norms(void) {
 }
 #endif
 
+static void test_reap_load_proxies(void) {
+    float p_fb[2U * 8U];
+    CHECK(sc_reap_load_proxies(NULL, 2U, 4U, 8U, p_fb) == 0, "NULL path fallback failed");
+    for (uint32_t i = 0U; i < 16U; ++i) CHECK(p_fb[i] == 1.0f, "fallback proxy must be 1.0");
+
+    sc_reap_calib_file_t *cf = (sc_reap_calib_file_t *)calloc(1U, sizeof(sc_reap_calib_file_t));
+    CHECK(cf != NULL, "OOM");
+    sc_reap_calib_init(cf, 2U, 6U, 1U, 2U);
+    /* Active experts 1, 3, 5 (mean_act_norm = 2.0, 4.0, 6.0 -> layer mean = 4.0 -> proxies 0.5, 1.0, 1.5) */
+    cf->stats[0][1].count = 2ULL; cf->stats[0][1].sum_reap = 2.0; cf->stats[0][1].sum_act_norm = 4.0;
+    cf->stats[0][3].count = 2ULL; cf->stats[0][3].sum_reap = 4.0; cf->stats[0][3].sum_act_norm = 8.0;
+    cf->stats[0][5].count = 2ULL; cf->stats[0][5].sum_reap = 6.0; cf->stats[0][5].sum_act_norm = 12.0;
+
+    char tmp_dir[MAX_PATH], tmp_path[MAX_PATH];
+    DWORD tn = GetTempPathA(MAX_PATH, tmp_dir);
+    CHECK(tn > 0 && tn < MAX_PATH, "GetTempPathA failed");
+    snprintf(tmp_path, sizeof(tmp_path), "%sscoria_test_ace_proxy.reap", tmp_dir);
+    DeleteFileA(tmp_path);
+    CHECK(sc_reap_calib_save_merge(cf, tmp_path) == 0, "save proxy .reap failed");
+
+    /* Direct 6 -> 6 load */
+    float p6[8] = {0};
+    CHECK(sc_reap_load_proxies(tmp_path, 1U, 6U, 8U, p6) == 0, "direct load failed");
+    CHECK(fabsf(p6[0] - 1.0f) < 1e-6f && fabsf(p6[1] - 0.5f) < 1e-6f &&
+          fabsf(p6[3] - 1.0f) < 1e-6f && fabsf(p6[5] - 1.5f) < 1e-6f, "direct proxy values mismatch");
+
+    /* Pruned 6 -> 3 remap (keeps 1, 3, 5 -> slots 0, 1, 2) */
+    float p3[8] = {0};
+    CHECK(sc_reap_load_proxies(tmp_path, 1U, 3U, 8U, p3) == 0, "remapped load failed");
+    CHECK(fabsf(p3[0] - 0.5f) < 1e-6f && fabsf(p3[1] - 1.0f) < 1e-6f && fabsf(p3[2] - 1.5f) < 1e-6f,
+          "remapped proxy values mismatch");
+
+    DeleteFileA(tmp_path);
+    free(cf);
+    printf("PASS: ACE L2 proxy extraction, normalization, fallback, and 256->pruned remap\n");
+}
+
 int main(void) {
     test_reap_format_and_merge();
     test_reap_select_kept();
+    test_reap_load_proxies();
     test_reap_prune_tool_roundtrip();
 #ifdef SCORIA_HAS_VK
     test_reap_gpu_norms();

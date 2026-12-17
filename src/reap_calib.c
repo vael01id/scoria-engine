@@ -186,3 +186,55 @@ int sc_reap_select_kept_experts(
     }
     return 0;
 }
+
+int sc_reap_load_proxies(
+    const char *path,
+    uint32_t    n_trunk,
+    uint32_t    n_experts,
+    uint32_t    stride_experts,
+    float      *out_proxies
+) {
+    if (!out_proxies || n_trunk == 0U || n_experts == 0U || stride_experts < n_experts) return -1;
+    const size_t total = (size_t)n_trunk * (size_t)stride_experts;
+    for (size_t i = 0; i < total; ++i) out_proxies[i] = 1.0f;
+    if (!path || path[0] == '\0') return 0;
+
+    sc_reap_calib_file_t *cf = (sc_reap_calib_file_t *)malloc(sizeof(sc_reap_calib_file_t));
+    if (!cf) return -2;
+    if (sc_reap_calib_load(path, cf) != 0 || cf->n_trunk < n_trunk || cf->n_experts < n_experts) {
+        free(cf);
+        return -3;
+    }
+
+    uint32_t kept_ids[SC_N_EXPERTS];
+    for (uint32_t l = 0U; l < n_trunk; ++l) {
+        const bool remap = (cf->n_experts > n_experts);
+        if (remap) {
+            if (sc_reap_select_kept_experts(cf, l, cf->n_experts, n_experts, NULL, kept_ids, NULL) != 0) {
+                continue;
+            }
+        }
+        double raw[SC_N_EXPERTS];
+        double sum = 0.0;
+        uint32_t cnt = 0U;
+        for (uint32_t e = 0U; e < n_experts; ++e) {
+            uint32_t src_e = remap ? kept_ids[e] : e;
+            double v = sc_reap_mean_act_norm(&cf->stats[l][src_e]);
+            raw[e] = v;
+            if (v > 0.0 && isfinite(v)) {
+                sum += v;
+                cnt++;
+            }
+        }
+        if (cnt == 0U || sum <= 0.0) continue;
+        double inv_mean = (double)cnt / sum;
+        float *dst = out_proxies + (size_t)l * stride_experts;
+        for (uint32_t e = 0U; e < n_experts; ++e) {
+            if (raw[e] > 0.0 && isfinite(raw[e])) {
+                dst[e] = (float)(raw[e] * inv_mean);
+            }
+        }
+    }
+    free(cf);
+    return 0;
+}

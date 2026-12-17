@@ -38,6 +38,9 @@ typedef struct {
     const char *hobbit_odd_path;         /* P4-5b opt-in: odd-eid Q2_K shadow .scpack (D:) */
     float       hobbit_full_thresh;      /* P4-5b optional: >0 keeps misses w/ max(rw)>=thresh full-prec */
     const char *reap_calib_path;         /* P4-6a opt-in: REAP streaming calibration output (.reap) */
+    float       ace_thresh;              /* P5-2 opt-in: 0.0 = lossless; >0 skips tail experts < thresh*w0*p0 */
+    uint32_t    ace_min_k;               /* P5-2 opt-in: minimum kept experts per token (default 5U) */
+    const char *ace_proxy_path;          /* P5-2 optional: .reap file for per-expert L2 proxies (NULL -> 1.0f) */
 } sc_engine_config_t;
 
 typedef struct {
@@ -56,6 +59,7 @@ typedef struct {
     double   nvme_mb_per_tok;
     uint64_t total_expert_lookups;
     uint64_t experts_pruned;
+    double   ace_avg_k;
     uint64_t markov_prefetch_submitted;
     uint64_t markov_prefetch_hits;
     uint64_t hobbit_q2k_loads;

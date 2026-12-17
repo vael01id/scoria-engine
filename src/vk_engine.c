@@ -756,6 +756,7 @@ struct sc_engine {
     uint32_t           exp_freq[SC_N_LAYERS][SC_N_EXPERTS];
     uint64_t           exp_freq_tokens;
     struct sc_reap_state *reap; /* P4-6a opt-in REAP calibration collector (NULL when disabled) */
+    float             *ace_proxies; /* P5-2 opt-in [n_trunk, SC_N_EXPERTS] L2 proxies (NULL when OFF) */
 
     /* Per-position GPU MTP checkpoint tracking */
     uint32_t           ckpt_cap;
@@ -791,6 +792,8 @@ struct sc_engine {
     double             decode_ms;
     uint64_t           total_expert_lookups;
     uint64_t           experts_pruned;
+    uint64_t           ace_k_sum;
+    uint64_t           ace_k_cnt;
     uint64_t           markov_pf_submitted;
     uint64_t           markov_pf_hits;
     double             prof_ple_ms;
@@ -3553,6 +3556,9 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.n_threads          = 0U;
     c.max_ckpt_slots     = -1;
     c.hobbit_full_thresh = 0.0f;
+    c.ace_thresh         = 0.0f;
+    c.ace_min_k          = 5U;
+    c.ace_proxy_path     = NULL;
     return c;
 }
 
@@ -4009,6 +4015,17 @@ int sc_engine_create(
                            eng->n_trunk, eng->hp.n_experts_used);
         fprintf(stderr, "[scoria] REAP streaming calibration ON -> %s\n", cfg->reap_calib_path);
     }
+    if (cfg->ace_thresh > 0.0f) {
+        eng->ace_proxies = (float *)malloc((size_t)eng->n_trunk * SC_N_EXPERTS * sizeof(float));
+        if (!eng->ace_proxies) { set_err(err_buf, err_cap, "OOM ace_proxies"); sc_engine_destroy(eng); return -2; }
+        if (sc_reap_load_proxies(cfg->ace_proxy_path, eng->n_trunk, eng->hp.n_experts,
+                                 SC_N_EXPERTS, eng->ace_proxies) != 0 && cfg->ace_proxy_path) {
+            fprintf(stderr, "[scoria] WARN: ACE proxy '%s' invalid; using 1.0f fallback\n", cfg->ace_proxy_path);
+        }
+        fprintf(stderr, "[scoria] ACE token-adaptive expert skip ON (thresh=%.3f, min_k=%u, proxy=%s)\n",
+                cfg->ace_thresh, cfg->ace_min_k ? cfg->ace_min_k : 1U,
+                cfg->ace_proxy_path ? cfg->ace_proxy_path : "none(1.0)");
+    }
 
     const sc_tensor_info_t *te = sc_gguf_find_tensor(eng->gguf, "token_embd.weight");
     if (!te) {
@@ -4275,6 +4292,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     free(eng->mtp_rq_tmp);
     free(eng->markov);
     free(eng->reap);
+    free(eng->ace_proxies);
     free(eng->kv_tokens);
     free(eng);
 }
@@ -4832,6 +4850,52 @@ static uint32_t alloc_staging_slot_or_reclaim(
     return alloc_staging_slot(eng, st_used);
 }
 
+static void apply_ace_skip_token(
+    sc_engine_t    *eng,
+    uint32_t        il,
+    uint32_t        top_k,
+    const uint32_t *top_ids,
+    float          *top_w
+) {
+    if (eng->cfg.ace_thresh <= 0.0f || il >= eng->n_trunk || top_k == 0U) return;
+    uint32_t min_k = eng->cfg.ace_min_k;
+    if (min_k < 1U) min_k = 1U;
+    if (min_k > top_k) min_k = top_k;
+
+    const uint32_t n_exp = layer_n_experts(eng, il);
+    const float *prox = eng->ace_proxies ? (eng->ace_proxies + (size_t)il * SC_N_EXPERTS) : NULL;
+    float p0 = (prox && top_ids[0] < n_exp) ? prox[top_ids[0]] : 1.0f;
+    float cutoff = eng->cfg.ace_thresh * (top_w[0] * p0);
+
+    bool pruned_any = false;
+    uint32_t kept = 0U;
+    for (uint32_t k = 0U; k < min_k; ++k) {
+        if (top_w[k] > 0.0f) kept++;
+    }
+    for (uint32_t k = min_k; k < top_k; ++k) {
+        if (top_w[k] <= 0.0f) continue;
+        uint32_t eid = top_ids[k];
+        float pk = (prox && eid < n_exp) ? prox[eid] : 1.0f;
+        if ((top_w[k] * pk) < cutoff) {
+            top_w[k] = 0.0f;
+            pruned_any = true;
+            eng->experts_pruned++;
+        } else {
+            kept++;
+        }
+    }
+    if (pruned_any) {
+        float wsum = 0.0f;
+        for (uint32_t k = 0U; k < top_k; ++k) wsum += top_w[k];
+        if (wsum > 0.0f) {
+            float inv = 1.0f / wsum;
+            for (uint32_t k = 0U; k < top_k; ++k) top_w[k] *= inv;
+        }
+    }
+    eng->ace_k_sum += (uint64_t)kept;
+    eng->ace_k_cnt += 1ULL;
+}
+
 static int run_gpu_layer(
     sc_engine_t *eng,
     uint32_t     il,
@@ -5312,13 +5376,18 @@ static int run_gpu_layer(
     }
     if (io_prev_top0_exp) *io_prev_top0_exp = top_ids[0][0];
 
-    /* Phase 6 Opt-in Cache-Aware Tail Pruning (ranks 7-8 NVMe misses < prune_miss_thresh) */
+    /* P5-2 Opt-in ACE Token-Adaptive Expert Skipping + Phase 6 Cache-Aware Tail Pruning */
+    if (eng->cfg.ace_thresh > 0.0f && il < eng->n_trunk) {
+        for (uint32_t m = 0; m < M; ++m) {
+            apply_ace_skip_token(eng, il, top_k, top_ids[m], top_w[m]);
+        }
+    }
     if (eng->cfg.prune_miss_thresh > 0.0f && top_k >= 8U) {
         for (uint32_t m = 0; m < M; ++m) {
             bool pruned_any = false;
             for (uint32_t k = top_k - 2U; k < top_k; ++k) {
                 uint32_t eid = top_ids[m][k];
-                if (!eng->in_cache[cl][eid] && top_w[m][k] < eng->cfg.prune_miss_thresh) {
+                if (top_w[m][k] > 0.0f && !eng->in_cache[cl][eid] && top_w[m][k] < eng->cfg.prune_miss_thresh) {
                     top_w[m][k] = 0.0f;
                     pruned_any = true;
                     eng->experts_pruned++;
@@ -6914,18 +6983,31 @@ static int forward_prefill_chunk_gpu(
         uint32_t *map_bar = (uint32_t *)eng->bar_pf_ctrl_ptr;
         int32_t   eid_to_u[SC_N_EXPERTS];
         memset(eid_to_u, 0xFF, sizeof(eid_to_u));
-        uint32_t n_exps = 0U;
+        uint8_t   pf_skip[SC_PREFILL_MAX_P][16];
+        uint32_t  n_exps = 0U;
         for (uint32_t m = 0U; m < P; ++m) {
+            uint32_t id_m[16];
+            float    w_m[16];
+            for (uint32_t k = 0U; k < top_k; ++k) {
+                id_m[k] = eng->rb_router_ids[m * top_k + k];
+                w_m[k]  = eng->rb_router_w[m * top_k + k];
+            }
             if (eng->markov && il > 0U && pf_prev_top0[m] < SC_N_EXPERTS) {
                 markov_observe(eng, il - 1U, pf_prev_top0[m]);
                 for (uint32_t k = 0U; k < top_k; ++k) {
-                    markov_update(eng, il - 1U, pf_prev_top0[m], eng->rb_router_ids[m * top_k + k]);
+                    markov_update(eng, il - 1U, pf_prev_top0[m], id_m[k]);
                 }
             }
-            pf_prev_top0[m] = eng->rb_router_ids[m * top_k + 0U];
+            pf_prev_top0[m] = id_m[0];
+            apply_ace_skip_token(eng, il, top_k, id_m, w_m);
             for (uint32_t k = 0U; k < top_k; ++k) {
-                uint32_t eid = eng->rb_router_ids[m * top_k + k];
-                float    rw  = eng->rb_router_w[m * top_k + k];
+                if (w_m[k] <= 0.0f) {
+                    pf_skip[m][k] = 1U;
+                    continue;
+                }
+                pf_skip[m][k] = 0U;
+                uint32_t eid = id_m[k];
+                float    rw  = w_m[k];
                 int32_t  u   = eid_to_u[eid];
                 if (u < 0) {
                     u = (int32_t)n_exps++;
@@ -6954,6 +7036,10 @@ static int forward_prefill_chunk_gpu(
         memset(exp_cursor, 0, sizeof(exp_cursor));
         for (uint32_t m = 0U; m < P; ++m) {
             for (uint32_t k = 0U; k < top_k; ++k) {
+                if (pf_skip[m][k] != 0U) {
+                    map_bar[m * top_k + k] = UINT32_MAX;
+                    continue;
+                }
                 uint32_t eid = eng->rb_router_ids[m * top_k + k];
                 int32_t  u   = eid_to_u[eid];
                 map_bar[m * top_k + k] = exps[u].out_slot_base + exp_cursor[u]++;
@@ -7902,6 +7988,8 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->decode_forwarded_tokens = 0;
     eng->total_expert_lookups = 0;
     eng->experts_pruned       = 0;
+    eng->ace_k_sum            = 0;
+    eng->ace_k_cnt            = 0;
     eng->markov_pf_submitted  = 0;
     eng->markov_pf_hits       = 0;
     eng->hobbit_q2k_loads     = 0;
@@ -7942,6 +8030,7 @@ void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out)
 
     out->total_expert_lookups      = eng->total_expert_lookups;
     out->experts_pruned            = eng->experts_pruned;
+    out->ace_avg_k                 = (eng->ace_k_cnt > 0ULL) ? ((double)eng->ace_k_sum / (double)eng->ace_k_cnt) : 0.0;
     out->markov_prefetch_submitted = eng->markov_pf_submitted;
     out->markov_prefetch_hits      = eng->markov_pf_hits;
     out->hobbit_q2k_loads          = eng->hobbit_q2k_loads;
@@ -7988,6 +8077,10 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
         (unsigned long long)t.markov_prefetch_hits, (unsigned long long)t.markov_prefetch_submitted,
         t.backbone_mib, t.requant_ms, t.peak_vk_mb, t.peak_host_mb, t.total_mem_gb,
         t.vk_validation_errors, t.vk_validation_warnings);
+    if (t.ace_avg_k > 0.0) {
+        fprintf(fp, "  ace: avg_k=%.2f (thresh=%.3f, min_k=%u)\n",
+                t.ace_avg_k, eng->cfg.ace_thresh, eng->cfg.ace_min_k ? eng->cfg.ace_min_k : 1U);
+    }
     if (t.hobbit_q2k_loads > 0ULL) {
         fprintf(fp, "  hobbit_q2k: loads=%llu | io_saved=%.1f MB\n",
                 (unsigned long long)t.hobbit_q2k_loads, t.hobbit_saved_mb);
