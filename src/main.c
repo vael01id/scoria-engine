@@ -450,12 +450,16 @@ static void think_ui_init(sc_think_ui_t *ui) {
                      ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
         if (SetConsoleMode(ui->h_in, in_m)) {
             ui->mouse_enabled = true;
+            fputs("\x1b[?1000h\x1b[?1006h", stdout);
+            fflush(stdout);
         }
     }
 }
 
 static void think_ui_free(sc_think_ui_t *ui) {
     if (ui->mouse_enabled && ui->h_in != INVALID_HANDLE_VALUE) {
+        fputs("\x1b[?1006l\x1b[?1000l", stdout);
+        fflush(stdout);
         SetConsoleMode(ui->h_in, ui->orig_in_mode);
         ui->mouse_enabled = false;
     }
@@ -899,7 +903,7 @@ static void ui_toggle_live(sc_think_ui_t *ui) {
 }
 
 static void think_ui_poll_key(sc_think_ui_t *ui) {
-    if (!ui->is_tty_in || ui->stage != SC_UI_THINK) return;
+    if (!ui->is_tty_in || (ui->stage != SC_UI_THINK && ui->stage != SC_UI_INIT)) return;
     if (ui->mouse_enabled && ui->h_in != INVALID_HANDLE_VALUE) {
         INPUT_RECORD recs[16];
         DWORD n_ev = 0;
@@ -911,18 +915,38 @@ static void think_ui_poll_key(sc_think_ui_t *ui) {
                 ReadConsoleInputW(ui->h_in, &dummy, 1U, &rd);
                 const MOUSE_EVENT_RECORD *me = &dummy.Event.MouseEvent;
                 if (me->dwEventFlags == 0U && (me->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
-                    ui_btn_hit(&ui->live_btn, me->dwMousePosition)) {
+                    ui->stage == SC_UI_THINK && ui_btn_hit(&ui->live_btn, me->dwMousePosition)) {
                     ui_toggle_live(ui);
                 }
                 continue;
             }
+            if (r->EventType == FOCUS_EVENT || r->EventType == MENU_EVENT ||
+                r->EventType == WINDOW_BUFFER_SIZE_EVENT ||
+                (r->EventType == KEY_EVENT && !r->Event.KeyEvent.bKeyDown)) {
+                INPUT_RECORD dummy;
+                DWORD rd = 0;
+                ReadConsoleInputW(ui->h_in, &dummy, 1U, &rd);
+                continue;
+            }
             if (r->EventType == KEY_EVENT && r->Event.KeyEvent.bKeyDown) {
                 WCHAR wc = r->Event.KeyEvent.uChar.UnicodeChar;
-                if (wc == L't' || wc == L'T' || wc == 20) {
+                WORD  vk = r->Event.KeyEvent.wVirtualKeyCode;
+                if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU ||
+                    vk == VK_LWIN || vk == VK_RWIN) {
                     INPUT_RECORD dummy;
                     DWORD rd = 0;
                     ReadConsoleInputW(ui->h_in, &dummy, 1U, &rd);
-                    ui_toggle_live(ui);
+                    continue;
+                }
+                if (wc == L't' || wc == L'T' || wc == 20 || vk == 'T') {
+                    INPUT_RECORD dummy;
+                    DWORD rd = 0;
+                    ReadConsoleInputW(ui->h_in, &dummy, 1U, &rd);
+                    if (ui->stage == SC_UI_THINK) {
+                        ui_toggle_live(ui);
+                    } else {
+                        ui->live_show = !ui->live_show;
+                    }
                     continue;
                 }
             }
@@ -937,7 +961,8 @@ static void think_ui_poll_key(sc_think_ui_t *ui) {
             continue;
         }
         if (ch == 't' || ch == 'T' || ch == 20) {
-            ui_toggle_live(ui);
+            if (ui->stage == SC_UI_THINK) ui_toggle_live(ui);
+            else ui->live_show = !ui->live_show;
         }
     }
 }
@@ -949,10 +974,10 @@ static void ui_print_footer_bar(sc_think_ui_t *ui) {
     if (ui->thought_len > 0U && ui->thought_toks > 0U) {
         fputs("  ", stdout);
         if (ui->expanded) {
-            ui_draw_btn(ui, &ui->bot_btn, "\xe2\x96\xbe Hide thinking \xc2\xb7 Ctrl+T",
+            ui_draw_btn(ui, &ui->bot_btn, "\xe2\x96\xbe Hide thinking \xc2\xb7 Tab/Ctrl+T",
                         "\x1b[48;2;30;41;59;1;38;2;56;189;248m");
         } else {
-            ui_draw_btn(ui, &ui->bot_btn, "\xe2\x96\xb8 Show thinking \xc2\xb7 Ctrl+T",
+            ui_draw_btn(ui, &ui->bot_btn, "\xe2\x96\xb8 Show thinking \xc2\xb7 Tab/Ctrl+T",
                         "\x1b[48;2;30;41;59;1;38;2;251;191;36m");
         }
     } else {
@@ -1408,7 +1433,10 @@ static bool tui_read_line(sc_think_ui_t *ui, char *buf, size_t cap) {
             tui_redraw_prompt_line(ui, prompt_row, buf, cur);
             continue;
         }
-        if (wc == 20) { /* Ctrl+T toggles thinking box in place */
+        if (wc == 20 ||
+            (vk == 'T' && (ke->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED |
+                                                    LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED))) ||
+            (vk == VK_TAB && len == 0U)) { /* Ctrl+T / Alt+T / Tab (empty line) toggles thinking */
             if (ui->thought_len > 0U) {
                 ui->expanded = !ui->expanded;
                 think_ui_redraw_turn(ui, buf, cur, true);
@@ -1554,7 +1582,7 @@ static void ui_print_banner(const sc_think_ui_t *ui, uint32_t ctx, uint32_t mtp_
     int l1 = snprintf(line1, sizeof(line1), "SCORIA  \xc2\xb7  Qwen4-35B-A3B REAP-160 (Vulkan RDNA2 + Win11 IoRing)");
     int l2 = snprintf(line2, sizeof(line2), "ctx %u  \xc2\xb7  max_tok %d  \xc2\xb7  mtp %u  \xc2\xb7  think %s (budget %d)",
                       ctx, max_tok, mtp_k, no_think ? "off" : "on", think_budget);
-    int l3 = snprintf(line3, sizeof(line3), "Click pill / Ctrl+T / /v toggle thinking  \xc2\xb7  /think  \xc2\xb7  /budget N  \xc2\xb7  /reset  \xc2\xb7  /exit");
+    int l3 = snprintf(line3, sizeof(line3), "Click pill / Tab / Ctrl+T / /v toggle  \xc2\xb7  /think  \xc2\xb7  /budget N  \xc2\xb7  /reset  \xc2\xb7  /exit");
     if (l1 < 0) l1 = 0;
     if (l2 < 0) l2 = 0;
     if (l3 < 0) l3 = 0;
