@@ -6,6 +6,21 @@
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
 #endif
+#ifndef ENABLE_QUICK_EDIT_MODE
+#define ENABLE_QUICK_EDIT_MODE 0x0040
+#endif
+#ifndef ENABLE_EXTENDED_FLAGS
+#define ENABLE_EXTENDED_FLAGS 0x0080
+#endif
+#ifndef ENABLE_MOUSE_INPUT
+#define ENABLE_MOUSE_INPUT 0x0010
+#endif
+#ifndef ENABLE_ECHO_INPUT
+#define ENABLE_ECHO_INPUT 0x0004
+#endif
+#ifndef ENABLE_LINE_INPUT
+#define ENABLE_LINE_INPUT 0x0002
+#endif
 
 #include "scoria_engine.h"
 #include "scoria_http.h"
@@ -255,7 +270,7 @@ static bool cli_emit_stdout(void *emit_ctx, int32_t token_id, const char *piece,
     return true;
 }
 
-/* ---- Interactive Terminal Thinking UI (collapsed by default + live [T] peek + /v view) ---- */
+/* ---- Interactive Terminal UI (TrueColor Markdown + word wrap + clickable Hide/Show Thinking) ---- */
 
 typedef enum {
     SC_UI_INIT = 0,
@@ -264,56 +279,212 @@ typedef enum {
 } sc_think_stage_t;
 
 typedef struct {
+    bool  active;
+    SHORT y;
+    SHORT x0;
+    SHORT x1;
+} sc_ui_btn_t;
+
+typedef struct {
+    bool   use_ansi;
+    bool   is_think;
+    int    max_w;
+    int    col;
+    int    indent;
+    bool   at_line_start;
+    bool   in_code_block;
+    bool   in_fence_hdr;
+    bool   fence_closing;
+    bool   in_heading;
+    bool   in_bold;
+    bool   in_italic;
+    bool   in_inline_code;
+    char   line_head[8];
+    size_t line_head_len;
+    char   fence_lang[32];
+    size_t fence_lang_len;
+    char   word[256];
+    size_t word_len;
+} sc_md_stream_t;
+
+#define SC_UI_HIST_MAX 32
+
+typedef struct {
     sc_think_stage_t stage;
     bool             live_show;
+    bool             expanded;
     bool             use_ansi;
     bool             is_tty_in;
+    bool             mouse_enabled;
+    HANDLE           h_out;
+    HANDLE           h_in;
+    DWORD            orig_out_mode;
+    DWORD            orig_in_mode;
+    SHORT            turn_start_row;
+    bool             can_redraw;
+    sc_ui_btn_t      live_btn;
+    sc_ui_btn_t      top_btn;
+    sc_ui_btn_t      bot_btn;
     char            *thought_buf;
     size_t           thought_len;
     size_t           thought_cap;
     size_t           printed_len;
+    char            *answer_buf;
+    size_t           answer_len;
+    size_t           answer_cap;
     uint32_t         thought_toks;
     LARGE_INTEGER    freq;
     LARGE_INTEGER    t_think0;
     double           thought_secs;
+    bool             thought_forced;
+    bool             thought_aborted;
+    bool             has_stats;
+    int32_t          stat_toks;
+    double           stat_toks_s;
+    size_t           stat_ctx_used;
+    uint32_t         stat_ctx_max;
     char             pending[32];
     size_t           pending_len;
     bool             answer_started;
     ULONGLONG        last_draw_ms;
+    sc_md_stream_t   md;
+    char            *hist[SC_UI_HIST_MAX];
+    size_t           hist_count;
 } sc_think_ui_t;
+
+static int ui_term_cols(const sc_think_ui_t *ui) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (ui && ui->h_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(ui->h_out, &csbi)) {
+        int w = (int)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+        if (w >= 48) return w;
+    }
+    return 100;
+}
+
+static SHORT ui_cursor_y(const sc_think_ui_t *ui) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (ui && ui->h_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(ui->h_out, &csbi)) {
+        return csbi.dwCursorPosition.Y;
+    }
+    return -1;
+}
+
+static void ui_clear_from_row(const sc_think_ui_t *ui, SHORT row) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!ui || ui->h_out == INVALID_HANDLE_VALUE || row < 0) return;
+    if (!GetConsoleScreenBufferInfo(ui->h_out, &csbi)) return;
+    if (row >= csbi.dwSize.Y) return;
+    DWORD cells = (DWORD)(csbi.dwSize.Y - row) * (DWORD)csbi.dwSize.X;
+    COORD origin = { 0, row };
+    DWORD written = 0;
+    FillConsoleOutputCharacterW(ui->h_out, L' ', cells, origin, &written);
+    FillConsoleOutputAttribute(ui->h_out, csbi.wAttributes, cells, origin, &written);
+    SetConsoleCursorPosition(ui->h_out, origin);
+}
+
+static bool ui_btn_hit(const sc_ui_btn_t *b, COORD pos) {
+    return b && b->active && pos.Y == b->y && pos.X >= b->x0 && pos.X <= b->x1;
+}
+
+static void ui_draw_btn(const sc_think_ui_t *ui, sc_ui_btn_t *btn, const char *label, const char *ansi_style) {
+    if (!ui->use_ansi) return;
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    SHORT y = -1, x0 = 0;
+    if (btn && ui->h_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(ui->h_out, &csbi)) {
+        y  = csbi.dwCursorPosition.Y;
+        x0 = csbi.dwCursorPosition.X;
+    }
+    printf("%s %s \x1b[0m", ansi_style, label);
+    if (btn && y >= 0 && GetConsoleScreenBufferInfo(ui->h_out, &csbi) && csbi.dwCursorPosition.Y == y &&
+        csbi.dwCursorPosition.X > x0) {
+        btn->active = true;
+        btn->y      = y;
+        btn->x0     = x0;
+        btn->x1     = (SHORT)(csbi.dwCursorPosition.X - 1);
+    } else if (btn) {
+        btn->active = false;
+    }
+}
+
+static void ui_print_rule(int w, const char *color_ansi) {
+    int n = (w > 4) ? (w - 4) : 40;
+    if (n > 96) n = 96;
+    printf("  %s", color_ansi);
+    for (int i = 0; i < n; ++i) fputs("\xe2\x94\x80", stdout);
+    printf("\x1b[0m\n");
+}
+
+static void ui_print_card_top(const char *tag_ansi, const char *meta_text, sc_think_ui_t *ui,
+                              sc_ui_btn_t *btn, const char *btn_label, const char *btn_style,
+                              int left_vis_len, int btn_vis_len) {
+    int cols = ui_term_cols(ui);
+    int inner = cols - 4;
+    if (inner > 96) inner = 96;
+    if (inner < 44) inner = 44;
+    printf("  \x1b[38;2;71;85;105m\xe2\x95\xad\xe2\x94\x80\x1b[0m %s %s ", tag_ansi, meta_text);
+    int used = 3 + left_vis_len + 2 + (btn_vis_len + 2) + 1;
+    int dashes = (inner > used) ? (inner - used) : 2;
+    printf("\x1b[38;2;71;85;105m");
+    for (int i = 0; i < dashes; ++i) fputs("\xe2\x94\x80", stdout);
+    printf(" \x1b[0m");
+    ui_draw_btn(ui, btn, btn_label, btn_style);
+    printf("\n");
+}
 
 static void think_ui_init(sc_think_ui_t *ui) {
     memset(ui, 0, sizeof(*ui));
     QueryPerformanceFrequency(&ui->freq);
     ui->is_tty_in = (_isatty(_fileno(stdin)) != 0);
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    ui->h_out     = GetStdHandle(STD_OUTPUT_HANDLE);
+    ui->h_in      = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
-    if (hOut != INVALID_HANDLE_VALUE && _isatty(_fileno(stdout)) && GetConsoleMode(hOut, &mode)) {
-        if (SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+    if (ui->h_out != INVALID_HANDLE_VALUE && _isatty(_fileno(stdout)) && GetConsoleMode(ui->h_out, &mode)) {
+        ui->orig_out_mode = mode;
+        if (SetConsoleMode(ui->h_out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
             ui->use_ansi = true;
+        }
+    }
+    if (ui->is_tty_in && ui->use_ansi && ui->h_in != INVALID_HANDLE_VALUE &&
+        GetConsoleMode(ui->h_in, &ui->orig_in_mode)) {
+        DWORD in_m = (ui->orig_in_mode & ~(DWORD)(ENABLE_QUICK_EDIT_MODE | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) |
+                     ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
+        if (SetConsoleMode(ui->h_in, in_m)) {
+            ui->mouse_enabled = true;
         }
     }
 }
 
 static void think_ui_free(sc_think_ui_t *ui) {
+    if (ui->mouse_enabled && ui->h_in != INVALID_HANDLE_VALUE) {
+        SetConsoleMode(ui->h_in, ui->orig_in_mode);
+        ui->mouse_enabled = false;
+    }
     free(ui->thought_buf);
+    free(ui->answer_buf);
     ui->thought_buf = NULL;
+    ui->answer_buf  = NULL;
     ui->thought_len = ui->thought_cap = 0U;
+    ui->answer_len  = ui->answer_cap  = 0U;
+    for (size_t i = 0U; i < ui->hist_count; ++i) {
+        free(ui->hist[i]);
+        ui->hist[i] = NULL;
+    }
+    ui->hist_count = 0U;
 }
 
-static void think_ui_append_thought(sc_think_ui_t *ui, const char *s, size_t n) {
+static void ui_buf_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
     if (n == 0U) return;
-    if (ui->thought_len + n + 1U > ui->thought_cap) {
-        size_t nc = ui->thought_cap ? ui->thought_cap * 2U : 4096U;
-        while (nc < ui->thought_len + n + 1U) nc *= 2U;
-        char *nb = (char *)realloc(ui->thought_buf, nc);
+    if (*len + n + 1U > *cap) {
+        size_t nc = *cap ? *cap * 2U : 4096U;
+        while (nc < *len + n + 1U) nc *= 2U;
+        char *nb = (char *)realloc(*buf, nc);
         if (!nb) return;
-        ui->thought_buf = nb;
-        ui->thought_cap = nc;
+        *buf = nb;
+        *cap = nc;
     }
-    memcpy(ui->thought_buf + ui->thought_len, s, n);
-    ui->thought_len += n;
-    ui->thought_buf[ui->thought_len] = '\0';
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = '\0';
 }
 
 static size_t think_suffix_partial_close(const char *s, size_t len) {
@@ -325,6 +496,353 @@ static size_t think_suffix_partial_close(const char *s, size_t len) {
     return 0U;
 }
 
+static void md_stream_init(sc_md_stream_t *m, const sc_think_ui_t *ui, bool is_think) {
+    memset(m, 0, sizeof(*m));
+    m->use_ansi      = ui->use_ansi;
+    m->is_think      = is_think;
+    int cols         = ui_term_cols(ui);
+    m->max_w         = (cols > 6) ? (cols - 3) : 60;
+    if (m->max_w > 98) m->max_w = 98;
+    m->indent        = is_think ? 4 : 2;
+    m->at_line_start = true;
+}
+
+static void md_apply_style(const sc_md_stream_t *m) {
+    if (!m->use_ansi) return;
+    fputs("\x1b[0m", stdout);
+    if (m->in_code_block) {
+        fputs("\x1b[38;2;165;243;252m", stdout);
+        return;
+    }
+    if (m->in_heading) {
+        fputs("\x1b[1;38;2;56;189;248m", stdout);
+        return;
+    }
+    if (m->in_inline_code) {
+        fputs("\x1b[38;2;125;211;252m", stdout);
+    } else if (m->is_think) {
+        fputs("\x1b[38;2;156;163;175m", stdout);
+    } else {
+        fputs("\x1b[38;2;241;245;249m", stdout);
+    }
+    if (m->in_bold) fputs("\x1b[1m", stdout);
+    if (m->in_italic) fputs("\x1b[3m", stdout);
+}
+
+static void md_emit_line_prefix(sc_md_stream_t *m) {
+    if (!m->at_line_start) return;
+    m->at_line_start = false;
+    if (!m->use_ansi) {
+        m->col = 0;
+        return;
+    }
+    if (m->is_think) {
+        fputs("  \x1b[38;2;71;85;105m\xe2\x94\x82 \x1b[0m", stdout);
+        m->col = 4;
+    } else if (m->in_code_block) {
+        fputs("  \x1b[38;2;56;189;248m\xe2\x94\x82 \x1b[0m", stdout);
+        m->col = 4;
+    } else {
+        int spaces = (m->indent > 2) ? m->indent : 2;
+        for (int i = 0; i < spaces; ++i) putchar(' ');
+        m->col = spaces;
+    }
+    md_apply_style(m);
+}
+
+static int md_utf8_vis_len(const char *s, size_t n) {
+    int vis = 0;
+    for (size_t i = 0U; i < n;) {
+        uint8_t b = (uint8_t)s[i];
+        if (b < 0x80U) {
+            vis++;
+            i++;
+        } else if ((b & 0xE0U) == 0xC0U) {
+            vis++;
+            i += 2U;
+        } else if ((b & 0xF0U) == 0xE0U) {
+            uint32_t cp = (uint32_t)(b & 0x0FU) << 12U;
+            if (i + 1U < n) cp |= (uint32_t)(s[i + 1U] & 0x3FU) << 6U;
+            if (i + 2U < n) cp |= (uint32_t)(s[i + 2U] & 0x3FU);
+            vis += (cp >= 0x2E80U && cp <= 0x9FFFU) || (cp >= 0xF900U && cp <= 0xFAFFU) ? 2 : 1;
+            i += 3U;
+        } else if ((b & 0xF8U) == 0xF0U) {
+            vis += 2;
+            i += 4U;
+        } else {
+            i++;
+        }
+    }
+    return vis;
+}
+
+static void md_flush_word(sc_md_stream_t *m) {
+    if (m->word_len == 0U) return;
+    if (!m->use_ansi) {
+        fwrite(m->word, 1U, m->word_len, stdout);
+        m->word_len = 0U;
+        return;
+    }
+    if (m->at_line_start) md_emit_line_prefix(m);
+
+    if (m->in_code_block) {
+        int vis = md_utf8_vis_len(m->word, m->word_len);
+        if (m->col > m->indent && m->col + vis > m->max_w) {
+            fputs("\x1b[0m\n", stdout);
+            m->at_line_start = true;
+            m->col = 0;
+            md_emit_line_prefix(m);
+        }
+        fwrite(m->word, 1U, m->word_len, stdout);
+        m->col += vis;
+        m->word_len = 0U;
+        return;
+    }
+
+    /* Strip inline **bold**, *italic*, `code` markers per word for clean rendering & exact wrapping */
+    char   out[512];
+    size_t out_n = 0U;
+    bool   next_bold   = m->in_bold;
+    bool   next_italic = m->in_italic;
+    bool   next_code   = m->in_inline_code;
+    bool   open_bold_now   = false;
+    bool   open_italic_now = false;
+    bool   open_code_now   = false;
+    bool   close_bold_end   = false;
+    bool   close_italic_end = false;
+    bool   close_code_end   = false;
+
+    const char *w = m->word;
+    size_t      n = m->word_len;
+    size_t      l = 0U, r = n;
+
+    if (n > 2U && w[0] == '*' && w[1] == '*') {
+        l += 2U;
+        if (!next_bold) { next_bold = true; open_bold_now = true; }
+    } else if (n > 1U && w[0] == '*' && w[1] != '*') {
+        l += 1U;
+        if (!next_italic) { next_italic = true; open_italic_now = true; }
+    }
+    if (r > l + 1U && w[l] == '`' && w[l + 1U] != '`') {
+        l += 1U;
+        if (!next_code) { next_code = true; open_code_now = true; }
+    }
+
+    /* Trim trailing punctuation before checking closing markers like *other.* or **bold**: */
+    size_t trail_r = r;
+    while (trail_r > l + 1U && (w[trail_r - 1U] == ',' || w[trail_r - 1U] == '.' ||
+           w[trail_r - 1U] == ':' || w[trail_r - 1U] == ';' || w[trail_r - 1U] == ')' ||
+           w[trail_r - 1U] == '!' || w[trail_r - 1U] == '?')) {
+        if (w[trail_r - 2U] == '*' || w[trail_r - 2U] == '`') break;
+        trail_r--;
+    }
+    size_t punct_n = r - trail_r;
+    if (trail_r > l + 1U && w[trail_r - 1U] == '`' && w[trail_r - 2U] != '`') {
+        trail_r--;
+        if (next_code) close_code_end = true;
+    }
+    if (trail_r > l + 2U && w[trail_r - 1U] == '*' && w[trail_r - 2U] == '*') {
+        trail_r -= 2U;
+        if (next_bold) close_bold_end = true;
+    } else if (trail_r > l + 1U && w[trail_r - 1U] == '*' && w[trail_r - 2U] != '*') {
+        trail_r--;
+        if (next_italic) close_italic_end = true;
+    }
+
+    if (trail_r > l && trail_r - l < sizeof(out) - 32U) {
+        memcpy(out, w + l, trail_r - l);
+        out_n = trail_r - l;
+    } else {
+        out_n = (n < sizeof(out) - 1U) ? n : (sizeof(out) - 1U);
+        memcpy(out, w, out_n);
+        punct_n = 0U;
+        open_bold_now = open_italic_now = open_code_now = false;
+        close_bold_end = close_italic_end = close_code_end = false;
+    }
+
+    int vis = md_utf8_vis_len(out, out_n) + md_utf8_vis_len(w + r - punct_n, punct_n);
+    if (m->col > m->indent && m->col + vis > m->max_w) {
+        fputs("\x1b[0m\n", stdout);
+        m->at_line_start = true;
+        m->col = 0;
+        md_emit_line_prefix(m);
+    }
+
+    if (open_bold_now)   { m->in_bold = true; md_apply_style(m); }
+    if (open_italic_now) { m->in_italic = true; md_apply_style(m); }
+    if (open_code_now)   { m->in_inline_code = true; md_apply_style(m); }
+
+    fwrite(out, 1U, out_n, stdout);
+
+    if (close_code_end)   { m->in_inline_code = false; md_apply_style(m); }
+    if (close_italic_end) { m->in_italic = false; md_apply_style(m); }
+    if (close_bold_end)   { m->in_bold = false; md_apply_style(m); }
+
+    if (punct_n > 0U) fwrite(w + r - punct_n, 1U, punct_n, stdout);
+    m->col += vis;
+    m->word_len = 0U;
+}
+
+static void md_stream_feed(sc_md_stream_t *m, const char *s, size_t n) {
+    if (!m->use_ansi) {
+        fwrite(s, 1U, n, stdout);
+        return;
+    }
+    for (size_t i = 0U; i < n; ++i) {
+        char c = s[i];
+        if (c == '\r') continue;
+
+        if (m->in_fence_hdr) {
+            if (c == '\n') {
+                m->fence_lang[m->fence_lang_len] = '\0';
+                if (!m->fence_closing) {
+                    const char *lang = m->fence_lang_len > 0U ? m->fence_lang : "code";
+                    printf("  \x1b[38;2;56;189;248m\xe2\x95\xad\xe2\x94\x80 %s \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\x1b[0m\n", lang);
+                    m->in_code_block = true;
+                    m->indent = 4;
+                } else {
+                    printf("  \x1b[38;2;56;189;248m\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\x1b[0m\n");
+                    m->in_code_block = false;
+                    m->indent = m->is_think ? 4 : 2;
+                }
+                m->in_fence_hdr   = false;
+                m->fence_lang_len = 0U;
+                m->at_line_start  = true;
+                m->col            = 0;
+            } else if (c != ' ' && c != '\t' && m->fence_lang_len + 1U < sizeof(m->fence_lang)) {
+                m->fence_lang[m->fence_lang_len++] = c;
+            }
+            continue;
+        }
+
+        if (c == '\n') {
+            if (m->at_line_start && m->line_head_len > 0U) {
+                if (m->line_head_len == 3U && memcmp(m->line_head, "---", 3U) == 0 && !m->in_code_block) {
+                    ui_print_rule(m->max_w + 2, "\x1b[38;2;71;85;105m");
+                    m->line_head_len = 0U;
+                    m->at_line_start = true;
+                    m->col = 0;
+                    continue;
+                }
+                md_emit_line_prefix(m);
+                fwrite(m->line_head, 1U, m->line_head_len, stdout);
+                m->col += (int)m->line_head_len;
+                m->line_head_len = 0U;
+            }
+            md_flush_word(m);
+            m->in_bold = false;
+            m->in_italic = false;
+            m->in_inline_code = false;
+            m->in_heading = false;
+            if (!m->in_code_block) m->indent = m->is_think ? 4 : 2;
+            fputs("\x1b[0m\n", stdout);
+            m->at_line_start = true;
+            m->col = 0;
+            continue;
+        }
+
+        if (m->at_line_start) {
+            if (m->line_head_len < 5U) {
+                m->line_head[m->line_head_len++] = c;
+                if (m->line_head_len == 3U && memcmp(m->line_head, "```", 3U) == 0) {
+                    m->fence_closing  = m->in_code_block;
+                    m->in_fence_hdr   = true;
+                    m->fence_lang_len = 0U;
+                    m->line_head_len  = 0U;
+                    continue;
+                }
+                if (c == '`' && m->line_head_len < 3U) {
+                    bool all_ticks = true;
+                    for (size_t k = 0U; k < m->line_head_len; ++k) {
+                        if (m->line_head[k] != '`') { all_ticks = false; break; }
+                    }
+                    if (all_ticks) continue;
+                }
+                if (!m->is_think && !m->in_code_block) {
+                    if (m->line_head_len == 2U && (memcmp(m->line_head, "- ", 2U) == 0 || memcmp(m->line_head, "* ", 2U) == 0)) {
+                        m->indent = 4;
+                        md_emit_line_prefix(m);
+                        fputs("\x1b[38;2;251;146;60m\xe2\x80\xa2\x1b[0m ", stdout);
+                        md_apply_style(m);
+                        m->col = 4;
+                        m->line_head_len = 0U;
+                        continue;
+                    }
+                    if (c == ' ' && m->line_head_len >= 2U && m->line_head[0] == '#') {
+                        bool all_hash = true;
+                        for (size_t k = 0U; k < m->line_head_len - 1U; ++k) {
+                            if (m->line_head[k] != '#') { all_hash = false; break; }
+                        }
+                        if (all_hash) {
+                            m->in_heading = true;
+                            m->indent = 2;
+                            md_emit_line_prefix(m);
+                            m->line_head_len = 0U;
+                            continue;
+                        }
+                    }
+                    if ((c == '#' || c == '-' || c == '*') && m->line_head_len < 4U) {
+                        continue;
+                    }
+                }
+                /* Flush unmatched line_head */
+                size_t hl = m->line_head_len;
+                m->line_head_len = 0U;
+                md_emit_line_prefix(m);
+                for (size_t k = 0U; k < hl; ++k) {
+                    char hc = m->line_head[k];
+                    if (hc == ' ' || hc == '\t') {
+                        md_flush_word(m);
+                        if ((m->in_code_block || m->col > m->indent) && m->col < m->max_w) {
+                            putchar(' ');
+                            m->col++;
+                        }
+                    } else if (m->word_len + 1U < sizeof(m->word)) {
+                        m->word[m->word_len++] = hc;
+                    }
+                }
+                continue;
+            }
+        }
+
+        if (c == ' ' || c == '\t') {
+            md_flush_word(m);
+            if (m->at_line_start) {
+                md_emit_line_prefix(m);
+                if (m->in_code_block && m->col < m->max_w) {
+                    int spc = (c == '\t') ? 4 : 1;
+                    for (int k = 0; k < spc && m->col < m->max_w; ++k) { putchar(' '); m->col++; }
+                }
+            } else if (m->in_code_block) {
+                int spc = (c == '\t') ? 4 : 1;
+                for (int k = 0; k < spc && m->col < m->max_w; ++k) { putchar(' '); m->col++; }
+            } else if (m->col > m->indent && m->col + 1 <= m->max_w) {
+                putchar(' ');
+                m->col++;
+            }
+            continue;
+        }
+
+        if (m->word_len + 1U >= sizeof(m->word)) md_flush_word(m);
+        m->word[m->word_len++] = c;
+    }
+}
+
+static void md_stream_end(sc_md_stream_t *m) {
+    if (m->use_ansi && m->at_line_start && m->line_head_len > 0U) {
+        md_emit_line_prefix(m);
+        fwrite(m->line_head, 1U, m->line_head_len, stdout);
+        m->col += (int)m->line_head_len;
+        m->line_head_len = 0U;
+    }
+    md_flush_word(m);
+    if (m->use_ansi && m->in_code_block) {
+        printf("\x1b[0m\n  \x1b[38;2;56;189;248m\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\x1b[0m");
+        m->in_code_block = false;
+    }
+    if (m->use_ansi) fputs("\x1b[0m", stdout);
+}
+
 static void think_ui_draw_status(sc_think_ui_t *ui, bool force) {
     if (!ui->use_ansi || ui->live_show) return;
     ULONGLONG now = GetTickCount64();
@@ -332,82 +850,266 @@ static void think_ui_draw_status(sc_think_ui_t *ui, bool force) {
     ui->last_draw_ms = now;
     LARGE_INTEGER t1;
     QueryPerformanceCounter(&t1);
-    double secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) / (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
-    static const char spin[4] = { '|', '/', '-', '\\' };
-    char sp = spin[(ui->thought_toks >> 1U) & 3U];
+    double secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
+                  (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
+    static const char *const spin[8] = {
+        "\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8",
+        "\xe2\xa0\xbc", "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7"
+    };
+    const char *sp = spin[(ui->thought_toks >> 1U) & 7U];
+    printf("\r\x1b[2K  \x1b[38;2;56;189;248m%s Thinking\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %u tok \xc2\xb7 %.1fs\x1b[0m  ",
+           sp, ui->thought_toks, secs);
     if (ui->is_tty_in) {
-        printf("\r\x1b[2K\x1b[36m[Thinking %c | %u tok | %.1fs]\x1b[0m \x1b[90m[T: intip]\x1b[0m",
-               sp, ui->thought_toks, secs);
-    } else {
-        printf("\r\x1b[2K\x1b[36m[Thinking %c | %u tok | %.1fs]\x1b[0m",
-               sp, ui->thought_toks, secs);
+        ui_draw_btn(ui, &ui->live_btn, "\xe2\x96\xb8 Peek \xc2\xb7 T / Click",
+                    "\x1b[48;2;30;41;59;1;38;2;56;189;248m");
     }
     fflush(stdout);
 }
 
+static void ui_draw_live_expanded_hdr(sc_think_ui_t *ui) {
+    if (ui->use_ansi) {
+        ui_clear_from_row(ui, ui->turn_start_row);
+        ui_print_card_top("\x1b[1;38;2;56;189;248m\xe2\x9c\xa6 Thinking\x1b[0m", "\x1b[38;2;148;163;184mlive\x1b[0m",
+                          ui, &ui->live_btn, "\xe2\x96\xbe Hide \xc2\xb7 T / Click",
+                          "\x1b[48;2;30;41;59;1;38;2;251;191;36m", 15, 17);
+    } else {
+        printf("\n--- [Thinking] ---\n");
+    }
+    md_stream_init(&ui->md, ui, true);
+    size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
+    size_t safe_len = ui->thought_len - hold;
+    if (safe_len > 0U) md_stream_feed(&ui->md, ui->thought_buf, safe_len);
+    ui->printed_len = safe_len;
+    fflush(stdout);
+}
+
+static void ui_toggle_live(sc_think_ui_t *ui) {
+    ui->live_show = !ui->live_show;
+    if (ui->live_show) {
+        ui_draw_live_expanded_hdr(ui);
+    } else {
+        if (ui->use_ansi) {
+            ui_clear_from_row(ui, ui->turn_start_row);
+            ui->live_btn.active = false;
+        } else {
+            printf("\n");
+        }
+        think_ui_draw_status(ui, true);
+    }
+}
+
 static void think_ui_poll_key(sc_think_ui_t *ui) {
     if (!ui->is_tty_in || ui->stage != SC_UI_THINK) return;
+    if (ui->mouse_enabled && ui->h_in != INVALID_HANDLE_VALUE) {
+        INPUT_RECORD recs[16];
+        DWORD n_ev = 0;
+        while (PeekConsoleInputW(ui->h_in, recs, 16U, &n_ev) && n_ev > 0U) {
+            INPUT_RECORD *r = &recs[0];
+            if (r->EventType == MOUSE_EVENT) {
+                INPUT_RECORD dummy;
+                DWORD rd = 0;
+                ReadConsoleInputW(ui->h_in, &dummy, 1U, &rd);
+                const MOUSE_EVENT_RECORD *me = &dummy.Event.MouseEvent;
+                if (me->dwEventFlags == 0U && (me->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) &&
+                    ui_btn_hit(&ui->live_btn, me->dwMousePosition)) {
+                    ui_toggle_live(ui);
+                }
+                continue;
+            }
+            if (r->EventType == KEY_EVENT && r->Event.KeyEvent.bKeyDown) {
+                WCHAR wc = r->Event.KeyEvent.uChar.UnicodeChar;
+                if (wc == L't' || wc == L'T' || wc == 20) {
+                    INPUT_RECORD dummy;
+                    DWORD rd = 0;
+                    ReadConsoleInputW(ui->h_in, &dummy, 1U, &rd);
+                    ui_toggle_live(ui);
+                    continue;
+                }
+            }
+            break;
+        }
+        return;
+    }
     while (_kbhit()) {
         int ch = _getch();
         if (ch == 0 || ch == 0xE0) {
             if (_kbhit()) (void)_getch();
             continue;
         }
-        if (ch == 't' || ch == 'T') {
-            ui->live_show = !ui->live_show;
-            if (ui->live_show) {
-                if (ui->use_ansi) printf("\r\x1b[2K\x1b[90m--- [Thinking (tekan T sembunyikan)] ---\n");
-                else printf("\n--- [Thinking] ---\n");
-                size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
-                size_t safe_len = ui->thought_len - hold;
-                if (safe_len > 0U) fwrite(ui->thought_buf, 1U, safe_len, stdout);
-                ui->printed_len = safe_len;
-                fflush(stdout);
-            } else {
-                if (ui->use_ansi) printf("\x1b[0m\n");
-                else printf("\n");
-                think_ui_draw_status(ui, true);
-            }
+        if (ch == 't' || ch == 'T' || ch == 20) {
+            ui_toggle_live(ui);
         }
     }
 }
 
-static void think_ui_begin_turn(sc_think_ui_t *ui, bool no_think) {
-    ui->stage          = SC_UI_INIT;
-    ui->live_show      = false;
-    ui->thought_len    = 0U;
-    ui->printed_len    = 0U;
-    ui->thought_toks   = 0U;
-    ui->thought_secs   = 0.0;
-    ui->pending_len    = 0U;
-    ui->answer_started = false;
-    ui->last_draw_ms   = 0ULL;
-    QueryPerformanceCounter(&ui->t_think0);
-    if (no_think) {
-        ui->stage = SC_UI_ANSWER;
-        ui->answer_started = true;
-        printf("Scoria> ");
-        fflush(stdout);
+static void ui_print_footer_bar(sc_think_ui_t *ui) {
+    if (!ui->has_stats || !ui->use_ansi) return;
+    printf("\n  \x1b[38;2;56;189;248m\xe2\x9a\xa1\x1b[0m \x1b[38;2;148;163;184m%d tok \xc2\xb7 \x1b[1;38;2;52;211;153m%.2f tok/s\x1b[0;38;2;148;163;184m \xc2\xb7 ctx %zu/%u\x1b[0m",
+           ui->stat_toks, ui->stat_toks_s, ui->stat_ctx_used, ui->stat_ctx_max);
+    if (ui->thought_len > 0U && ui->thought_toks > 0U) {
+        fputs("  ", stdout);
+        if (ui->expanded) {
+            ui_draw_btn(ui, &ui->bot_btn, "\xe2\x96\xbe Hide thinking \xc2\xb7 Ctrl+T",
+                        "\x1b[48;2;30;41;59;1;38;2;56;189;248m");
+        } else {
+            ui_draw_btn(ui, &ui->bot_btn, "\xe2\x96\xb8 Show thinking \xc2\xb7 Ctrl+T",
+                        "\x1b[48;2;30;41;59;1;38;2;251;191;36m");
+        }
     } else {
-        ui->stage = SC_UI_INIT;
+        ui->bot_btn.active = false;
+    }
+    putchar('\n');
+    fflush(stdout);
+}
+
+static void ui_render_thought_card(sc_think_ui_t *ui) {
+    const char *tag = ui->thought_aborted ? " \xc2\xb7 stopped" : (ui->thought_forced ? " \xc2\xb7 budget" : "");
+    char meta[96];
+    int mlen = snprintf(meta, sizeof(meta), "%u tok \xc2\xb7 %.1fs%s", ui->thought_toks, ui->thought_secs, tag);
+    if (mlen < 0) mlen = 0;
+
+    if (!ui->use_ansi) {
+        if (ui->thought_aborted) {
+            printf("[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\n", ui->thought_toks, ui->thought_secs);
+        } else {
+            printf("[Thought: %u tok | %.1fs%s] [Ketik /v untuk lihat thinking]\n",
+                   ui->thought_toks, ui->thought_secs, ui->thought_forced ? " | budget" : "");
+        }
+        return;
+    }
+
+    int mvis = md_utf8_vis_len(meta, (size_t)mlen);
+    if (ui->expanded && ui->thought_len > 0U && ui->thought_buf) {
+        char mansi[144];
+        snprintf(mansi, sizeof(mansi), "\x1b[38;2;148;163;184m\xc2\xb7 %s\x1b[0m", meta);
+        ui_print_card_top("\x1b[1;38;2;56;189;248m\xe2\x9c\xa6 Thinking\x1b[0m", mansi,
+                          ui, &ui->top_btn, "\xe2\x96\xbe Hide thinking",
+                          "\x1b[48;2;30;41;59;1;38;2;56;189;248m", 12 + mvis, 15);
+        sc_md_stream_t tm;
+        md_stream_init(&tm, ui, true);
+        md_stream_feed(&tm, ui->thought_buf, ui->thought_len);
+        md_stream_end(&tm);
+        int cols = ui_term_cols(ui);
+        int w = (cols > 6) ? (cols - 4) : 50;
+        if (w > 95) w = 95;
+        printf("\n  \x1b[38;2;71;85;105m\xe2\x95\xb0");
+        for (int i = 0; i < w; ++i) fputs("\xe2\x94\x80", stdout);
+        fputs("\x1b[0m\n", stdout);
+    } else {
+        int cols = ui_term_cols(ui);
+        int inner = cols - 4;
+        if (inner > 96) inner = 96;
+        if (inner < 44) inner = 44;
+        printf("  \x1b[38;2;251;146;60m\xe2\x9c\xa6 Thought\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %s\x1b[0m  ", meta);
+        int used = 2 + 12 + mvis + 2 + 17 + 1;
+        if (inner > used + 4) {
+            printf("\x1b[38;2;51;65;85m");
+            for (int i = 0; i < inner - used; ++i) fputs("\xe2\x94\x80", stdout);
+            fputs(" \x1b[0m", stdout);
+        }
+        ui_draw_btn(ui, &ui->top_btn, "\xe2\x96\xb8 Show thinking", "\x1b[48;2;30;41;59;1;38;2;251;191;36m");
+        putchar('\n');
     }
 }
 
-static void think_ui_print_full(const sc_think_ui_t *ui) {
+static void ui_print_scoria_badge(const sc_think_ui_t *ui) {
+    if (ui->use_ansi) {
+        printf("\n  \x1b[1;38;2;56;189;248m\xe2\x97\x86 Scoria\x1b[0m\n");
+    } else {
+        fputs("Scoria> ", stdout);
+    }
+}
+
+static void think_ui_redraw_turn(sc_think_ui_t *ui, const char *input_buf, size_t cur_byte, bool draw_prompt) {
+    if (!ui->use_ansi || !ui->can_redraw || ui->turn_start_row < 0) return;
+    ui_clear_from_row(ui, ui->turn_start_row);
+    ui->top_btn.active = false;
+    ui->bot_btn.active = false;
+
+    if (ui->thought_toks > 0U && ui->thought_len > 0U) {
+        ui_render_thought_card(ui);
+    }
+    if (ui->answer_started) {
+        ui_print_scoria_badge(ui);
+        if (ui->answer_buf && ui->answer_len > 0U) {
+            sc_md_stream_t am;
+            md_stream_init(&am, ui, false);
+            md_stream_feed(&am, ui->answer_buf, ui->answer_len);
+            md_stream_end(&am);
+        }
+        putchar('\n');
+    }
+    ui_print_footer_bar(ui);
+    if (draw_prompt) {
+        printf("\n  \x1b[1;38;2;52;211;153mYou \xe2\x80\xba \x1b[0m");
+        if (input_buf) fwrite(input_buf, 1U, strlen(input_buf), stdout);
+        if (input_buf) {
+            size_t total_len = strlen(input_buf);
+            if (cur_byte < total_len) {
+                int back = md_utf8_vis_len(input_buf + cur_byte, total_len - cur_byte);
+                if (back > 0) printf("\x1b[%dD", back);
+            }
+        }
+    }
+    fflush(stdout);
+}
+
+static void think_ui_begin_turn(sc_think_ui_t *ui, bool no_think) {
+    ui->stage           = SC_UI_INIT;
+    ui->live_show       = false;
+    ui->expanded        = false;
+    ui->thought_len     = 0U;
+    ui->printed_len     = 0U;
+    ui->answer_len      = 0U;
+    ui->thought_toks    = 0U;
+    ui->thought_secs    = 0.0;
+    ui->thought_forced  = false;
+    ui->thought_aborted = false;
+    ui->has_stats       = false;
+    ui->pending_len     = 0U;
+    ui->answer_started  = false;
+    ui->last_draw_ms    = 0ULL;
+    ui->live_btn.active = false;
+    ui->top_btn.active  = false;
+    ui->bot_btn.active  = false;
+    if (ui->thought_buf) ui->thought_buf[0] = '\0';
+    if (ui->answer_buf) ui->answer_buf[0]   = '\0';
+    QueryPerformanceCounter(&ui->t_think0);
+
+    if (ui->use_ansi) putchar('\n');
+    ui->turn_start_row = ui->use_ansi ? ui_cursor_y(ui) : -1;
+    ui->can_redraw     = (ui->use_ansi && ui->turn_start_row >= 0);
+
+    if (no_think) {
+        ui->stage = SC_UI_ANSWER;
+        ui->answer_started = true;
+        ui_print_scoria_badge(ui);
+        md_stream_init(&ui->md, ui, false);
+        fflush(stdout);
+    }
+}
+
+static void think_ui_print_full(sc_think_ui_t *ui) {
     if (ui->thought_len == 0U || !ui->thought_buf) {
-        printf("[scoria] Belum ada thinking di turn terakhir.\n");
+        printf(ui->use_ansi ? "  \x1b[38;2;148;163;184m[scoria] Belum ada thinking di turn terakhir.\x1b[0m\n"
+                            : "[scoria] Belum ada thinking di turn terakhir.\n");
+        fflush(stdout);
         return;
     }
     if (ui->use_ansi) {
-        printf("\x1b[36m=== [Thinking: %u tok | %.1fs] ===\x1b[0m\n\x1b[90m",
+        printf("\n\x1b[38;2;56;189;248m  \xe2\x95\xad\xe2\x94\x80 \xe2\x9c\xa6 Thinking \xc2\xb7 %u tok \xc2\xb7 %.1fs\x1b[0m\n",
                ui->thought_toks, ui->thought_secs);
+        sc_md_stream_t tm;
+        md_stream_init(&tm, ui, true);
+        md_stream_feed(&tm, ui->thought_buf, ui->thought_len);
+        md_stream_end(&tm);
+        printf("\n\x1b[38;2;56;189;248m  \xe2\x95\xb0\xe2\x94\x80 End Thinking\x1b[0m\n");
     } else {
         printf("=== [Thinking: %u tok | %.1fs] ===\n", ui->thought_toks, ui->thought_secs);
+        fwrite(ui->thought_buf, 1U, ui->thought_len, stdout);
+        if (ui->thought_buf[ui->thought_len - 1U] != '\n') printf("\n");
+        printf("=== [End Thinking] ===\n");
     }
-    fwrite(ui->thought_buf, 1U, ui->thought_len, stdout);
-    if (ui->thought_buf[ui->thought_len - 1U] != '\n') printf("\n");
-    if (ui->use_ansi) printf("\x1b[0m\x1b[36m=== [End Thinking] ===\x1b[0m\n");
-    else printf("=== [End Thinking] ===\n");
     fflush(stdout);
 }
 
@@ -415,28 +1117,10 @@ static void think_ui_finish_think(sc_think_ui_t *ui, size_t close_pos, bool forc
                                   const char *ans_tail, size_t ans_len) {
     LARGE_INTEGER t1;
     QueryPerformanceCounter(&t1);
-    ui->thought_secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
-                       (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
-    const char *tag = forced ? " | budget" : "";
-    if (ui->live_show) {
-        if (close_pos > ui->printed_len) {
-            fwrite(ui->thought_buf + ui->printed_len, 1U, close_pos - ui->printed_len, stdout);
-        }
-        if (ui->use_ansi) {
-            printf("\x1b[0m\n\x1b[36m[Thought: %u tok | %.1fs%s]\x1b[0m\n",
-                   ui->thought_toks, ui->thought_secs, tag);
-        } else {
-            printf("\n[Thought: %u tok | %.1fs%s]\n", ui->thought_toks, ui->thought_secs, tag);
-        }
-    } else {
-        if (ui->use_ansi) {
-            printf("\r\x1b[2K\x1b[36m[Thought: %u tok | %.1fs%s]\x1b[0m \x1b[33m[Ketik /v untuk lihat thinking]\x1b[0m\n",
-                   ui->thought_toks, ui->thought_secs, tag);
-        } else {
-            printf("[Thought: %u tok | %.1fs%s] [Ketik /v untuk lihat thinking]\n",
-                   ui->thought_toks, ui->thought_secs, tag);
-        }
-    }
+    ui->thought_secs   = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
+                         (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
+    ui->thought_forced = forced;
+    ui->expanded       = ui->live_show;
 
     while (close_pos > 0U && ui->thought_buf &&
            (ui->thought_buf[close_pos - 1U] == '\n' || ui->thought_buf[close_pos - 1U] == '\r')) {
@@ -445,10 +1129,24 @@ static void think_ui_finish_think(sc_think_ui_t *ui, size_t close_pos, bool forc
     ui->thought_len = close_pos;
     if (ui->thought_buf) ui->thought_buf[ui->thought_len] = '\0';
 
+    if (ui->use_ansi && ui->can_redraw) {
+        ui_clear_from_row(ui, ui->turn_start_row);
+    } else if (ui->use_ansi) {
+        printf("\r\x1b[2K");
+    } else if (ui->live_show) {
+        printf("\n");
+    }
+    ui->live_btn.active = false;
+    ui_render_thought_card(ui);
+
     ui->stage = SC_UI_ANSWER;
     ui->answer_started = true;
-    printf("Scoria> ");
-    if (ans_tail && ans_len > 0U) fwrite(ans_tail, 1U, ans_len, stdout);
+    ui_print_scoria_badge(ui);
+    md_stream_init(&ui->md, ui, false);
+    if (ans_tail && ans_len > 0U) {
+        ui_buf_append(&ui->answer_buf, &ui->answer_len, &ui->answer_cap, ans_tail, ans_len);
+        md_stream_feed(&ui->md, ans_tail, ans_len);
+    }
     fflush(stdout);
 }
 
@@ -460,10 +1158,12 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
 
     if (ui->stage == SC_UI_ANSWER) {
         if (!ui->answer_started) {
-            printf("Scoria> ");
             ui->answer_started = true;
+            ui_print_scoria_badge(ui);
+            md_stream_init(&ui->md, ui, false);
         }
-        fwrite(buf, 1U, len, stdout);
+        ui_buf_append(&ui->answer_buf, &ui->answer_len, &ui->answer_cap, buf, len);
+        md_stream_feed(&ui->md, buf, len);
         fflush(stdout);
         return;
     }
@@ -489,19 +1189,19 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
             ui->stage = SC_UI_THINK;
             QueryPerformanceCounter(&ui->t_think0);
             if (ui->live_show) {
-                if (ui->use_ansi) printf("\x1b[90m--- [Thinking (tekan T sembunyikan)] ---\n");
-                else printf("--- [Thinking] ---\n");
-                fflush(stdout);
+                ui_draw_live_expanded_hdr(ui);
             } else {
                 think_ui_draw_status(ui, true);
             }
             size_t after = ws + 7U;
             if (after < ui->pending_len && ui->pending[after] == '\n') after++;
             if (after < ui->pending_len) {
-                think_ui_append_thought(ui, ui->pending + after, ui->pending_len - after);
+                ui_buf_append(&ui->thought_buf, &ui->thought_len, &ui->thought_cap,
+                              ui->pending + after, ui->pending_len - after);
             }
             if (len > copy_n) {
-                think_ui_append_thought(ui, buf + copy_n, len - copy_n);
+                ui_buf_append(&ui->thought_buf, &ui->thought_len, &ui->thought_cap,
+                              buf + copy_n, len - copy_n);
             }
             ui->pending_len = 0U;
             return;
@@ -514,9 +1214,14 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
         ui->stage = SC_UI_ANSWER;
         ui->thought_toks = 0U;
         ui->answer_started = true;
-        printf("Scoria> ");
-        fwrite(ui->pending, 1U, ui->pending_len, stdout);
-        if (len > copy_n) fwrite(buf + copy_n, 1U, len - copy_n, stdout);
+        ui_print_scoria_badge(ui);
+        md_stream_init(&ui->md, ui, false);
+        ui_buf_append(&ui->answer_buf, &ui->answer_len, &ui->answer_cap, ui->pending, ui->pending_len);
+        md_stream_feed(&ui->md, ui->pending, ui->pending_len);
+        if (len > copy_n) {
+            ui_buf_append(&ui->answer_buf, &ui->answer_len, &ui->answer_cap, buf + copy_n, len - copy_n);
+            md_stream_feed(&ui->md, buf + copy_n, len - copy_n);
+        }
         fflush(stdout);
         ui->pending_len = 0U;
         return;
@@ -526,7 +1231,7 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
     ui->thought_toks++;
     think_ui_poll_key(ui);
     size_t old_len = ui->thought_len;
-    think_ui_append_thought(ui, buf, len);
+    ui_buf_append(&ui->thought_buf, &ui->thought_len, &ui->thought_cap, buf, len);
     if (!ui->thought_buf) return;
 
     size_t scan_from = (old_len >= 7U) ? (old_len - 7U) : 0U;
@@ -557,7 +1262,7 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
         size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
         size_t safe_len = ui->thought_len - hold;
         if (safe_len > ui->printed_len) {
-            fwrite(ui->thought_buf + ui->printed_len, 1U, safe_len - ui->printed_len, stdout);
+            md_stream_feed(&ui->md, ui->thought_buf + ui->printed_len, safe_len - ui->printed_len);
             fflush(stdout);
             ui->printed_len = safe_len;
         }
@@ -575,31 +1280,305 @@ static void think_ui_force_close(sc_think_ui_t *ui) {
 static void think_ui_end_turn(sc_think_ui_t *ui) {
     if (ui->stage == SC_UI_INIT) {
         ui->answer_started = true;
-        printf("Scoria> ");
-        if (ui->pending_len > 0U) fwrite(ui->pending, 1U, ui->pending_len, stdout);
-        fflush(stdout);
+        ui_print_scoria_badge(ui);
+        md_stream_init(&ui->md, ui, false);
+        if (ui->pending_len > 0U) {
+            ui_buf_append(&ui->answer_buf, &ui->answer_len, &ui->answer_cap, ui->pending, ui->pending_len);
+            md_stream_feed(&ui->md, ui->pending, ui->pending_len);
+        }
+        md_stream_end(&ui->md);
+        putchar('\n');
         ui->pending_len = 0U;
     } else if (ui->stage == SC_UI_THINK) {
         LARGE_INTEGER t1;
         QueryPerformanceCounter(&t1);
-        ui->thought_secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
-                           (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
-        if (ui->live_show) {
-            if (ui->thought_len > ui->printed_len) {
-                fwrite(ui->thought_buf + ui->printed_len, 1U, ui->thought_len - ui->printed_len, stdout);
-            }
-            if (ui->use_ansi) printf("\x1b[0m\n\x1b[33m[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\x1b[0m\n",
-                                     ui->thought_toks, ui->thought_secs);
-            else printf("\n[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\n",
-                        ui->thought_toks, ui->thought_secs);
-        } else {
-            if (ui->use_ansi) printf("\r\x1b[2K\x1b[33m[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\x1b[0m\n",
-                                     ui->thought_toks, ui->thought_secs);
-            else printf("[Thinking berhenti: %u tok | %.1fs | ketik /v untuk lihat]\n",
-                        ui->thought_toks, ui->thought_secs);
+        ui->thought_secs    = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
+                              (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
+        ui->thought_aborted = true;
+        ui->expanded        = ui->live_show;
+        if (ui->use_ansi && ui->can_redraw) {
+            ui_clear_from_row(ui, ui->turn_start_row);
+        } else if (ui->use_ansi) {
+            printf("\r\x1b[2K");
+        } else if (ui->live_show) {
+            printf("\n");
         }
-        fflush(stdout);
+        ui->live_btn.active = false;
+        ui_render_thought_card(ui);
+    } else if (ui->stage == SC_UI_ANSWER) {
+        md_stream_end(&ui->md);
+        putchar('\n');
     }
+    fflush(stdout);
+}
+
+static void think_ui_set_turn_stats(sc_think_ui_t *ui, int32_t tok, double tok_s, size_t ctx_used, uint32_t ctx_max) {
+    ui->has_stats     = true;
+    ui->stat_toks     = tok;
+    ui->stat_toks_s   = tok_s;
+    ui->stat_ctx_used = ctx_used;
+    ui->stat_ctx_max  = ctx_max;
+    if (ui->use_ansi) {
+        ui_print_footer_bar(ui);
+    } else {
+        fprintf(stderr, "\n[%d tok | %.2f tok/s | ctx %zu/%u]\n", tok, tok_s, ctx_used, ctx_max);
+    }
+}
+
+static void tui_hist_push(sc_think_ui_t *ui, const char *line) {
+    if (!line || !line[0]) return;
+    if (ui->hist_count > 0U && strcmp(ui->hist[ui->hist_count - 1U], line) == 0) return;
+    if (ui->hist_count == SC_UI_HIST_MAX) {
+        free(ui->hist[0]);
+        memmove(ui->hist, ui->hist + 1, (SC_UI_HIST_MAX - 1U) * sizeof(ui->hist[0]));
+        ui->hist_count--;
+    }
+    ui->hist[ui->hist_count++] = _strdup(line);
+}
+
+static void tui_redraw_prompt_line(const sc_think_ui_t *ui, SHORT prompt_row, const char *buf, size_t cur) {
+    if (prompt_row >= 0 && ui->h_out != INVALID_HANDLE_VALUE) {
+        ui_clear_from_row(ui, prompt_row);
+    } else {
+        printf("\r\x1b[2K");
+    }
+    printf("  \x1b[1;38;2;52;211;153mYou \xe2\x80\xba \x1b[0m");
+    size_t len = strlen(buf);
+    fwrite(buf, 1U, len, stdout);
+    if (cur < len) {
+        int back = md_utf8_vis_len(buf + cur, len - cur);
+        if (back > 0) printf("\x1b[%dD", back);
+    }
+    fflush(stdout);
+}
+
+static bool tui_read_line(sc_think_ui_t *ui, char *buf, size_t cap) {
+    if (!ui->use_ansi || !ui->is_tty_in || ui->h_in == INVALID_HANDLE_VALUE) {
+        printf("\nYou> ");
+        fflush(stdout);
+        if (!fgets(buf, (int)cap, stdin)) {
+            printf("\n");
+            return false;
+        }
+        return true;
+    }
+
+    printf("\n  \x1b[1;38;2;52;211;153mYou \xe2\x80\xba \x1b[0m");
+    fflush(stdout);
+    SHORT  prompt_row = ui_cursor_y(ui);
+    size_t len = 0U, cur = 0U;
+    buf[0] = '\0';
+    size_t h_idx = ui->hist_count;
+    WCHAR  high_surrogate = 0;
+
+    for (;;) {
+        INPUT_RECORD rec;
+        DWORD rd = 0;
+        if (!ReadConsoleInputW(ui->h_in, &rec, 1U, &rd) || rd == 0U) {
+            printf("\n");
+            return false;
+        }
+        if (rec.EventType == MOUSE_EVENT) {
+            const MOUSE_EVENT_RECORD *me = &rec.Event.MouseEvent;
+            if (me->dwEventFlags == 0U && (me->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED)) {
+                if (ui->thought_len > 0U &&
+                    (ui_btn_hit(&ui->top_btn, me->dwMousePosition) ||
+                     ui_btn_hit(&ui->bot_btn, me->dwMousePosition))) {
+                    ui->expanded = !ui->expanded;
+                    think_ui_redraw_turn(ui, buf, cur, true);
+                    prompt_row = ui_cursor_y(ui);
+                }
+            }
+            continue;
+        }
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
+
+        const KEY_EVENT_RECORD *ke = &rec.Event.KeyEvent;
+        WORD  vk = ke->wVirtualKeyCode;
+        WCHAR wc = ke->uChar.UnicodeChar;
+
+        if (wc == 4 && len == 0U) { /* Ctrl+D on empty line */
+            printf("\n");
+            return false;
+        }
+        if (wc == 3) { /* Ctrl+C clears current prompt line */
+            len = cur = 0U;
+            buf[0] = '\0';
+            h_idx = ui->hist_count;
+            tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            continue;
+        }
+        if (wc == 20) { /* Ctrl+T toggles thinking box in place */
+            if (ui->thought_len > 0U) {
+                ui->expanded = !ui->expanded;
+                think_ui_redraw_turn(ui, buf, cur, true);
+                prompt_row = ui_cursor_y(ui);
+            }
+            continue;
+        }
+        if (wc == 21) { /* Ctrl+U clears line */
+            len = cur = 0U;
+            buf[0] = '\0';
+            tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            continue;
+        }
+        if (vk == VK_RETURN) {
+            printf("\n");
+            fflush(stdout);
+            tui_hist_push(ui, buf);
+            return true;
+        }
+        if (vk == VK_BACK) {
+            if (cur > 0U) {
+                size_t prev = cur - 1U;
+                while (prev > 0U && (((uint8_t)buf[prev] & 0xC0U) == 0x80U)) prev--;
+                memmove(buf + prev, buf + cur, len - cur + 1U);
+                len -= (cur - prev);
+                cur = prev;
+                tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            }
+            continue;
+        }
+        if (vk == VK_DELETE) {
+            if (cur < len) {
+                size_t nxt = cur + 1U;
+                while (nxt < len && (((uint8_t)buf[nxt] & 0xC0U) == 0x80U)) nxt++;
+                memmove(buf + cur, buf + nxt, len - nxt + 1U);
+                len -= (nxt - cur);
+                tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            }
+            continue;
+        }
+        if (vk == VK_LEFT) {
+            if (cur > 0U) {
+                cur--;
+                while (cur > 0U && (((uint8_t)buf[cur] & 0xC0U) == 0x80U)) cur--;
+                tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            }
+            continue;
+        }
+        if (vk == VK_RIGHT) {
+            if (cur < len) {
+                cur++;
+                while (cur < len && (((uint8_t)buf[cur] & 0xC0U) == 0x80U)) cur++;
+                tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            }
+            continue;
+        }
+        if (vk == VK_HOME) {
+            cur = 0U;
+            tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            continue;
+        }
+        if (vk == VK_END) {
+            cur = len;
+            tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            continue;
+        }
+        if (vk == VK_UP) {
+            if (h_idx > 0U) {
+                h_idx--;
+                snprintf(buf, cap, "%s", ui->hist[h_idx]);
+                len = cur = strlen(buf);
+                tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            }
+            continue;
+        }
+        if (vk == VK_DOWN) {
+            if (h_idx + 1U < ui->hist_count) {
+                h_idx++;
+                snprintf(buf, cap, "%s", ui->hist[h_idx]);
+            } else {
+                h_idx = ui->hist_count;
+                buf[0] = '\0';
+            }
+            len = cur = strlen(buf);
+            tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            continue;
+        }
+        if (wc >= 0xD800U && wc <= 0xDBFFU) {
+            high_surrogate = wc;
+            continue;
+        }
+        WCHAR wpair[2];
+        int   wn = 0;
+        if (high_surrogate != 0U && wc >= 0xDC00U && wc <= 0xDFFFU) {
+            wpair[0] = high_surrogate;
+            wpair[1] = wc;
+            wn = 2;
+            high_surrogate = 0U;
+        } else {
+            high_surrogate = 0U;
+            if (wc < 0x20U && wc != L'\t') continue;
+            wpair[0] = (wc == L'\t') ? L' ' : wc;
+            wn = 1;
+        }
+        char u8[8];
+        int u8n = WideCharToMultiByte(CP_UTF8, 0U, wpair, wn, u8, (int)sizeof(u8), NULL, NULL);
+        if (u8n > 0 && len + (size_t)u8n + 1U < cap) {
+            bool at_end = (cur == len);
+            memmove(buf + cur + (size_t)u8n, buf + cur, len - cur + 1U);
+            memcpy(buf + cur, u8, (size_t)u8n);
+            len += (size_t)u8n;
+            cur += (size_t)u8n;
+            if (at_end) {
+                fwrite(u8, 1U, (size_t)u8n, stdout);
+                fflush(stdout);
+            } else {
+                tui_redraw_prompt_line(ui, prompt_row, buf, cur);
+            }
+        }
+    }
+}
+
+static void ui_print_banner(const sc_think_ui_t *ui, uint32_t ctx, uint32_t mtp_k, int pld,
+                            int32_t max_tok, bool no_think, int32_t think_budget) {
+    if (!ui->use_ansi) {
+        fprintf(stderr,
+                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d, think=%s, budget=%d).\n"
+                "[scoria] Commands: /v (lihat thinking), /think (on/off), /budget <n>, /reset, /exit | Tekan [T] saat thinking untuk intip live.\n",
+                ctx, mtp_k, pld, max_tok, no_think ? "off" : "on", think_budget);
+        return;
+    }
+    int cols = ui_term_cols(ui);
+    int inner = cols - 6;
+    if (inner > 92) inner = 92;
+    if (inner < 58) inner = 58;
+
+    fflush(stderr);
+    printf("\n  \x1b[38;2;71;85;105m\xe2\x95\xad");
+    for (int i = 0; i < inner; ++i) fputs("\xe2\x94\x80", stdout);
+    printf("\xe2\x95\xae\x1b[0m\n");
+
+    char line1[160], line2[160], line3[160];
+    int l1 = snprintf(line1, sizeof(line1), "SCORIA  \xc2\xb7  Qwen4-35B-A3B REAP-160 (Vulkan RDNA2 + Win11 IoRing)");
+    int l2 = snprintf(line2, sizeof(line2), "ctx %u  \xc2\xb7  max_tok %d  \xc2\xb7  mtp %u  \xc2\xb7  think %s (budget %d)",
+                      ctx, max_tok, mtp_k, no_think ? "off" : "on", think_budget);
+    int l3 = snprintf(line3, sizeof(line3), "Click pill / Ctrl+T / /v toggle thinking  \xc2\xb7  /think  \xc2\xb7  /budget N  \xc2\xb7  /reset  \xc2\xb7  /exit");
+    if (l1 < 0) l1 = 0;
+    if (l2 < 0) l2 = 0;
+    if (l3 < 0) l3 = 0;
+
+    printf("  \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m  \x1b[1;38;2;251;146;60mSCORIA\x1b[0m  \x1b[38;2;148;163;184m\xc2\xb7  \x1b[38;2;241;245;249mQwen4-35B-A3B REAP-160 \x1b[38;2;148;163;184m(Vulkan RDNA2 + Win11 IoRing)\x1b[0m");
+    int pad1 = inner - 2 - md_utf8_vis_len(line1, (size_t)l1);
+    for (int i = 0; i < pad1; ++i) putchar(' ');
+    printf("\x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m\n");
+
+    printf("  \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m  \x1b[38;2;148;163;184mctx \x1b[38;2;56;189;248m%u\x1b[38;2;148;163;184m  \xc2\xb7  max_tok \x1b[38;2;241;245;249m%d\x1b[38;2;148;163;184m  \xc2\xb7  mtp \x1b[38;2;241;245;249m%u\x1b[38;2;148;163;184m  \xc2\xb7  think \x1b[38;2;52;211;153m%s\x1b[38;2;148;163;184m (budget %d)\x1b[0m",
+           ctx, max_tok, mtp_k, no_think ? "off" : "on", think_budget);
+    int pad2 = inner - 2 - md_utf8_vis_len(line2, (size_t)l2);
+    for (int i = 0; i < pad2; ++i) putchar(' ');
+    printf("\x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m\n");
+
+    printf("  \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m  \x1b[38;2;148;163;184m%s\x1b[0m", line3);
+    int pad3 = inner - 2 - md_utf8_vis_len(line3, (size_t)l3);
+    for (int i = 0; i < pad3; ++i) putchar(' ');
+    printf("\x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m\n");
+
+    printf("  \x1b[38;2;71;85;105m\xe2\x95\xb0");
+    for (int i = 0; i < inner; ++i) fputs("\xe2\x94\x80", stdout);
+    printf("\xe2\x95\xaf\x1b[0m\n");
+    fflush(stdout);
 }
 
 static bool find_shards_in_dir(const char *dir, char *s1, size_t cap1, char *s2, size_t cap2) {
@@ -936,33 +1915,35 @@ int main(int argc, char **argv) {
         sc_think_ui_t  tui;
         think_ui_init(&tui);
 
-        fprintf(stderr,
-                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d, think=%s, budget=%d).\n"
-                "[scoria] Commands: /v (lihat thinking), /think (on/off), /budget <n>, /reset, /exit | Tekan [T] saat thinking untuk intip live.\n",
-                eff_ctx, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0, max_tok,
-                no_think ? "off" : "on", think_budget);
+        ui_print_banner(&tui, eff_ctx, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0,
+                        max_tok, no_think, think_budget);
         sc_engine_reset_state(app.eng);
 
         for (;;) {
             g_stop_flag = 0;
-            printf("\nYou> ");
-            fflush(stdout);
-            if (!fgets(line, (int)line_cap, stdin)) {
-                printf("\n");
-                break;
-            }
+            if (!tui_read_line(&tui, line, line_cap)) break;
             size_t llen = strlen(line);
             while (llen > 0U && (line[llen - 1U] == '\n' || line[llen - 1U] == '\r')) line[--llen] = '\0';
             if (llen == 0U) continue;
             if (strcmp(line, "/exit") == 0 || strcmp(line, "/quit") == 0) break;
             if (strcmp(line, "/v") == 0 || strcmp(line, "/view") == 0 ||
                 strcmp(line, "/thought") == 0 || strcmp(line, "/thoughts") == 0) {
-                think_ui_print_full(&tui);
+                if (tui.use_ansi && tui.can_redraw && tui.thought_len > 0U) {
+                    tui.expanded = !tui.expanded;
+                    think_ui_redraw_turn(&tui, "", 0U, false);
+                } else {
+                    think_ui_print_full(&tui);
+                }
                 continue;
             }
             if (strcmp(line, "/think") == 0) {
                 no_think = !no_think;
-                fprintf(stderr, "[scoria] thinking mode: %s\n", no_think ? "OFF (direct answer)" : "ON");
+                if (tui.use_ansi) {
+                    printf("  \x1b[38;2;56;189;248m\xe2\x9c\xa6\x1b[0m \x1b[38;2;148;163;184mThinking mode:\x1b[0m %s\n",
+                           no_think ? "\x1b[38;2;251;191;36mOFF (direct)\x1b[0m" : "\x1b[38;2;52;211;153mON\x1b[0m");
+                } else {
+                    fprintf(stderr, "[scoria] thinking mode: %s\n", no_think ? "OFF (direct answer)" : "ON");
+                }
                 continue;
             }
             if (strncmp(line, "/budget", 7) == 0 && (line[7] == '\0' || line[7] == ' ')) {
@@ -970,14 +1951,26 @@ int main(int argc, char **argv) {
                     int32_t nb = (int32_t)strtol(line + 8, NULL, 10);
                     think_budget = (nb > 0) ? nb : 0;
                 }
-                fprintf(stderr, "[scoria] think budget: %d token (0 = unlimited)\n", think_budget);
+                if (tui.use_ansi) {
+                    printf("  \x1b[38;2;56;189;248m\xe2\x9c\xa6\x1b[0m \x1b[38;2;148;163;184mThink budget:\x1b[0m \x1b[38;2;241;245;249m%d tok\x1b[0m\n",
+                           think_budget);
+                } else {
+                    fprintf(stderr, "[scoria] think budget: %d token (0 = unlimited)\n", think_budget);
+                }
                 continue;
             }
             if (strcmp(line, "/reset") == 0) {
                 sc_engine_reset_state(app.eng);
                 hist_len = 0U;
                 tui.thought_len = 0U;
-                fprintf(stderr, "[scoria] conversation cleared.\n");
+                tui.answer_len  = 0U;
+                tui.has_stats   = false;
+                tui.can_redraw  = false;
+                if (tui.use_ansi) {
+                    printf("  \x1b[38;2;56;189;248m\xe2\x9c\xa6\x1b[0m \x1b[38;2;148;163;184mConversation reset.\x1b[0m\n");
+                } else {
+                    fprintf(stderr, "[scoria] conversation cleared.\n");
+                }
                 continue;
             }
 
@@ -1123,8 +2116,8 @@ int main(int argc, char **argv) {
             }
             QueryPerformanceCounter(&qt1);
             double secs = (double)(qt1.QuadPart - qt0.QuadPart) / (double)(qf.QuadPart ? qf.QuadPart : 1LL);
-            fprintf(stderr, "\n[%d tok | %.2f tok/s | ctx %zu/%u]\n",
-                    emitted, secs > 1e-6 ? (double)emitted / secs : 0.0, hist_len, eff_ctx);
+            think_ui_set_turn_stats(&tui, emitted, secs > 1e-6 ? (double)emitted / secs : 0.0,
+                                    hist_len, eff_ctx);
         }
         think_ui_free(&tui);
         free(line);
