@@ -254,7 +254,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
         target_compile_definitions(scoria PRIVATE SCORIA_HAS_REQUANT=1)
         target_link_libraries(scoria PRIVATE "${SCORIA_VK_LIB}")
         if(WIN32)
-            target_link_libraries(scoria PRIVATE kernel32 OneCore psapi ws2_32)
+            target_link_libraries(scoria PRIVATE kernel32 OneCore psapi ws2_32 user32)
         endif()
         if(TARGET scoria_shaders)
             add_dependencies(scoria scoria_shaders)

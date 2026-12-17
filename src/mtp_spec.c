@@ -623,20 +623,21 @@ static inline float apply_one_penalty(float v, float rp, float pp) {
     return v;
 }
 
+#define SC_PENALTY_WIN_TOKS  256U
+#define SC_PENALTY_SEEN_CAP  272U
+
 static uint32_t gather_penalty_tokens(
     const sc_spec_ctx_t *ctx,
     const int32_t       *extra,
     uint32_t             n_extra,
-    int32_t              seen[144],
+    int32_t              seen[SC_PENALTY_SEEN_CAP],
     uint64_t             bloom[64]
 ) {
     const uint32_t V = ctx->be.vocab_size;
     uint32_t n_seen = 0U;
     if (bloom) memset(bloom, 0, 64U * sizeof(uint64_t));
-    size_t h_end = ctx->hist_len;
-    size_t h_beg = (h_end > 128U) ? (h_end - 128U) : 0U;
-    for (size_t k = h_beg; k < h_end && n_seen < 144U; ++k) {
-        int32_t t = ctx->hist[k];
+    for (uint32_t k = n_extra; k > 0U && n_seen < SC_PENALTY_SEEN_CAP; --k) {
+        int32_t t = extra[k - 1U];
         if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
         bool dup = false;
         for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
@@ -648,8 +649,10 @@ static uint32_t gather_penalty_tokens(
             }
         }
     }
-    for (uint32_t k = 0U; k < n_extra && n_seen < 144U; ++k) {
-        int32_t t = extra[k];
+    size_t h_end = ctx->hist_len;
+    size_t h_beg = (h_end > SC_PENALTY_WIN_TOKS) ? (h_end - SC_PENALTY_WIN_TOKS) : 0U;
+    for (size_t k = h_end; k > h_beg && n_seen < SC_PENALTY_SEEN_CAP; --k) {
+        int32_t t = ctx->hist[k - 1U];
         if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
         bool dup = false;
         for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
@@ -693,7 +696,7 @@ static void apply_penalties_buf(
 
     const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
     const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
-    int32_t  seen[144];
+    int32_t  seen[SC_PENALTY_SEEN_CAP];
     uint32_t n_seen = gather_penalty_tokens(ctx, extra, n_extra, seen, NULL);
     for (uint32_t s = 0U; s < n_seen; ++s) {
         int32_t t = seen[s];
@@ -725,7 +728,7 @@ static int32_t argmax_penalized(
 
     const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
     const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
-    int32_t  seen[144];
+    int32_t  seen[SC_PENALTY_SEEN_CAP];
     uint64_t bloom[64];
     uint32_t n_seen = gather_penalty_tokens(ctx, extra, n_extra, seen, bloom);
     if (n_seen == 0U) return argmax_logits(logits, V);
@@ -798,7 +801,7 @@ static int logits_to_probs_ex(
     if (sp_out && V > 2048U && need_topk && (uint32_t)sp->top_k <= SC_SPARSE_PROB_MAX) {
         const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
         const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
-        int32_t  seen[144];
+        int32_t  seen[SC_PENALTY_SEEN_CAP];
         uint64_t bloom[64];
         uint32_t n_seen = use_pen ? gather_penalty_tokens(ctx, extra, n_extra, seen, bloom) : 0U;
 
@@ -1477,7 +1480,7 @@ int sc_spec_step(
                 } else {
                     const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
                     const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
-                    int32_t seen[144];
+                    int32_t seen[SC_PENALTY_SEEN_CAP];
                     uint64_t bloom[64];
                     uint32_t ns = gather_penalty_tokens(ctx, batch + 1U, i, seen, bloom);
                     float vt = tl_raw[t_tok];
