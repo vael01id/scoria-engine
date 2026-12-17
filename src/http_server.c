@@ -786,13 +786,18 @@ done:
 }
 
 static bool parse_chat_request(const char *body, size_t body_len,
-                               int32_t default_max_tokens, chat_req_t *r) {
+                               int32_t default_max_tokens,
+                               float default_repeat_penalty,
+                               float default_presence_penalty,
+                               chat_req_t *r) {
     memset(r, 0, sizeof(*r));
-    r->params.max_tokens  = default_max_tokens;
-    r->params.temperature = 0.7f;
-    r->params.top_p       = 0.9f;
-    r->params.top_k       = 40;
-    r->params.stream      = false;
+    r->params.max_tokens       = default_max_tokens;
+    r->params.temperature      = 0.7f;
+    r->params.top_p            = 0.9f;
+    r->params.top_k            = 40;
+    r->params.repeat_penalty   = default_repeat_penalty;
+    r->params.presence_penalty = default_presence_penalty;
+    r->params.stream           = false;
 
     jcur_t c = { body, body + body_len };
     j_ws(&c);
@@ -898,6 +903,23 @@ static bool parse_chat_request(const char *body, size_t body_len,
                 double dv = 0.0;
                 if (!j_parse_number(&c, &dv)) goto done;
                 r->params.top_k = (int32_t)dv;
+            }
+        } else if (key.data && (strcmp(key.data, "repeat_penalty") == 0 ||
+                                strcmp(key.data, "repetition_penalty") == 0)) {
+            if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
+                c.p += 4;
+            } else {
+                double dv = 0.0;
+                if (!j_parse_number(&c, &dv)) goto done;
+                r->params.repeat_penalty = (float)dv;
+            }
+        } else if (key.data && strcmp(key.data, "presence_penalty") == 0) {
+            if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
+                c.p += 4;
+            } else {
+                double dv = 0.0;
+                if (!j_parse_number(&c, &dv)) goto done;
+                r->params.presence_penalty = (float)dv;
             }
         } else if (key.data && strcmp(key.data, "stream") == 0) {
             if (c.end - c.p >= 4 && memcmp(c.p, "true", 4) == 0) {
@@ -1146,6 +1168,8 @@ struct sc_http_server {
     char               bind_addr[64];
     char               model_name[128];
     int32_t            default_max_tokens;
+    float              default_repeat_penalty;
+    float              default_presence_penalty;
     int32_t            eos_token_id;
     bool               no_think;
     volatile LONG      stop_flag;
@@ -1811,7 +1835,8 @@ static int encode_prompt_all(const sc_http_engine_cb_t *cb, const char *text, si
 static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
                                     const char *body, size_t body_len) {
     chat_req_t req;
-    if (!parse_chat_request(body, body_len, srv->default_max_tokens, &req)) {
+    if (!parse_chat_request(body, body_len, srv->default_max_tokens,
+                            srv->default_repeat_penalty, srv->default_presence_penalty, &req)) {
         send_error_json(sock, 400, "Bad Request", "Invalid chat completion JSON payload");
         return;
     }
@@ -2252,6 +2277,10 @@ int sc_http_server_create(sc_http_server_t **out_srv,
 
     srv->default_max_tokens = (cfg && cfg->default_max_tokens > 0)
         ? cfg->default_max_tokens : SC_HTTP_DEFAULT_MAX_TOKENS;
+    srv->default_repeat_penalty = (cfg && cfg->default_repeat_penalty > 1.0f)
+        ? cfg->default_repeat_penalty : 1.0f;
+    srv->default_presence_penalty = (cfg && cfg->default_presence_penalty > 0.0f)
+        ? cfg->default_presence_penalty : 0.0f;
     srv->eos_token_id = (cfg && cfg->eos_token_id > 0)
         ? cfg->eos_token_id : SC_HTTP_DEFAULT_EOS_ID;
     srv->no_think = cfg ? cfg->no_think : false;

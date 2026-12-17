@@ -17,6 +17,8 @@ typedef struct {
     float       temperature;
     float       top_p;
     int32_t     top_k;
+    float       repeat_penalty;
+    float       presence_penalty;
     bool        stream;
     uint32_t    n_stop;
     const char *stop[SC_HTTP_MAX_STOP_SEQS];
@@ -100,6 +102,8 @@ typedef struct {
     const char       *model_name;         /* NULL -> SC_HTTP_DEFAULT_MODEL */
     size_t            prefix_cache_slots; /* 0 -> SC_HTTP_DEFAULT_CACHE_SLOTS (2) */
     int32_t           default_max_tokens; /* <= 0 -> SC_HTTP_DEFAULT_MAX_TOKENS (2048) */
+    float             default_repeat_penalty;   /* <= 1.0 -> off (1.0) */
+    float             default_presence_penalty; /* <= 0.0 -> off (0.0) */
     int32_t           eos_token_id;       /* <= 0 -> SC_HTTP_DEFAULT_EOS_ID (248046) */
     bool              no_think;           /* true -> pre-close empty <think> block for fast direct replies */
     volatile int32_t *external_stop_flag; /* optional external stop signal (non-zero stops) */

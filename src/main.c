@@ -49,6 +49,10 @@ typedef struct {
     sc_spec_config_t  spec_cfg;
     int32_t           eos_id;
     int32_t           im_end_id;
+    uint32_t          max_ctx;
+    int32_t           think_budget;
+    float             http_repeat_penalty;
+    float             http_presence_penalty;
     float            *logits_buf;
     float            *h_buf;
 } sc_app_t;
@@ -116,6 +120,100 @@ static bool is_stop_tok(const sc_app_t *app, int32_t tid) {
     return false;
 }
 
+typedef struct {
+    int32_t  stage; /* 0 = init, 1 = in <think>, 2 = after </think> */
+    char     buf[64];
+    size_t   len;
+    uint32_t thought_toks;
+} think_scan_t;
+
+static void think_scan_feed(think_scan_t *ts, sc_app_t *app, int32_t tid) {
+    if (ts->stage >= 2) return;
+    char piece[512];
+    int n = sc_tok_decode(&app->tok, &tid, 1U, piece, sizeof(piece));
+    if (n <= 0) return;
+    size_t plen = (size_t)n;
+
+    if (ts->stage == 0) {
+        size_t cp = (ts->len + plen > sizeof(ts->buf)) ? (sizeof(ts->buf) - ts->len) : plen;
+        memcpy(ts->buf + ts->len, piece, cp);
+        ts->len += cp;
+
+        size_t ws = 0U;
+        while (ws < ts->len && (ts->buf[ws] == ' ' || ts->buf[ws] == '\t' ||
+                                ts->buf[ws] == '\n' || ts->buf[ws] == '\r')) ws++;
+        size_t rem = ts->len - ws;
+        static const char open_tag[] = "<think>";
+        if (rem >= 7U && memcmp(ts->buf + ws, open_tag, 7U) == 0) {
+            ts->stage = 1;
+            ts->thought_toks = 1U;
+            size_t tail_len = ts->len - (ws + 7U);
+            if (tail_len > 7U) tail_len = 7U;
+            memmove(ts->buf, ts->buf + ts->len - tail_len, tail_len);
+            ts->len = tail_len;
+            return;
+        }
+        if ((rem > 0U && !(rem < 7U && memcmp(ts->buf + ws, open_tag, rem) == 0)) ||
+            ts->len >= sizeof(ts->buf)) {
+            ts->stage = 2;
+        }
+        return;
+    }
+
+    ts->thought_toks++;
+    char scan[520];
+    size_t keep = (ts->len > 7U) ? 7U : ts->len;
+    if (keep > 0U) memcpy(scan, ts->buf, keep);
+    size_t add = (plen > sizeof(scan) - keep) ? (sizeof(scan) - keep) : plen;
+    memcpy(scan + keep, piece, add);
+    size_t slen = keep + add;
+    for (size_t i = 0; i + 8U <= slen; ++i) {
+        if (memcmp(scan + i, "</think>", 8U) == 0) {
+            ts->stage = 2;
+            return;
+        }
+    }
+    size_t nkeep = (slen > 7U) ? 7U : slen;
+    memcpy(ts->buf, scan + slen - nkeep, nkeep);
+    ts->len = nkeep;
+}
+
+/* Inject "\n</think>\n\n", sync speculative checkpoint & KV state, and sample post-think token. */
+static int force_close_think_seq(
+    sc_app_t *app,
+    int32_t *hist, size_t *hist_len, size_t hist_cap,
+    const sc_spec_sample_params_t *sp,
+    int32_t *out_close_ids, int *out_n_close, int32_t *out_tok
+) {
+    static const char close_str[] = "\n</think>\n\n";
+    int n_close = sc_tok_encode(&app->tok, close_str, sizeof(close_str) - 1U, out_close_ids, 16U, true);
+    if (n_close <= 0 || *hist_len + (size_t)n_close + 2U >= hist_cap) return -1;
+
+    uint32_t lp = sc_engine_pos(app->eng);
+    if (lp > (uint32_t)*hist_len) {
+        if (!sc_engine_has_checkpoint(app->eng, (uint32_t)*hist_len) ||
+            sc_engine_state_truncate(app->eng, (uint32_t)*hist_len) != 0) {
+            sc_engine_reset_state(app->eng);
+            lp = 0U;
+        } else {
+            lp = (uint32_t)*hist_len;
+        }
+    }
+    for (int ci = 0; ci < n_close; ++ci) hist[(*hist_len)++] = out_close_ids[ci];
+    size_t d_close = *hist_len - (size_t)lp;
+    if (d_close > 1U &&
+        sc_engine_prefill(app->eng, hist + lp, (uint32_t)(d_close - 1U), NULL, NULL) != 0) {
+        return -2;
+    }
+    if (sc_engine_prefill(app->eng, &hist[*hist_len - 1U], 1U, app->logits_buf, app->h_buf) != 0 ||
+        sc_spec_reset(app->spec, hist, *hist_len, sc_engine_pos(app->eng), app->h_buf) != 0) {
+        return -3;
+    }
+    *out_n_close = n_close;
+    *out_tok     = sc_spec_sample_logits(app->spec, app->logits_buf, sp);
+    return 0;
+}
+
 static int run_generation(
     sc_app_t                       *app,
     const int32_t                  *prompt_tokens,
@@ -130,6 +228,12 @@ static int run_generation(
     size_t                         *out_new_prefix_len
 ) {
     if (n_prompt == 0) return -1;
+    if (app->max_ctx > 0U) {
+        if (n_prompt >= (size_t)app->max_ctx) return -1;
+        size_t avail = (size_t)app->max_ctx - n_prompt;
+        avail = (avail > SC_SPEC_MAX_K + 2U) ? (avail - (SC_SPEC_MAX_K + 2U)) : 1U;
+        if (max_tokens > 0 && (size_t)max_tokens > avail) max_tokens = (int32_t)avail;
+    }
     if (prefix_hit_len > 0 && prefix_hit_len < n_prompt && prefix_snap != NULL) {
         if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) != 0) {
             sc_engine_reset_state(app->eng);
@@ -205,28 +309,72 @@ static int run_generation(
     int32_t emitted = 0;
     if (max_tokens <= 0) return 0;
 
-    if (emit) {
-        if (!emit(emit_ctx, cur_tok, NULL, 0)) return 0;
+    int32_t *hist = NULL;
+    size_t hist_len = 0U, hist_cap = 0U;
+    think_scan_t tscan;
+    memset(&tscan, 0, sizeof(tscan));
+    if (app->think_budget > 0) {
+        hist_cap = n_prompt + (size_t)max_tokens + 32U;
+        hist = (int32_t *)malloc(hist_cap * sizeof(int32_t));
+        if (hist) {
+            memcpy(hist, prompt_tokens, n_prompt * sizeof(int32_t));
+            hist_len = n_prompt;
+        } else {
+            hist_cap = 0U;
+        }
     }
+
+    int rc = 0;
+    if (emit && !emit(emit_ctx, cur_tok, NULL, 0)) goto gen_done;
+    if (hist && hist_len < hist_cap) hist[hist_len++] = cur_tok;
+    if (hist) think_scan_feed(&tscan, app, cur_tok);
     emitted++;
-    if (is_stop_tok(app, cur_tok) || emitted >= max_tokens) return 0;
+    if (is_stop_tok(app, cur_tok) || emitted >= max_tokens) goto gen_done;
 
     int32_t step_out[SC_SPEC_MAX_K + 1U];
     sc_spec_step_info_t sinfo;
     while (emitted < max_tokens && !g_stop_flag) {
         int n_em = sc_spec_step(app->spec, cur_tok, sp, step_out, &sinfo);
-        if (n_em <= 0) return -5;
+        if (n_em <= 0) { rc = -5; break; }
         bool stop = false;
         for (int i = 0; i < n_em && emitted < max_tokens; ++i) {
             int32_t tid = step_out[i];
             if (emit && !emit(emit_ctx, tid, NULL, 0)) { stop = true; break; }
+            if (hist && hist_len < hist_cap) hist[hist_len++] = tid;
+            if (hist && !is_stop_tok(app, tid)) think_scan_feed(&tscan, app, tid);
             emitted++;
             if (is_stop_tok(app, tid)) { stop = true; break; }
         }
         if (stop) break;
         cur_tok = step_out[n_em - 1];
+
+        if (hist && app->think_budget > 0 && tscan.stage == 1 &&
+            tscan.thought_toks >= (uint32_t)app->think_budget &&
+            emitted < max_tokens && !g_stop_flag) {
+            int32_t close_ids[16];
+            int n_close = 0;
+            int32_t next_tok = 0;
+            if (force_close_think_seq(app, hist, &hist_len, hist_cap, sp,
+                                      close_ids, &n_close, &next_tok) != 0) {
+                rc = -6;
+                break;
+            }
+            for (int ci = 0; ci < n_close; ++ci) {
+                if (emit && !emit(emit_ctx, close_ids[ci], NULL, 0)) { stop = true; break; }
+            }
+            tscan.stage = 2;
+            if (stop) break;
+            cur_tok = next_tok;
+            if (emit && !emit(emit_ctx, cur_tok, NULL, 0)) break;
+            if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
+            emitted++;
+            if (is_stop_tok(app, cur_tok)) break;
+        }
     }
-    return 0;
+
+gen_done:
+    free(hist);
+    return rc;
 }
 
 static int http_cb_generate(
@@ -243,9 +391,11 @@ static int http_cb_generate(
 ) {
     sc_app_t *app = (sc_app_t *)ctx;
     sc_spec_sample_params_t sp = {
-        .temperature = params ? params->temperature : 0.0f,
-        .top_k       = params ? params->top_k : 0,
-        .top_p       = params ? params->top_p : 1.0f
+        .temperature      = params ? params->temperature : 0.0f,
+        .top_k            = params ? params->top_k : 0,
+        .top_p            = params ? params->top_p : 1.0f,
+        .repeat_penalty   = params ? params->repeat_penalty : app->http_repeat_penalty,
+        .presence_penalty = params ? params->presence_penalty : app->http_presence_penalty
     };
     int32_t max_tok = (params && params->max_tokens > 0) ? params->max_tokens : SC_HTTP_DEFAULT_MAX_TOKENS;
     return run_generation(app, prompt_tokens, n_prompt, max_tok, &sp,
@@ -1653,7 +1803,7 @@ static void print_usage(void) {
         "  --lookahead-router       P5-0 opt-in synchronous L+1 GPU lookahead router (default OFF)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
         "  --temp <f> --top-k <k> --top-p <p> --seed <u> --repeat-penalty <f> --presence-penalty <f>\n"
-        "  --think-budget <n>       Interactive mode: auto-close </think> after <n> thinking tokens (0=unlimited)\n"
+        "  --think-budget <n>       Auto-close </think> after <n> thinking tokens (interactive & --serve; 0=unlimited)\n"
         "  --serve <port>           Start OpenAI-compatible HTTP/SSE server on 127.0.0.1:<port>\n"
         "  --host <addr>            Server bind address (default 127.0.0.1)\n"
         "  --prefix-cache-slots <n> Prefix snapshot cache slots (default 2)\n"
@@ -1847,8 +1997,12 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sigint);
     sc_app_t app;
     memset(&app, 0, sizeof(app));
-    app.spec_cfg  = scfg;
-    app.im_end_id = -1;
+    app.spec_cfg              = scfg;
+    app.im_end_id             = -1;
+    app.max_ctx               = ecfg.max_ctx ? ecfg.max_ctx : (ecfg.kv_f16 ? 8192U : 16384U);
+    app.think_budget          = think_budget;
+    app.http_repeat_penalty   = sp.repeat_penalty;
+    app.http_presence_penalty = sp.presence_penalty;
 
     char err[256] = {0};
     fprintf(stderr, "[scoria] loading tokenizer & engine (%s)...\n",
@@ -1908,9 +2062,11 @@ int main(int argc, char **argv) {
             .bind_addr          = bind_host,
             .port               = serve_port,
             .model_name         = SC_HTTP_DEFAULT_MODEL,
-            .prefix_cache_slots = prefix_slots,
-            .default_max_tokens = max_tok,
-            .eos_token_id       = app.im_end_id >= 0 ? app.im_end_id : app.eos_id,
+            .prefix_cache_slots       = prefix_slots,
+            .default_max_tokens       = max_tok,
+            .default_repeat_penalty   = sp.repeat_penalty,
+            .default_presence_penalty = sp.presence_penalty,
+            .eos_token_id             = app.im_end_id >= 0 ? app.im_end_id : app.eos_id,
             .no_think           = no_think,
             .external_stop_flag = &g_stop_flag
         };
@@ -2090,45 +2246,23 @@ int main(int argc, char **argv) {
                 if (think_budget > 0 && tui.stage == SC_UI_THINK &&
                     tui.thought_toks >= (uint32_t)think_budget &&
                     emitted < turn_max && !g_stop_flag) {
-                    const char *close_str = "\n</think>\n\n";
                     int32_t close_ids[16];
-                    int n_close = sc_tok_encode(&app.tok, close_str, strlen(close_str),
-                                                close_ids, 16U, true);
-                    if (n_close > 0 && hist_len + (size_t)n_close + 2U < hist_cap) {
-                        uint32_t lp = sc_engine_pos(app.eng);
-                        if (lp > (uint32_t)hist_len) {
-                            if (!sc_engine_has_checkpoint(app.eng, (uint32_t)hist_len) ||
-                                sc_engine_state_truncate(app.eng, (uint32_t)hist_len) != 0) {
-                                sc_engine_reset_state(app.eng);
-                                lp = 0U;
-                            } else {
-                                lp = (uint32_t)hist_len;
-                            }
-                        }
-                        for (int ci = 0; ci < n_close; ++ci) hist[hist_len++] = close_ids[ci];
-                        size_t d_close = hist_len - (size_t)lp;
-                        if (d_close > 1U &&
-                            sc_engine_prefill(app.eng, hist + lp, (uint32_t)(d_close - 1U), NULL, NULL) != 0) {
-                            fprintf(stderr, "\n[scoria] think-close prefill error\n");
-                            break;
-                        }
-                        if (sc_engine_prefill(app.eng, &hist[hist_len - 1U], 1U,
-                                              app.logits_buf, app.h_buf) != 0 ||
-                            sc_spec_reset(app.spec, hist, hist_len,
-                                          sc_engine_pos(app.eng), app.h_buf) != 0) {
-                            fprintf(stderr, "\n[scoria] think-close sync error\n");
-                            break;
-                        }
-                        think_ui_force_close(&tui);
-                        cur_tok = sc_spec_sample_logits(app.spec, app.logits_buf, &sp);
-                        if (is_stop_tok(&app, cur_tok)) {
-                            hit_stop = true;
-                            if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
-                        } else {
-                            think_ui_feed_tok(&tui, &app, cur_tok);
-                            if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
-                            emitted++;
-                        }
+                    int n_close = 0;
+                    int32_t next_tok = 0;
+                    if (force_close_think_seq(&app, hist, &hist_len, hist_cap, &sp,
+                                              close_ids, &n_close, &next_tok) != 0) {
+                        fprintf(stderr, "\n[scoria] think-close sync error\n");
+                        break;
+                    }
+                    think_ui_force_close(&tui);
+                    cur_tok = next_tok;
+                    if (is_stop_tok(&app, cur_tok)) {
+                        hit_stop = true;
+                        if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
+                    } else {
+                        think_ui_feed_tok(&tui, &app, cur_tok);
+                        if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
+                        emitted++;
                     }
                 }
             }

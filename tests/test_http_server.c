@@ -502,7 +502,7 @@ int main(void) {
         const char *req_json =
             "{"
             "\"model\":\"Qwen4-35B-A3B-Uncensored-AD-IQ4_XS\","
-            "\"temperature\":0.25,\"top_p\":0.85,\"top_k\":20,\"max_tokens\":128,\"stream\":false,"
+            "\"temperature\":0.25,\"top_p\":0.85,\"top_k\":20,\"repeat_penalty\":1.12,\"presence_penalty\":0.35,\"max_tokens\":128,\"stream\":false,"
             "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}],"
             "\"messages\":["
               "{\"role\":\"system\",\"content\":\"You are a coder.\"},"
@@ -518,6 +518,10 @@ int main(void) {
         /* Verify sampling params & tools injection into Qwen4 ChatML */
         CHECK(mock.last_params.max_tokens == 128, "max_tokens=%d", mock.last_params.max_tokens);
         CHECK(mock.last_params.top_k == 20, "top_k=%d", mock.last_params.top_k);
+        CHECK(mock.last_params.repeat_penalty > 1.11f && mock.last_params.repeat_penalty < 1.13f,
+              "repeat_penalty=%f", mock.last_params.repeat_penalty);
+        CHECK(mock.last_params.presence_penalty > 0.34f && mock.last_params.presence_penalty < 0.36f,
+              "presence_penalty=%f", mock.last_params.presence_penalty);
         CHECK(mock.last_params.temperature > 0.24f && mock.last_params.temperature < 0.26f, "temp");
         CHECK(strstr(mock.last_prompt_text, "<|im_start|>system\nYou are a coder.") != NULL, "missing system");
         CHECK(strstr(mock.last_prompt_text, "<tools>\n") != NULL, "missing tools injection");
