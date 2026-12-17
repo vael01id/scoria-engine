@@ -373,6 +373,8 @@ static void think_ui_poll_key(sc_think_ui_t *ui) {
 }
 
 static void think_ui_begin_turn(sc_think_ui_t *ui, bool no_think) {
+    ui->stage          = SC_UI_INIT;
+    ui->live_show      = false;
     ui->thought_len    = 0U;
     ui->printed_len    = 0U;
     ui->thought_toks   = 0U;
@@ -406,6 +408,47 @@ static void think_ui_print_full(const sc_think_ui_t *ui) {
     if (ui->thought_buf[ui->thought_len - 1U] != '\n') printf("\n");
     if (ui->use_ansi) printf("\x1b[0m\x1b[36m=== [End Thinking] ===\x1b[0m\n");
     else printf("=== [End Thinking] ===\n");
+    fflush(stdout);
+}
+
+static void think_ui_finish_think(sc_think_ui_t *ui, size_t close_pos, bool forced,
+                                  const char *ans_tail, size_t ans_len) {
+    LARGE_INTEGER t1;
+    QueryPerformanceCounter(&t1);
+    ui->thought_secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
+                       (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
+    const char *tag = forced ? " | budget" : "";
+    if (ui->live_show) {
+        if (close_pos > ui->printed_len) {
+            fwrite(ui->thought_buf + ui->printed_len, 1U, close_pos - ui->printed_len, stdout);
+        }
+        if (ui->use_ansi) {
+            printf("\x1b[0m\n\x1b[36m[Thought: %u tok | %.1fs%s]\x1b[0m\n",
+                   ui->thought_toks, ui->thought_secs, tag);
+        } else {
+            printf("\n[Thought: %u tok | %.1fs%s]\n", ui->thought_toks, ui->thought_secs, tag);
+        }
+    } else {
+        if (ui->use_ansi) {
+            printf("\r\x1b[2K\x1b[36m[Thought: %u tok | %.1fs%s]\x1b[0m \x1b[33m[Ketik /v untuk lihat thinking]\x1b[0m\n",
+                   ui->thought_toks, ui->thought_secs, tag);
+        } else {
+            printf("[Thought: %u tok | %.1fs%s] [Ketik /v untuk lihat thinking]\n",
+                   ui->thought_toks, ui->thought_secs, tag);
+        }
+    }
+
+    while (close_pos > 0U && ui->thought_buf &&
+           (ui->thought_buf[close_pos - 1U] == '\n' || ui->thought_buf[close_pos - 1U] == '\r')) {
+        close_pos--;
+    }
+    ui->thought_len = close_pos;
+    if (ui->thought_buf) ui->thought_buf[ui->thought_len] = '\0';
+
+    ui->stage = SC_UI_ANSWER;
+    ui->answer_started = true;
+    printf("Scoria> ");
+    if (ans_tail && ans_len > 0U) fwrite(ans_tail, 1U, ans_len, stdout);
     fflush(stdout);
 }
 
@@ -498,31 +541,7 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
     }
 
     if (close_pos != SIZE_MAX) {
-        LARGE_INTEGER t1;
-        QueryPerformanceCounter(&t1);
-        ui->thought_secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
-                           (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
-        if (ui->live_show) {
-            if (close_pos > ui->printed_len) {
-                fwrite(ui->thought_buf + ui->printed_len, 1U, close_pos - ui->printed_len, stdout);
-            }
-            if (ui->use_ansi) {
-                printf("\x1b[0m\n\x1b[36m[Thought: %u tok | %.1fs]\x1b[0m\n",
-                       ui->thought_toks, ui->thought_secs);
-            } else {
-                printf("\n[Thought: %u tok | %.1fs]\n", ui->thought_toks, ui->thought_secs);
-            }
-        } else {
-            if (ui->use_ansi) {
-                printf("\r\x1b[2K\x1b[36m[Thought: %u tok | %.1fs]\x1b[0m \x1b[33m[Ketik /v untuk lihat thinking]\x1b[0m\n",
-                       ui->thought_toks, ui->thought_secs);
-            } else {
-                printf("[Thought: %u tok | %.1fs] [Ketik /v untuk lihat thinking]\n",
-                       ui->thought_toks, ui->thought_secs);
-            }
-        }
-
-        size_t after = close_pos + 8U;
+        size_t after = (close_pos + 8U <= ui->thought_len) ? (close_pos + 8U) : ui->thought_len;
         while (after < ui->thought_len && (ui->thought_buf[after] == '\n' || ui->thought_buf[after] == '\r')) {
             after++;
         }
@@ -530,19 +549,7 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
         char ans_tmp[512];
         if (ans_len > sizeof(ans_tmp)) ans_len = sizeof(ans_tmp);
         if (ans_len > 0U) memcpy(ans_tmp, ui->thought_buf + after, ans_len);
-
-        while (close_pos > 0U &&
-               (ui->thought_buf[close_pos - 1U] == '\n' || ui->thought_buf[close_pos - 1U] == '\r')) {
-            close_pos--;
-        }
-        ui->thought_len = close_pos;
-        ui->thought_buf[ui->thought_len] = '\0';
-
-        ui->stage = SC_UI_ANSWER;
-        ui->answer_started = true;
-        printf("Scoria> ");
-        if (ans_len > 0U) fwrite(ans_tmp, 1U, ans_len, stdout);
-        fflush(stdout);
+        think_ui_finish_think(ui, close_pos, false, ans_tmp, ans_len);
         return;
     }
 
@@ -556,6 +563,12 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
         }
     } else {
         think_ui_draw_status(ui, false);
+    }
+}
+
+static void think_ui_force_close(sc_think_ui_t *ui) {
+    if (ui->stage == SC_UI_THINK) {
+        think_ui_finish_think(ui, ui->thought_len, true, NULL, 0U);
     }
 }
 
@@ -632,7 +645,8 @@ static void print_usage(void) {
         "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
         "  --lookahead-router       P5-0 opt-in synchronous L+1 GPU lookahead router (default OFF)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
-        "  --temp <f> --top-k <k> --top-p <p> --seed <u>\n"
+        "  --temp <f> --top-k <k> --top-p <p> --seed <u> --repeat-penalty <f> --presence-penalty <f>\n"
+        "  --think-budget <n>       Interactive mode: auto-close </think> after <n> thinking tokens (0=unlimited)\n"
         "  --serve <port>           Start OpenAI-compatible HTTP/SSE server on 127.0.0.1:<port>\n"
         "  --host <addr>            Server bind address (default 127.0.0.1)\n"
         "  --prefix-cache-slots <n> Prefix snapshot cache slots (default 2)\n"
@@ -674,7 +688,10 @@ int main(int argc, char **argv) {
     bool        wrap_chat = false;
     bool        interactive = false;
     bool        no_think = false;
-    sc_spec_sample_params_t sp = { .temperature = 0.0f, .top_k = 40, .top_p = 0.95f };
+    int32_t     think_budget = 0;
+    bool        seed_set = false;
+    sc_spec_sample_params_t sp = { .temperature = 0.0f, .top_k = 40, .top_p = 0.95f,
+                                   .repeat_penalty = 1.0f, .presence_penalty = 0.0f };
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -697,6 +714,9 @@ int main(int argc, char **argv) {
             wrap_chat = true;
         } else if (strcmp(argv[i], "--no-think") == 0) {
             no_think = true;
+        } else if (strcmp(argv[i], "--think-budget") == 0 && i + 1 < argc) {
+            think_budget = (int32_t)strtol(argv[++i], NULL, 10);
+            if (think_budget < 0) think_budget = 0;
         } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--max-tokens") == 0) && i + 1 < argc) {
             max_tok = (int32_t)strtol(argv[++i], NULL, 10);
             max_tok_set = true;
@@ -741,6 +761,11 @@ int main(int argc, char **argv) {
             sp.top_p = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             scfg.rng_seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+            seed_set = true;
+        } else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) {
+            sp.repeat_penalty = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
+            sp.presence_penalty = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) {
             serve_port = (uint16_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
@@ -790,6 +815,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (sp.temperature > 0.0f && !seed_set) {
+        scfg.rng_seed = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ 0x9E3779B97F4A7C15ULL;
+    }
     if (scfg.enable_prompt_lookup && scfg.pld_max_k == 0U) {
         scfg.pld_max_k = 3U; /* G7: decoupled PLD(k=3) default; pass --pld-max-k 4..11 for long matches */
     }
@@ -909,10 +937,10 @@ int main(int argc, char **argv) {
         think_ui_init(&tui);
 
         fprintf(stderr,
-                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d, think=%s).\n"
-                "[scoria] Commands: /v (lihat thinking), /think (on/off), /reset, /exit | Tekan [T] saat thinking untuk intip live.\n",
+                "[scoria] Interactive chat ready (ctx=%u, mtp_k=%u, pld=%d, max_tok=%d, think=%s, budget=%d).\n"
+                "[scoria] Commands: /v (lihat thinking), /think (on/off), /budget <n>, /reset, /exit | Tekan [T] saat thinking untuk intip live.\n",
                 eff_ctx, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0, max_tok,
-                no_think ? "off" : "on");
+                no_think ? "off" : "on", think_budget);
         sc_engine_reset_state(app.eng);
 
         for (;;) {
@@ -935,6 +963,14 @@ int main(int argc, char **argv) {
             if (strcmp(line, "/think") == 0) {
                 no_think = !no_think;
                 fprintf(stderr, "[scoria] thinking mode: %s\n", no_think ? "OFF (direct answer)" : "ON");
+                continue;
+            }
+            if (strncmp(line, "/budget", 7) == 0 && (line[7] == '\0' || line[7] == ' ')) {
+                if (line[7] == ' ') {
+                    int32_t nb = (int32_t)strtol(line + 8, NULL, 10);
+                    think_budget = (nb > 0) ? nb : 0;
+                }
+                fprintf(stderr, "[scoria] think budget: %d token (0 = unlimited)\n", think_budget);
                 continue;
             }
             if (strcmp(line, "/reset") == 0) {
@@ -1030,6 +1066,50 @@ int main(int argc, char **argv) {
                 }
                 if (hit_stop) break;
                 cur_tok = step_out[n_em - 1];
+                if (think_budget > 0 && tui.stage == SC_UI_THINK &&
+                    tui.thought_toks >= (uint32_t)think_budget &&
+                    emitted < turn_max && !g_stop_flag) {
+                    const char *close_str = "\n</think>\n\n";
+                    int32_t close_ids[16];
+                    int n_close = sc_tok_encode(&app.tok, close_str, strlen(close_str),
+                                                close_ids, 16U, true);
+                    if (n_close > 0 && hist_len + (size_t)n_close + 2U < hist_cap) {
+                        uint32_t lp = sc_engine_pos(app.eng);
+                        if (lp > (uint32_t)hist_len) {
+                            if (!sc_engine_has_checkpoint(app.eng, (uint32_t)hist_len) ||
+                                sc_engine_state_truncate(app.eng, (uint32_t)hist_len) != 0) {
+                                sc_engine_reset_state(app.eng);
+                                lp = 0U;
+                            } else {
+                                lp = (uint32_t)hist_len;
+                            }
+                        }
+                        for (int ci = 0; ci < n_close; ++ci) hist[hist_len++] = close_ids[ci];
+                        size_t d_close = hist_len - (size_t)lp;
+                        if (d_close > 1U &&
+                            sc_engine_prefill(app.eng, hist + lp, (uint32_t)(d_close - 1U), NULL, NULL) != 0) {
+                            fprintf(stderr, "\n[scoria] think-close prefill error\n");
+                            break;
+                        }
+                        if (sc_engine_prefill(app.eng, &hist[hist_len - 1U], 1U,
+                                              app.logits_buf, app.h_buf) != 0 ||
+                            sc_spec_reset(app.spec, hist, hist_len,
+                                          sc_engine_pos(app.eng), app.h_buf) != 0) {
+                            fprintf(stderr, "\n[scoria] think-close sync error\n");
+                            break;
+                        }
+                        think_ui_force_close(&tui);
+                        cur_tok = sc_spec_sample_logits(app.spec, app.logits_buf, &sp);
+                        if (is_stop_tok(&app, cur_tok)) {
+                            hit_stop = true;
+                            if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
+                        } else {
+                            think_ui_feed_tok(&tui, &app, cur_tok);
+                            if (hist_len < hist_cap) hist[hist_len++] = cur_tok;
+                            emitted++;
+                        }
+                    }
+                }
             }
             think_ui_end_turn(&tui);
             if (!hit_stop && app.im_end_id >= 0 && hist_len < hist_cap) {

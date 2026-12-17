@@ -81,9 +81,11 @@ typedef struct {
 } sc_spec_config_t;
 
 typedef struct {
-    float   temperature; /* <= 0.0f: exact greedy argmax; > 0.0f: stochastic rejection sampling */
-    int32_t top_k;       /* <= 0: disabled */
-    float   top_p;       /* <= 0.0f or >= 1.0f: disabled */
+    float   temperature;      /* <= 0.0f: exact greedy argmax; > 0.0f: stochastic rejection sampling */
+    int32_t top_k;            /* <= 0: disabled */
+    float   top_p;            /* <= 0.0f or >= 1.0f: disabled */
+    float   repeat_penalty;   /* <= 1.0f: disabled; > 1.0f scales logits of last 128 tokens */
+    float   presence_penalty; /* <= 0.0f: disabled; > 0.0f subtracts flat bias from last 128 tokens */
 } sc_spec_sample_params_t;
 
 typedef struct {

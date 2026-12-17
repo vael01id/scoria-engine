@@ -596,6 +596,59 @@ static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_
 
 /* ---- Exact greedy & stochastic sampling helpers ---- */
 
+static inline bool is_asd_protected(const sc_spec_ctx_t *ctx, int32_t tok) {
+    for (uint32_t p = 0U; p < ctx->cfg.n_asd_protected && p < 2U; ++p) {
+        if (ctx->cfg.asd_protected[p] == tok) return true;
+    }
+    return false;
+}
+
+static inline bool sample_has_penalty(const sc_spec_sample_params_t *sp) {
+    return sp && (sp->repeat_penalty > 1.0f || sp->presence_penalty > 0.0f);
+}
+
+static void apply_penalties_buf(
+    const sc_spec_ctx_t           *ctx,
+    const sc_spec_sample_params_t *sp,
+    const float                   *src,
+    float                         *dst,
+    const int32_t                 *extra,
+    uint32_t                       n_extra
+) {
+    const uint32_t V = ctx->be.vocab_size;
+    memcpy(dst, src, (size_t)V * sizeof(float));
+    if (!sample_has_penalty(sp)) return;
+
+    const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+    const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+
+    int32_t  seen[144];
+    uint32_t n_seen = 0U;
+    size_t   h_end  = ctx->hist_len;
+    size_t   h_beg  = (h_end > 128U) ? (h_end - 128U) : 0U;
+    for (size_t k = h_beg; k < h_end && n_seen < 144U; ++k) {
+        int32_t t = ctx->hist[k];
+        if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
+        bool dup = false;
+        for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
+        if (!dup) seen[n_seen++] = t;
+    }
+    for (uint32_t k = 0U; k < n_extra && n_seen < 144U; ++k) {
+        int32_t t = extra[k];
+        if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
+        bool dup = false;
+        for (uint32_t s = 0U; s < n_seen; ++s) if (seen[s] == t) { dup = true; break; }
+        if (!dup) seen[n_seen++] = t;
+    }
+    for (uint32_t s = 0U; s < n_seen; ++s) {
+        int32_t t = seen[s];
+        float   v = dst[t];
+        if (rp > 1.0f) v = (v > 0.0f) ? (v / rp) : (v * rp);
+        if (pp > 0.0f) v -= pp;
+        dst[t] = v;
+    }
+}
+
 static int32_t argmax_logits(const float *logits, uint32_t vocab_size) {
     int32_t best = 0;
     float   bval = logits[0];
@@ -641,14 +694,22 @@ static int logits_to_probs(
     sc_spec_ctx_t                 *ctx,
     const float                   *logits,
     const sc_spec_sample_params_t *sp,
-    float                         *probs
+    float                         *probs,
+    const int32_t                 *extra,
+    uint32_t                       n_extra
 ) {
-    const uint32_t V     = ctx->be.vocab_size;
-    const float    inv_t = 1.0f / sp->temperature;
+    const uint32_t V       = ctx->be.vocab_size;
+    const float    inv_t   = 1.0f / sp->temperature;
+    const bool     use_pen = sample_has_penalty(sp);
+    const float   *src_lg  = logits;
+    if (use_pen) {
+        apply_penalties_buf(ctx, sp, logits, probs, extra, n_extra);
+        src_lg = probs;
+    }
 
     float max_z = -FLT_MAX;
     for (uint32_t i = 0U; i < V; ++i) {
-        float z = logits[i] * inv_t;
+        float z = src_lg[i] * inv_t;
         if (isfinite(z) && z > max_z) max_z = z;
     }
     if (max_z == -FLT_MAX) {
@@ -659,7 +720,7 @@ static int logits_to_probs(
 
     double sum = 0.0;
     for (uint32_t i = 0U; i < V; ++i) {
-        float z = logits[i] * inv_t;
+        float z = src_lg[i] * inv_t;
         float e = isfinite(z) ? expf(z - max_z) : 0.0f;
         probs[i] = e;
         sum += (double)e;
@@ -943,12 +1004,16 @@ int32_t sc_spec_sample_logits(
 ) {
     if (!ctx || !logits) return 0;
     if (!sp || sp->temperature <= 0.0f) {
+        if (sample_has_penalty(sp) && ensure_stochastic_bufs(ctx, false) == 0) {
+            apply_penalties_buf(ctx, sp, logits, ctx->target_probs, NULL, 0U);
+            return argmax_logits(ctx->target_probs, ctx->be.vocab_size);
+        }
         return argmax_logits(logits, ctx->be.vocab_size);
     }
     if (ensure_stochastic_bufs(ctx, false) != 0) {
         return argmax_logits(logits, ctx->be.vocab_size);
     }
-    if (logits_to_probs(ctx, logits, sp, ctx->target_probs) != 0) {
+    if (logits_to_probs(ctx, logits, sp, ctx->target_probs, NULL, 0U) != 0) {
         return argmax_logits(logits, ctx->be.vocab_size);
     }
     return sample_from_probs(ctx, ctx->target_probs);
@@ -997,13 +1062,6 @@ uint32_t sc_spec_prompt_lookup(
     return 0U;
 }
 
-static inline bool is_asd_protected(const sc_spec_ctx_t *ctx, int32_t tok) {
-    for (uint32_t p = 0U; p < ctx->cfg.n_asd_protected && p < 2U; ++p) {
-        if (ctx->cfg.asd_protected[p] == tok) return true;
-    }
-    return false;
-}
-
 static bool try_asd_stochastic(
     const sc_spec_ctx_t *ctx,
     int32_t              d,
@@ -1043,12 +1101,13 @@ int sc_spec_step(
 ) {
     if (!ctx || !out_tokens) return -1;
 
-    const bool  greedy     = (!sp || sp->temperature <= 0.0f);
-    const float asd_thresh = ctx->cfg.asd_regret_thresh;
-    const bool  use_asd    = (asd_thresh > 0.0f);
-    const uint32_t V       = ctx->be.vocab_size;
+    const bool  greedy      = (!sp || sp->temperature <= 0.0f);
+    const bool  has_penalty = sample_has_penalty(sp);
+    const float asd_thresh  = ctx->cfg.asd_regret_thresh;
+    const bool  use_asd     = (asd_thresh > 0.0f);
+    const uint32_t V        = ctx->be.vocab_size;
 
-    if (!greedy && ensure_stochastic_bufs(ctx, false) != 0) return -2;
+    if ((!greedy || has_penalty) && ensure_stochastic_bufs(ctx, false) != 0) return -2;
     if (hist_push(ctx, cur_tok) != 0) return -2;
 
     const uint32_t pre_pos = ctx->pos;
@@ -1060,8 +1119,9 @@ int sc_spec_step(
 
     /* Snapshot clean pre-step state before drafting/verifying whenever drafting is enabled */
     const uint32_t pld_k = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
-    const bool use_gpu_greedy = greedy && (use_asd ? (ctx->be.forward_batch_greedy_regret != NULL)
-                                                   : (ctx->be.forward_batch_greedy != NULL));
+    const bool use_gpu_greedy = greedy && !has_penalty &&
+                                (use_asd ? (ctx->be.forward_batch_greedy_regret != NULL)
+                                         : (ctx->be.forward_batch_greedy != NULL));
     const bool has_mtp = (ctx->cur_k > 0U) &&
                          (use_gpu_greedy ? (ctx->be.mtp_step_greedy != NULL) : (ctx->be.mtp_step != NULL)) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
@@ -1110,10 +1170,15 @@ int sc_spec_step(
                 if (j >= k_pld) {
                     int32_t d_tok = 0;
                     if (greedy) {
-                        d_tok = argmax_logits(ctx->draft_logits, V);
+                        if (has_penalty) {
+                            apply_penalties_buf(ctx, sp, ctx->draft_logits, ctx->target_probs, batch + 1U, j);
+                            d_tok = argmax_logits(ctx->target_probs, V);
+                        } else {
+                            d_tok = argmax_logits(ctx->draft_logits, V);
+                        }
                     } else {
                         float *q_buf = ctx->draft_probs + (size_t)j * (size_t)V;
-                        if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf) != 0) return -3;
+                        if (logits_to_probs(ctx, ctx->draft_logits, sp, q_buf, batch + 1U, j) != 0) return -3;
                         d_tok = sample_from_probs(ctx, q_buf);
                     }
                     batch[1U + j] = d_tok;
@@ -1155,9 +1220,15 @@ int sc_spec_step(
     if (greedy) {
         for (uint32_t i = 0U; i < k_drafted; ++i) {
             const int32_t d = batch[1U + i];
+            const float *tl_raw = ctx->logits_all + (size_t)i * (size_t)V;
+            const float *tl = tl_raw;
+            if (!use_gpu_greedy && has_penalty) {
+                apply_penalties_buf(ctx, sp, tl_raw, ctx->target_probs, batch + 1U, i);
+                tl = ctx->target_probs;
+            }
             int32_t t_tok = use_gpu_greedy
                           ? greedy_ids[i]
-                          : argmax_logits(ctx->logits_all + (size_t)i * (size_t)V, V);
+                          : argmax_logits(tl, V);
             if (t_tok == d) {
                 out_tokens[accepted++] = t_tok;
             } else if (use_asd && d >= 0 && (uint32_t)d < V &&
@@ -1166,7 +1237,6 @@ int sc_spec_step(
                 if (use_gpu_greedy) {
                     regret = step_regrets[i];
                 } else {
-                    const float *tl = ctx->logits_all + (size_t)i * (size_t)V;
                     if (isfinite(tl[t_tok]) && isfinite(tl[d])) {
                         regret = (tl[t_tok] > tl[d]) ? (tl[t_tok] - tl[d]) : 0.0f;
                     }
@@ -1185,13 +1255,19 @@ int sc_spec_step(
             }
         }
         /* All k drafts accepted -> emit bonus token from logits_all[k] */
-        next_tok = use_gpu_greedy
-                 ? greedy_ids[k_drafted]
-                 : argmax_logits(ctx->logits_all + (size_t)k_drafted * (size_t)V, V);
+        if (!use_gpu_greedy && has_penalty) {
+            apply_penalties_buf(ctx, sp, ctx->logits_all + (size_t)k_drafted * (size_t)V,
+                                ctx->target_probs, batch + 1U, k_drafted);
+            next_tok = argmax_logits(ctx->target_probs, V);
+        } else {
+            next_tok = use_gpu_greedy
+                     ? greedy_ids[k_drafted]
+                     : argmax_logits(ctx->logits_all + (size_t)k_drafted * (size_t)V, V);
+        }
     } else {
         for (uint32_t i = 0U; i < k_drafted; ++i) {
             const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
-            if (logits_to_probs(ctx, t_logits, sp, ctx->target_probs) != 0) return -4;
+            if (logits_to_probs(ctx, t_logits, sp, ctx->target_probs, batch + 1U, i) != 0) return -4;
 
             const int32_t d    = batch[1U + i];
             const bool    d_ok = (d >= 0) && ((uint32_t)d < V);
@@ -1254,7 +1330,8 @@ int sc_spec_step(
             }
         }
         /* All k drafts accepted -> sample bonus token from logits_all[k] */
-        if (logits_to_probs(ctx, ctx->logits_all + (size_t)k_drafted * (size_t)V, sp, ctx->target_probs) != 0) {
+        if (logits_to_probs(ctx, ctx->logits_all + (size_t)k_drafted * (size_t)V, sp,
+                            ctx->target_probs, batch + 1U, k_drafted) != 0) {
             return -4;
         }
         next_tok = sample_from_probs(ctx, ctx->target_probs);
