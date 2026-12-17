@@ -1,8 +1,15 @@
 build/
+build*/
+out/
+.vs/
 *.gguf
+*.scpack
+*.reap
 *.bin
 *.spv
 *.pdb
 *.exe
 *.obj
+*.log
 .env
+SCORIA_*.md

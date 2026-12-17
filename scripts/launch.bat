@@ -1,0 +1,79 @@
+@echo off
+setlocal
+cd /d "%~dp0.."
+
+if /I "%~1"=="--help" goto :show_help
+if /I "%~1"=="-h" goto :show_help
+
+if not exist ".\build\scoria.exe" (
+    echo [Scoria] .\build\scoria.exe not found.
+    echo [Scoria] Build first: cmake -B build -DCMAKE_BUILD_TYPE=Release ^&^& cmake --build build --config Release
+    exit /b 1
+)
+
+set "MODEL_DIR=%SCORIA_MODEL_DIR%"
+if not defined MODEL_DIR (
+    if exist ".\models\reap160_shard1.gguf" (
+        set "MODEL_DIR=.\models"
+    ) else if exist ".\models\*-00001-of-00002.gguf" (
+        set "MODEL_DIR=.\models"
+    ) else if exist "C:\models\qwen4-35b-a3b" (
+        set "MODEL_DIR=C:\models\qwen4-35b-a3b"
+    ) else (
+        set "MODEL_DIR=.\models"
+    )
+)
+
+set "CACHE_DIR=%SCORIA_CACHE_DIR%"
+if not defined CACHE_DIR (
+    if exist "D:\scoria_cache\*.scpack" (
+        set "CACHE_DIR=D:\scoria_cache"
+    ) else (
+        set "CACHE_DIR=%MODEL_DIR%"
+    )
+)
+
+set "SHARD1="
+set "SHARD2="
+for %%F in ("%MODEL_DIR%\*-00001-of-00002.gguf") do set "SHARD1=%%~fF"
+for %%F in ("%MODEL_DIR%\*-00002-of-00002.gguf") do set "SHARD2=%%~fF"
+
+set "PREFIX=experts"
+set "HOT_CACHE=.\hot_experts.bin"
+if not "%SCORIA_FORCE_BASE%"=="1" (
+    if exist "%MODEL_DIR%\reap160_shard1.gguf" (
+        for %%F in ("%MODEL_DIR%\reap160_shard1.gguf") do set "SHARD1=%%~fF"
+        set "PREFIX=reap160"
+        set "HOT_CACHE=.\hot_experts_reap.bin"
+    )
+)
+
+if not defined SHARD1 (
+    echo [Scoria] Shard 1 GGUF not found in "%MODEL_DIR%".
+    echo [Scoria] Download a 2-shard Qwen4-35B-A3B GGUF into .\models\ or set SCORIA_MODEL_DIR.
+    exit /b 1
+)
+if not defined SHARD2 (
+    echo [Scoria] Shard 2 GGUF ^(*-00002-of-00002.gguf^) not found in "%MODEL_DIR%".
+    exit /b 1
+)
+
+set "EXTRA_PACK_ARGS=--hot-cache "%HOT_CACHE%" --pld-cache ".\pld_suffix.bin""
+if exist "%MODEL_DIR%\%PREFIX%_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_odd.scpack" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\%PREFIX%_even.scpack" "%CACHE_DIR%\%PREFIX%_odd.scpack""
+)
+if exist "%MODEL_DIR%\%PREFIX%_q2k_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_q2k_odd.scpack" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --hobbit-q2k "%MODEL_DIR%\%PREFIX%_q2k_even.scpack" "%CACHE_DIR%\%PREFIX%_q2k_odd.scpack""
+)
+if exist "%MODEL_DIR%\reap_30k.reap" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --ace-proxy "%MODEL_DIR%\reap_30k.reap""
+)
+
+echo [Scoria] %SCORIA_BANNER%
+echo [Scoria] Model: "%SHARD1%" (%PREFIX%, cache="%CACHE_DIR%")
+.\build\scoria.exe -m "%SHARD1%" "%SHARD2%" %SCORIA_ARGS% %EXTRA_PACK_ARGS% %*
+exit /b %ERRORLEVEL%
+
+:show_help
+.\build\scoria.exe --help
+exit /b %ERRORLEVEL%
