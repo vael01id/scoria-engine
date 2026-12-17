@@ -282,6 +282,7 @@ static void print_usage(void) {
         "  --backbone-exact         Keep Q8_0 backbone (default)\n"
         "  --backbone-hybrid-q4     On-the-fly Q4_K/Q5_K backbone requant (+500 GPU expert slots)\n"
         "  --ssm-q5k-fallback       Keep DeltaNet attn_qkv_gate/ssm_out in Q5_K under hybrid-q4\n"
+        "  --lm-q4k                 P5-3 opt-in Q4_K SOA LM head (-18.2%% output.weight size)\n"
         "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
         "  --adaptive-k             Adaptive MTP K via EMA acceptance rate\n"
         "  --prompt-lookup          Phase 6 0-cost N-gram prompt lookup drafting\n"
@@ -369,6 +370,8 @@ int main(int argc, char **argv) {
             ecfg.backbone_hybrid_q4 = true;
         } else if (strcmp(argv[i], "--ssm-q5k-fallback") == 0) {
             ecfg.ssm_q5k_fallback = true;
+        } else if (strcmp(argv[i], "--lm-q4k") == 0) {
+            ecfg.lm_q4k = true;
         } else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) {
             scfg.max_draft_k = (uint32_t)strtoul(argv[++i], NULL, 10);
             if (scfg.max_draft_k > SC_MTP_MAX_K) scfg.max_draft_k = SC_MTP_MAX_K;

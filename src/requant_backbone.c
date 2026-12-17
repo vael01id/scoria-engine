@@ -33,20 +33,25 @@ static bool name_has_suffix_comp(const char *name, const char *comp) {
     return (nlen == clen) || (name[nlen - clen - 1U] == '.');
 }
 
-sc_ggml_type_t sc_requant_target_type(
+sc_ggml_type_t sc_requant_target_type_ex(
     const char *tensor_name,
     uint32_t    src_type,
     bool        hybrid_q4,
-    bool        ssm_q5k_fallback
+    bool        ssm_q5k_fallback,
+    bool        lm_q4k
 ) {
     if (src_type == SC_TYPE_BF16) {
         return SC_TYPE_F16;
     }
-    if (!hybrid_q4 || src_type != SC_TYPE_Q8_0 || !tensor_name) {
+    if (src_type != SC_TYPE_Q8_0 || !tensor_name) {
         return (sc_ggml_type_t)src_type;
     }
     if (strcmp(tensor_name, "output.weight") == 0) {
-        return SC_TYPE_Q5_K;
+        if (lm_q4k) return SC_TYPE_Q4_K;
+        return hybrid_q4 ? SC_TYPE_Q5_K : (sc_ggml_type_t)src_type;
+    }
+    if (!hybrid_q4) {
+        return (sc_ggml_type_t)src_type;
     }
     if (strcmp(tensor_name, "token_embd.weight") == 0 ||
         strstr(tensor_name, "_exps.weight") != NULL) {
@@ -68,6 +73,15 @@ sc_ggml_type_t sc_requant_target_type(
         return SC_TYPE_Q4_K;
     }
     return (sc_ggml_type_t)src_type;
+}
+
+sc_ggml_type_t sc_requant_target_type(
+    const char *tensor_name,
+    uint32_t    src_type,
+    bool        hybrid_q4,
+    bool        ssm_q5k_fallback
+) {
+    return sc_requant_target_type_ex(tensor_name, src_type, hybrid_q4, ssm_q5k_fallback, false);
 }
 
 uint64_t sc_requant_output_bytes(

@@ -158,6 +158,12 @@ static void test_shard1_classification(const char *s1_path, const char *s2_path)
     CHECK(cnt_f16 == 23U,  "BF16->F16 count=%u (expected 23)", cnt_f16);
     CHECK(cnt_keep == 536U,"keep count=%u (expected 536)", cnt_keep);
     CHECK(cnt_fb_q4k == 167U && cnt_fb_q5k == 61U, "ssm_q5k_fallback counts=(%u,%u) expected (167,61)", cnt_fb_q4k, cnt_fb_q5k);
+    CHECK(sc_requant_target_type_ex("output.weight", SC_TYPE_Q8_0, true, false, true) == SC_TYPE_Q4_K,
+          "lm_q4k target type must be Q4_K");
+    CHECK(sc_requant_target_type_ex("output.weight", SC_TYPE_Q8_0, false, false, true) == SC_TYPE_Q4_K,
+          "lm_q4k without hybrid_q4 must still map output.weight to Q4_K");
+    CHECK(sc_requant_target_type_ex("blk.0.attn_q.weight", SC_TYPE_Q8_0, false, false, true) == SC_TYPE_Q8_0,
+          "lm_q4k without hybrid_q4 must keep non-output tensors Q8_0");
 
     CHECK(exact_orig == 2600234496ULL, "exact resident bytes=%llu", (unsigned long long)exact_orig);
     CHECK(hyb_new    == 1691774464ULL, "hybrid_q4 resident bytes=%llu", (unsigned long long)hyb_new);

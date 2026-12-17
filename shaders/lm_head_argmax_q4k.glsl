@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common_bda.glsl"
 
-/* Fused Greedy LM Head (Q4_K x Q8_1, AoS or 64B-aligned SOA) + Inline Top-3 Argmax Stage 1.
+/* Fused Greedy LM Head (Q4_K / Q5_K x Q8_1, AoS or 64B-aligned SOA) + Inline Top-3 Argmax Stage 1.
  * Eliminates the 2 MB HOST_CACHED rb_logits write + readback bounce.
  * Dispatch: gx = 256, gy = 1, gz = 1, local_size_x = 256 (4xWave64 or 8xWave32).
  * Outputs partial (val, idx)[M, 256, 3] directly into bda_argmax_val / bda_argmax_idx
@@ -10,6 +10,7 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 2) const uint MAX_M   = 4u;
 layout(constant_id = 3) const uint SOA_Q4K = 0u;
+layout(constant_id = 4) const uint LM_TYPE = 0u; /* 0u = Q4_K, 1u = Q5_K */
 
 int sc_dot_u4_q8(uvec4 r0, uvec4 r1, BlockQ8_1 x) {
     return dotPacked4x8EXT(int(r0.x), int(x.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x.qs[1]))
@@ -41,6 +42,7 @@ shared uint  s_i[4][16][3];
 
 void main() {
     BlockQ4_KBuf W  = BlockQ4_KBuf(pc.w_bda);
+    BlockQ5_KBuf W5 = BlockQ5_KBuf(pc.w_bda);
     U32Vec4Buf   W4 = U32Vec4Buf(pc.w_bda);
     BlockQ8_1Buf X  = BlockQ8_1Buf(pc.x_bda);
 
@@ -76,30 +78,47 @@ void main() {
             uint sb1 = sb0 | 1u;
             float dw, dmin;
             uint sc0, mn0, sc1, mn1;
-            uint q4_idx;
-            if (SOA_Q4K != 0u) {
-                BlockQ4_KHdr h = WH.b[blk];
-                dw   = float(h.d);
-                dmin = float(h.dmin);
-                sc_get_scale_min_k4(is0, h.scales, sc0, mn0);
-                sc_get_scale_min_k4(is1, h.scales, sc1, mn1);
-                q4_idx = blk * 8u + is0;
+            uvec4 lo0, lo1, hi0, hi1;
+            if (LM_TYPE == 1u) {
+                dw   = float(W5.b[blk].d);
+                dmin = float(W5.b[blk].dmin);
+                sc_get_scale_min_k4(is0, W5.b[blk].scales, sc0, mn0);
+                sc_get_scale_min_k4(is1, W5.b[blk].scales, sc1, mn1);
+                uint h4_idx = blk * 11u + 1u;
+                uint q4_idx = blk * 11u + 3u + is0;
+                uvec4 qh0 = W4.d[h4_idx];
+                uvec4 qh1 = W4.d[h4_idx + 1u];
+                uvec4 qs0 = W4.d[q4_idx];
+                uvec4 qs1 = W4.d[q4_idx + 1u];
+                lo0 = (qs0 & uvec4(0x0F0F0F0Fu)) | (((qh0 >> is0) & uvec4(0x01010101u)) << 4u);
+                lo1 = (qs1 & uvec4(0x0F0F0F0Fu)) | (((qh1 >> is0) & uvec4(0x01010101u)) << 4u);
+                hi0 = ((qs0 >> 4u) & uvec4(0x0F0F0F0Fu)) | (((qh0 >> is1) & uvec4(0x01010101u)) << 4u);
+                hi1 = ((qs1 >> 4u) & uvec4(0x0F0F0F0Fu)) | (((qh1 >> is1) & uvec4(0x01010101u)) << 4u);
             } else {
-                dw   = float(W.b[blk].d);
-                dmin = float(W.b[blk].dmin);
-                sc_get_scale_min_k4(is0, W.b[blk].scales, sc0, mn0);
-                sc_get_scale_min_k4(is1, W.b[blk].scales, sc1, mn1);
-                q4_idx = blk * 9u + 1u + is0;
+                uint q4_idx;
+                if (SOA_Q4K != 0u) {
+                    BlockQ4_KHdr h = WH.b[blk];
+                    dw   = float(h.d);
+                    dmin = float(h.dmin);
+                    sc_get_scale_min_k4(is0, h.scales, sc0, mn0);
+                    sc_get_scale_min_k4(is1, h.scales, sc1, mn1);
+                    q4_idx = blk * 8u + is0;
+                } else {
+                    dw   = float(W.b[blk].d);
+                    dmin = float(W.b[blk].dmin);
+                    sc_get_scale_min_k4(is0, W.b[blk].scales, sc0, mn0);
+                    sc_get_scale_min_k4(is1, W.b[blk].scales, sc1, mn1);
+                    q4_idx = blk * 9u + 1u + is0;
+                }
+                uvec4 raw0 = W4.d[q4_idx];
+                uvec4 raw1 = W4.d[q4_idx + 1u];
+                lo0  = raw0 & uvec4(0x0F0F0F0Fu);
+                lo1  = raw1 & uvec4(0x0F0F0F0Fu);
+                hi0  = (raw0 >> 4u) & uvec4(0x0F0F0F0Fu);
+                hi1  = (raw1 >> 4u) & uvec4(0x0F0F0F0Fu);
             }
             float ds0 = dw * float(sc0), ms0 = dmin * float(mn0);
             float ds1 = dw * float(sc1), ms1 = dmin * float(mn1);
-
-            uvec4 raw0 = W4.d[q4_idx];
-            uvec4 raw1 = W4.d[q4_idx + 1u];
-            uvec4 lo0  = raw0 & uvec4(0x0F0F0F0Fu);
-            uvec4 lo1  = raw1 & uvec4(0x0F0F0F0Fu);
-            uvec4 hi0  = (raw0 >> 4u) & uvec4(0x0F0F0F0Fu);
-            uvec4 hi1  = (raw1 >> 4u) & uvec4(0x0F0F0F0Fu);
 
             BlockQ8_1 xl0 = X.b[sb0];
             BlockQ8_1 xh0 = X.b[sb1];

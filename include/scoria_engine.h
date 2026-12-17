@@ -22,6 +22,7 @@ typedef struct {
     bool        kv_f16;             /* false = Q8_0 KV (default), true = F16 KV */
     bool        backbone_hybrid_q4; /* false = exact Q8_0, true = hybrid Q4_K/Q5_K on-the-fly */
     bool        ssm_q5k_fallback;   /* true = keep attn_qkv_gate/ssm_out in Q5_K under hybrid-q4 */
+    bool        lm_q4k;             /* P5-3 opt-in: requant output.weight to Q4_K SOA (-18.2% LM) */
     bool        enable_validation;  /* VK_LAYER_KHRONOS_validation */
     bool        enable_profile;     /* VK_QUERY_TYPE_TIMESTAMP per-phase GPU profiler */
     bool        force_io_fallback;  /* force OVERLAPPED+IOCP fallback instead of Win11 IoRing */

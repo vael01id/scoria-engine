@@ -24,6 +24,7 @@ echo [Scoria] Starting OpenAI server (REAP-160 + HOBBIT + ACE) on http://127.0.0
   --max-cache-mib %MAX_CACHE_MIB% ^
   -n %MAX_TOK% ^
   --backbone-hybrid-q4 ^
+  --lm-q4k ^
   --mtp 1 ^
   --suffix-tree ^
   --pld-max-k 8 ^

@@ -25,6 +25,14 @@ sc_ggml_type_t sc_requant_target_type(
     bool        ssm_q5k_fallback
 );
 
+sc_ggml_type_t sc_requant_target_type_ex(
+    const char *tensor_name,
+    uint32_t    src_type,
+    bool        hybrid_q4,
+    bool        ssm_q5k_fallback,
+    bool        lm_q4k
+);
+
 /* Exact output payload byte size for dst_type (supports F16 + all 7 GGUF types). Returns 0 on error. */
 uint64_t sc_requant_output_bytes(
     sc_ggml_type_t dst_type,

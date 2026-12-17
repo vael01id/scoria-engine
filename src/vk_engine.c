@@ -575,6 +575,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_argmax;
     sc_vk_pipeline_t   p_lm_argmax_q4k[3], p_lm_argmax_q4k_w64[3];
     sc_vk_pipeline_t   p_lm_argmax_q4k_soa[3], p_lm_argmax_q4k_soa_w64[3];
+    sc_vk_pipeline_t   p_lm_argmax_q5k[3], p_lm_argmax_q5k_w64[3];
     sc_vk_pipeline_t   p_requant_q4k;
 
     /* Command buffers & timeline semaphores */
@@ -1656,6 +1657,10 @@ static void cmd_argmax_logits(
     cmd_argmax_logits_bda_ex(eng, cmd, eng->rb_logits_bda, M, vocab, r0_len, r1_start, r1_len, false);
 }
 
+static inline bool lm_head_supports_fused_argmax(uint32_t type) {
+    return type == SC_TYPE_Q4_K || type == SC_TYPE_Q5_K;
+}
+
 static void cmd_lm_head_argmax_q4k_ex(
     const sc_engine_t  *eng,
     VkCommandBuffer     cmd,
@@ -1669,10 +1674,12 @@ static void cmd_lm_head_argmax_q4k_ex(
     bool                write_regret
 ) {
     const uint32_t ms = m_spec_idx(M);
-    const bool w64 = (mat->ne0 >= 2048U) && (eng->vk.max_subgroup_size >= 64U);
-    const sc_vk_pipeline_t *p = mat->is_q4k_soa
-        ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64[ms] : &eng->p_lm_argmax_q4k_soa[ms])
-        : (w64 ? &eng->p_lm_argmax_q4k_w64[ms]     : &eng->p_lm_argmax_q4k[ms]);
+    const bool w64 = (mat->ne0 >= 4096U) && (eng->vk.max_subgroup_size >= 64U);
+    const sc_vk_pipeline_t *p = (mat->type == SC_TYPE_Q5_K)
+        ? (w64 ? &eng->p_lm_argmax_q5k_w64[ms]     : &eng->p_lm_argmax_q5k[ms])
+        : (mat->is_q4k_soa
+            ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64[ms] : &eng->p_lm_argmax_q4k_soa[ms])
+            : (w64 ? &eng->p_lm_argmax_q4k_w64[ms]     : &eng->p_lm_argmax_q4k[ms]));
     pc_lm_argmax_t plm = {
         .w_bda    = mat->bda,
         .x_bda    = x_q8,
@@ -2440,9 +2447,11 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         } else if (st == SC_TYPE_BF16) {
             dt = SC_TYPE_F16;
             db = n_el * 2ULL;
-        } else if (eng->cfg.backbone_hybrid_q4 && st == SC_TYPE_Q8_0) {
+        } else if ((eng->cfg.backbone_hybrid_q4 || (eng->cfg.lm_q4k && strcmp(t->name, "output.weight") == 0)) &&
+                   st == SC_TYPE_Q8_0) {
 #ifdef SCORIA_HAS_REQUANT
-            dt = (uint32_t)sc_requant_target_type(t->name, st, true, eng->cfg.ssm_q5k_fallback);
+            dt = (uint32_t)sc_requant_target_type_ex(t->name, st, eng->cfg.backbone_hybrid_q4,
+                                                     eng->cfg.ssm_q5k_fallback, eng->cfg.lm_q4k);
             if (dt != st) {
                 uint64_t row_elems = t->dims[0];
                 uint64_t n_rows    = (t->n_dims >= 2U) ? t->dims[1] : 1ULL;
@@ -2902,12 +2911,20 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
             { 3, sizeof(uint32_t), sizeof(uint32_t) }
         };
         VkSpecializationInfo sim_soa = { 2, em_soa, sizeof(sv_soa), sv_soa };
+        uint32_t sv_q5k[3] = { mm, 0U, 1U };
+        VkSpecializationMapEntry em_q5k[3] = {
+            { 2, 0, sizeof(uint32_t) },
+            { 3, sizeof(uint32_t), sizeof(uint32_t) },
+            { 4, 2U * sizeof(uint32_t), sizeof(uint32_t) }
+        };
+        VkSpecializationInfo sim_q5k = { 3, em_q5k, sizeof(sv_q5k), sv_q5k };
         LOAD_PIPE(eng->p_mv_q8_0[ms],          "matvec_q8_0.spv",        sizeof(pc_matvec_t),    32U, &sim);
         LOAD_PIPE(eng->p_mv_q4_k[ms],          "matvec_q4_k.spv",        sizeof(pc_matvec_t),    32U, &sim);
         LOAD_PIPE(eng->p_mv_q4_k_soa[ms],      "matvec_q4_k.spv",        sizeof(pc_matvec_t),    32U, &sim_soa);
         LOAD_PIPE(eng->p_mv_q5_k[ms],          "matvec_q5_k.spv",        sizeof(pc_matvec_t),    32U, &sim);
         LOAD_PIPE(eng->p_lm_argmax_q4k[ms],    "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 32U, &sim);
         LOAD_PIPE(eng->p_lm_argmax_q4k_soa[ms],"lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 32U, &sim_soa);
+        LOAD_PIPE(eng->p_lm_argmax_q5k[ms],    "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 32U, &sim_q5k);
         if (build_w64) {
             LOAD_PIPE(eng->p_mv_q8_0_w64[ms],          "matvec_q8_0.spv",        sizeof(pc_matvec_t),    64U, &sim);
             LOAD_PIPE(eng->p_mv_q4_k_w64[ms],          "matvec_q4_k.spv",        sizeof(pc_matvec_t),    64U, &sim);
@@ -2915,6 +2932,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
             LOAD_PIPE(eng->p_mv_q5_k_w64[ms],          "matvec_q5_k.spv",        sizeof(pc_matvec_t),    64U, &sim);
             LOAD_PIPE(eng->p_lm_argmax_q4k_w64[ms],    "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim);
             LOAD_PIPE(eng->p_lm_argmax_q4k_soa_w64[ms],"lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim_soa);
+            LOAD_PIPE(eng->p_lm_argmax_q5k_w64[ms],    "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim_q5k);
         }
         LOAD_PIPE(eng->p_hc_up_mix[ms], "hc_up_mix.spv",   sizeof(pc_hc_up_mix_t), 32U, &sim);
     }
@@ -3546,6 +3564,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.kv_f16            = false;
     c.backbone_hybrid_q4 = false;
     c.ssm_q5k_fallback  = false;
+    c.lm_q4k            = false;
     c.enable_validation = false;
     c.enable_profile    = false;
     c.force_io_fallback = false;
@@ -4238,6 +4257,8 @@ void sc_engine_destroy(sc_engine_t *eng) {
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_soa[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_soa_w64[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q5k[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q5k_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
     }
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix_pf);
@@ -6004,7 +6025,7 @@ static int forward_chunk_gpu(
             const bool want_reg = (out_regrets != NULL) && (out_argmax_ids != NULL) &&
                                   prep_asd_regret_inputs(eng, tokens, lm_M, d_ids);
             if (out_argmax_ids != NULL && out_logits == NULL &&
-                eng->output_weight.type == SC_TYPE_Q4_K && lm_M <= SC_MAX_BATCH_GPU) {
+                lm_head_supports_fused_argmax(eng->output_weight.type) && lm_M <= SC_MAX_BATCH_GPU) {
                 cmd_lm_head_argmax_q4k_ex(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
                                           lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg);
             } else {
@@ -7446,7 +7467,8 @@ static int forward_prefill_chunk_gpu(
             const bool want_reg = (out_regrets != NULL) && (out_argmax_ids != NULL) &&
                                   prep_asd_regret_inputs(eng, tokens, lm_M, d_ids);
             if (lm_M <= SC_MAX_BATCH_GPU) {
-                if (out_argmax_ids != NULL && out_logits == NULL && eng->output_weight.type == SC_TYPE_Q4_K) {
+                if (out_argmax_ids != NULL && out_logits == NULL &&
+                    lm_head_supports_fused_argmax(eng->output_weight.type)) {
                     cmd_lm_head_argmax_q4k_ex(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
                                               lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg);
                 } else {
@@ -7767,7 +7789,7 @@ int sc_engine_mtp_step_greedy_top3(
                &eng->mtp_hc_head_down, &eng->mtp_hc_head_up, eng->bda_cur,
                lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, 1U);
     sc_vk_cmd_barrier_compute(cmd);
-    if (eng->output_weight.type == SC_TYPE_Q4_K) {
+    if (lm_head_supports_fused_argmax(eng->output_weight.type)) {
         cmd_lm_head_argmax_q4k(eng, cmd, &eng->output_weight, eng->bda_cur_q8, 1U,
                                use_pruned_draft ? 96000U : hp->vocab_size,
                                use_pruned_draft ? 248040U : 0U,
