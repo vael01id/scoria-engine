@@ -4577,9 +4577,13 @@ static bool record_promotions_inline(
     VkCommandBuffer     cmd,
     sc_pending_promo_t *promos,
     uint32_t            n_promos,
-    bool               *st_used
+    bool               *st_used,
+    bool                need_compute_barrier
 ) {
-    if (n_promos == 0U) return true;
+    if (n_promos == 0U) {
+        if (need_compute_barrier) sc_vk_cmd_barrier_compute(cmd);
+        return true;
+    }
 
     /* Check if any transfer has intra-batch aliasing or cannot be deferred */
     bool need_sync_fallback = false;
@@ -4851,6 +4855,8 @@ static bool record_promotions_inline(
     }
     if (gpu_copies > 0U) {
         sc_vk_cmd_barrier_transfer_to_compute(cmd);
+    } else if (need_compute_barrier) {
+        sc_vk_cmd_barrier_compute(cmd);
     }
     return true;
 }
@@ -5129,6 +5135,20 @@ static int run_gpu_layer(
         }
         sc_vk_cmd_barrier_compute(cmd);
 
+        const bool has_idx = (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda &&
+                              (M > 1U || n_pool_total > top_k_pools));
+        if (has_idx) {
+            int32_t *qpos_bar = (int32_t *)(eng->bar_ctrl_ptr + 2560U);
+            int32_t *maxp_bar = (int32_t *)(eng->bar_ctrl_ptr + 2624U);
+            for (uint32_t m = 0; m < M; ++m) {
+                qpos_bar[m] = (int32_t)(pos + m);
+                maxp_bar[m] = (int32_t)((pos + m + 1U) / kpool) - 1;
+            }
+        } else if (M > 1U) {
+            int32_t *qpos_bar = (int32_t *)(eng->bar_ctrl_ptr + 2560U);
+            for (uint32_t m = 0; m < M; ++m) qpos_bar[m] = (int32_t)(pos + m);
+        }
+
         /* Q Norm+IMRoPE in-place on interleaved [Q_256 | gate_256] (stride=512) */
         pc_rmsnorm_rope_t pr_q = {
             .in_bda = eng->bda_b0, .w_bda = L->attn_q_norm, .out_bda = eng->bda_b0, .pos_bda = 0,
@@ -5162,9 +5182,21 @@ static int run_gpu_layer(
             };
             sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi0, n_new_pools, 1U, 1U);
         }
+        /* Overlap Indexer Q Norm+IMRoPE (pi1 on bda_b1) with Q/K Norm+RoPE & Pool0 (disjoint buffers!) */
+        pc_qsa_idx_t pi1 = {
+            .a_bda = eng->bda_b1, .b_bda = L->idx_q_norm, .c_bda = eng->bar_ctrl_bda + 2560U,
+            .n_pool = n_pool_total, .top_k_pools = top_k_pools, .max_sel = 2051U,
+            .M = M, .mode = 1U, .eps = hp->rms_eps, .theta_base = hp->rope_freq_base,
+            .rope_dim = hp->rope_dim,
+            .sec0 = (uint32_t)hp->rope_sections[0], .sec1 = (uint32_t)hp->rope_sections[1],
+            .sec2 = (uint32_t)hp->rope_sections[2]
+        };
+        if (has_idx && n_pool_total > top_k_pools) {
+            sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi1, hp->idx_head_count, M, 1U);
+        }
         sc_vk_cmd_barrier_compute(cmd);
 
-        /* Direct GPU K/V quantize (F16 or Q8_0) & store into heap[0] KV cache — ZERO mid-QSA CPU stall! */
+        /* Direct GPU K/V quantize (F16 or Q8_0) & store into heap[0] KV cache + disjoint Indexer pass! */
         pc_kv_store_t pkv = {
             .k_src_bda = eng->rb_k_cur_bda,
             .v_src_bda = eng->rb_v_cur_bda,
@@ -5178,64 +5210,40 @@ static int run_gpu_layer(
             .pad       = 0U
         };
         sc_vk_cmd_dispatch(cmd, &eng->p_kv_store, &pkv, hdim / 32U, M * n_hkv, 2U);
-        sc_vk_cmd_barrier_compute(cmd);
 
-        /* Indexer scoring + Top-K selection */
+        /* Indexer scoring + Top-K selection (overlapped with KV store over non-aliasing buffers!) */
         bool use_sel = false;
+        if (has_idx && n_pool_total > top_k_pools) {
+            pc_qsa_idx_t pi2 = pi1;
+            pi2.a_bda = eng->bda_b1; pi2.b_bda = qc->idx_pool_bda;
+            pi2.c_bda = eng->bda_qsa_scores; pi2.d_bda = eng->bar_ctrl_bda + 2624U;
+            pi2.mode  = 2U;
+            sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi2, n_pool_total, M, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
 
-        if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda &&
-            (M > 1U || n_pool_total > top_k_pools)) {
-            int32_t *qpos_bar = (int32_t *)(eng->bar_ctrl_ptr + 2560U);
-            int32_t *maxp_bar = (int32_t *)(eng->bar_ctrl_ptr + 2624U);
-            for (uint32_t m = 0; m < M; ++m) {
-                qpos_bar[m] = (int32_t)(pos + m);
-                maxp_bar[m] = (int32_t)((pos + m + 1U) / kpool) - 1;
-            }
-            if (n_pool_total > top_k_pools) {
-                pc_qsa_idx_t pi1 = {
-                    .a_bda = eng->bda_b1, .b_bda = L->idx_q_norm, .c_bda = eng->bar_ctrl_bda + 2560U,
-                    .n_pool = n_pool_total, .top_k_pools = top_k_pools, .max_sel = 2051U,
-                    .M = M, .mode = 1U, .eps = hp->rms_eps, .theta_base = hp->rope_freq_base,
-                    .rope_dim = hp->rope_dim,
-                    .sec0 = (uint32_t)hp->rope_sections[0], .sec1 = (uint32_t)hp->rope_sections[1],
-                    .sec2 = (uint32_t)hp->rope_sections[2]
-                };
-                sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi1, hp->idx_head_count, M, 1U);
-                sc_vk_cmd_barrier_compute(cmd);
-
-                pc_qsa_idx_t pi2 = pi1;
-                pi2.a_bda = eng->bda_b1; pi2.b_bda = qc->idx_pool_bda;
-                pi2.c_bda = eng->bda_qsa_scores; pi2.d_bda = eng->bar_ctrl_bda + 2624U;
-                pi2.mode  = 2U;
-                sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi2, n_pool_total, M, 1U);
-                sc_vk_cmd_barrier_compute(cmd);
-            }
+            pc_qsa_idx_t pi3 = pi1;
+            pi3.a_bda = eng->bda_qsa_scores; pi3.b_bda = eng->bda_qsa_sel_cells;
+            pi3.c_bda = eng->bda_qsa_sel_cnts; pi3.d_bda = eng->bar_ctrl_bda + 2560U;
+            pi3.mode  = 3U;
+            sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi3, 1U, M, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+            use_sel = true;
+        } else if (has_idx || M > 1U) {
             pc_qsa_idx_t pi3 = {
                 .a_bda = eng->bda_qsa_scores, .b_bda = eng->bda_qsa_sel_cells,
                 .c_bda = eng->bda_qsa_sel_cnts, .d_bda = eng->bar_ctrl_bda + 2560U,
-                .n_pool = n_pool_total, .top_k_pools = top_k_pools, .max_sel = 2051U,
-                .M = M, .mode = 3U, .eps = hp->rms_eps, .theta_base = hp->rope_freq_base,
-                .rope_dim = hp->rope_dim,
+                .n_pool = has_idx ? n_pool_total : 0U,
+                .top_k_pools = has_idx ? top_k_pools : eng->max_ctx,
+                .max_sel = 2051U, .M = M, .mode = 3U, .eps = hp->rms_eps,
+                .theta_base = hp->rope_freq_base, .rope_dim = hp->rope_dim,
                 .sec0 = (uint32_t)hp->rope_sections[0], .sec1 = (uint32_t)hp->rope_sections[1],
                 .sec2 = (uint32_t)hp->rope_sections[2]
             };
             sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi3, 1U, M, 1U);
             sc_vk_cmd_barrier_compute(cmd);
             use_sel = true;
-        } else if (M > 1U) {
-            /* No indexer on this layer but M > 1 -> dense causal via mode 3 with top_k_pools=max_ctx */
-            int32_t *qpos_bar = (int32_t *)(eng->bar_ctrl_ptr + 2560U);
-            for (uint32_t m = 0; m < M; ++m) qpos_bar[m] = (int32_t)(pos + m);
-            pc_qsa_idx_t pi3 = {
-                .a_bda = eng->bda_qsa_scores, .b_bda = eng->bda_qsa_sel_cells,
-                .c_bda = eng->bda_qsa_sel_cnts, .d_bda = eng->bar_ctrl_bda + 2560U,
-                .n_pool = 0U, .top_k_pools = eng->max_ctx, .max_sel = 2051U,
-                .M = M, .mode = 3U, .eps = hp->rms_eps, .theta_base = hp->rope_freq_base,
-                .rope_dim = hp->rope_dim
-            };
-            sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi3, 1U, M, 1U);
+        } else {
             sc_vk_cmd_barrier_compute(cmd);
-            use_sel = true;
         }
 
         /* P1/P4-0b: GQA-Grouped Flash-Decoding + 12-CU aligned Split-K (2*24=48 WGs/M = 4*12 CUs, fits 1.5 MiB at M<=4) -> b2 */
@@ -5771,7 +5779,8 @@ static int run_gpu_layer(
     };
     sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pmr, (D + 127U) / 128U, M, 1U);
     cmd_ts_mark(eng, cmd, 1U);
-    if (eng->reap && il < eng->n_trunk) {
+    const bool did_reap_barrier = (eng->reap && il < eng->n_trunk);
+    if (did_reap_barrier) {
         pc_moe_reduce_t pm_reap = {
             .exp_bda   = eng->bda_moe_exp,
             .shexp_bda = eng->rb_reap_norms_bda,
@@ -5781,8 +5790,6 @@ static int run_gpu_layer(
         sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm_reap, top_k, M, 1U);
         reap_stage_pending(eng, il, save_ckpts ? 1U : M, top_k, &top_ids[0][0], &top_w[0][0], 16U);
         cmd_barrier_compute_to_all(cmd);
-    } else {
-        sc_vk_cmd_barrier_compute(cmd);
     }
     eng->open_cmd_has_moe_ts = true;
     eng->open_moe_ts_pairs   = moe_ts_pairs;
@@ -5859,7 +5866,7 @@ static int run_gpu_layer(
     }
 
     double pt0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-    if (record_promotions_inline(eng, cmd, promos, n_promos, st_used)) {
+    if (record_promotions_inline(eng, cmd, promos, n_promos, st_used, !did_reap_barrier)) {
         eng->open_cmd = cmd;
     }
     if (eng->cfg.enable_profile) eng->prof_promo_ms += now_ms(eng) - pt0;
@@ -7359,7 +7366,7 @@ static int forward_prefill_chunk_gpu(
                 }
             }
             double pt0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-            if (record_promotions_inline(eng, cmd, promos, n_promos, NULL)) {
+            if (record_promotions_inline(eng, cmd, promos, n_promos, NULL, false)) {
                 bank_gpu_val[cur_b] = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
             } else {
                 bank_gpu_val[cur_b] = 0ULL;
