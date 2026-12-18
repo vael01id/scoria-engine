@@ -3,12 +3,12 @@
 #include "common_bda.glsl"
 
 /* Sparse GQA Attention (16 Q heads, 2 KV heads, d = 256) over selected <= 2051 KV cells + * sigmoid(gate).
- * Supports M = 1..4 tokens, F16 (KV_MODE=0) / Q8_0 (KV_MODE=1), and P1 GQA-Grouped Flash-Decoding + Split-K:
- *   QSA_MODE = 0: Legacy 1 Q-head/WG (gx = n_heads_q, gy = M, gz = 1)
- *   QSA_MODE = 1: GQA-Grouped Flash-Decoding Pass 1 (gx = n_heads_kv, gy = M, gz = n_splits) -> 8x less KV BW!
+ * Supports M = 1..4 tokens, F16 (KV_MODE=0) / 16B-aligned SoA Q8_0 (KV_MODE=1), and GQA-Grouped Flash-Decoding + Split-K:
+ *   QSA_MODE = 0: 1 Q-head/WG, 4x Wave32 cell-striped (gx = n_heads_q, gy = M, gz = 1)
+ *   QSA_MODE = 1: GQA-Grouped Flash-Decoding Pass 1, 4x Wave32 (2 Q-heads/Wave32, zero arrays, ~50 VGPRs, 4+ waves/SIMD!)
  *   QSA_MODE = 2: Flash-Decoding Split-K Combine Pass 2 (gx = n_heads_q, gy = M, gz = 1)
  */
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint KV_MODE  = 0u; /* 0 = F16, 1 = Q8_0 */
 layout(constant_id = 1) const uint QSA_MODE = 0u; /* 0 = legacy, 1 = GQA Flash-Dec, 2 = Split-K combine */
@@ -37,43 +37,43 @@ shared float s_l1;
 shared vec4  s_acc_lo[32];
 shared vec4  s_acc_hi[32];
 
-struct BlockQ8_0V4 {
-    float16_t d;
-    u16vec4   qs[4];
+/* 16B-aligned Coalesced SoA Q8_0 KV Head (272 B = 17 x 16B: 1x global_load_dwordx2 per lane!) */
+struct KvHeadQ8SoA {
+    float16_t d[8];
+    uvec2     qs[32];
 };
 
-layout(buffer_reference, scalar, buffer_reference_align = 2) buffer BlockQ8_0V4Buf {
-    BlockQ8_0V4 b[];
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer KvHeadQ8SoABuf {
+    KvHeadQ8SoA h[];
 };
 
-void load_kv8(uint64_t cache_bda, uint cell, uint kv_h, uint lane, out vec4 lo, out vec4 hi) {
-    if (KV_MODE == 0u) {
-        /* 1x 128-bit uvec4 load + unpackHalf2x16 -> 8 FP16 elements per lane */
-        U32Vec4Buf B4 = U32Vec4Buf(cache_bda);
-        uvec4 pk = B4.d[(cell * pc.n_heads_kv + kv_h) * 32u + lane];
-        lo = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
-        hi = vec4(unpackHalf2x16(pk.z), unpackHalf2x16(pk.w));
-    } else {
-        /* 4 lanes per BlockQ8_0 (32 int8s): 1x u16vec4 + 1x f16 scale load per 8 elements */
-        BlockQ8_0V4Buf B = BlockQ8_0V4Buf(cache_bda);
-        uint blk  = (cell * pc.n_heads_kv + kv_h) * 8u + (lane >> 2u);
-        float d   = float(B.b[blk].d);
-        u16vec4 q = B.b[blk].qs[lane & 3u];
-        uint w0   = uint(q.x) | (uint(q.y) << 16u);
-        uint w1   = uint(q.z) | (uint(q.w) << 16u);
-        lo = vec4(
-            float(bitfieldExtract(int(w0),  0, 8)),
-            float(bitfieldExtract(int(w0),  8, 8)),
-            float(bitfieldExtract(int(w0), 16, 8)),
-            float(bitfieldExtract(int(w0), 24, 8))
-        ) * d;
-        hi = vec4(
-            float(bitfieldExtract(int(w1),  0, 8)),
-            float(bitfieldExtract(int(w1),  8, 8)),
-            float(bitfieldExtract(int(w1), 16, 8)),
-            float(bitfieldExtract(int(w1), 24, 8))
-        ) * d;
-    }
+void load_kv8_f16(uint64_t cache_bda, uint cell, uint kv_h, uint lane, out vec4 lo, out vec4 hi) {
+    U32Vec4Buf B4 = U32Vec4Buf(cache_bda);
+    uvec4 pk = B4.d[(cell * pc.n_heads_kv + kv_h) * 32u + lane];
+    lo = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
+    hi = vec4(unpackHalf2x16(pk.z), unpackHalf2x16(pk.w));
+}
+
+void load_kv8_q8_raw(uint64_t cache_bda, uint cell, uint kv_h, uint lane, out uvec2 pk, out float d) {
+    KvHeadQ8SoABuf H = KvHeadQ8SoABuf(cache_bda);
+    uint idx = cell * pc.n_heads_kv + kv_h;
+    d  = float(H.h[idx].d[lane >> 2u]);
+    pk = H.h[idx].qs[lane];
+}
+
+void unpack_i8x8(uvec2 pk, out vec4 lo, out vec4 hi) {
+    lo = vec4(
+        float(bitfieldExtract(int(pk.x),  0, 8)),
+        float(bitfieldExtract(int(pk.x),  8, 8)),
+        float(bitfieldExtract(int(pk.x), 16, 8)),
+        float(bitfieldExtract(int(pk.x), 24, 8))
+    );
+    hi = vec4(
+        float(bitfieldExtract(int(pk.y),  0, 8)),
+        float(bitfieldExtract(int(pk.y),  8, 8)),
+        float(bitfieldExtract(int(pk.y), 16, 8)),
+        float(bitfieldExtract(int(pk.y), 24, 8))
+    );
 }
 
 void main() {
@@ -85,7 +85,7 @@ void main() {
         /* Flash-Decoding Split-K Combine (gx = n_heads_q, gy = M, gz = 1) */
         uint qh = gl_WorkGroupID.x;
         uint m  = gl_WorkGroupID.y;
-        if (qh >= pc.n_heads_q) return;
+        if (qh >= pc.n_heads_q || tid >= 64u) return;
 
         uint n_splits = pc.dense_len;
         F32Vec4Buf SO4 = F32Vec4Buf(pc.k_cache_bda);
@@ -123,40 +123,45 @@ void main() {
     }
 
     if (QSA_MODE == 1u) {
-        /* P6-1 Zero-Barrier Wave32 GQA Flash-Decoding Pass 1:
-         * 2x Wave32/WG: sg0 owns Q-heads [0..gqa/2-1], sg1 owns Q-heads [gqa/2..gqa-1].
-         * Each lane holds 8 dims (2x vec4) -> pure DPP subgroupAdd(), ZERO LDS barriers! */
+        /* P6-2 High-Occupancy 4x Wave32 GQA Flash-Decoding Pass 1 (ZERO local arrays, ~50 VGPRs!):
+         * 4x Wave32/WG share L0/L1 K/V cache lines; each Wave32 owns 2 Q-heads (8 dims/lane).
+         * Pure DPP subgroupAdd(), ZERO LDS barriers, ZERO VGPR scratch spill! */
         uint kv_h     = gl_WorkGroupID.x;
         uint m        = gl_WorkGroupID.y;
         uint sp       = gl_WorkGroupID.z;
         uint n_splits = gl_NumWorkGroups.z;
         if (kv_h >= pc.n_heads_kv) return;
 
-        uint gqa      = pc.n_heads_q / pc.n_heads_kv; /* 8 on Qwen4 */
-        uint gqa_half = (gqa + 1u) >> 1u;             /* 4 per Wave32 */
-        uint g_off    = sg_id * gqa_half;
-        uint g_cnt    = (g_off < gqa) ? min(gqa_half, gqa - g_off) : 0u;
-        uint qh0      = kv_h * gqa + g_off;
-        uint q_str4   = pc.q_head_stride >> 2u;
+        uint gqa    = pc.n_heads_q / pc.n_heads_kv; /* 8 on Qwen4 */
+        uint g0     = sg_id * 2u;
+        uint g1     = g0 + 1u;
+        bool has0   = (g0 < gqa);
+        bool has1   = (g1 < gqa);
+        uint qh0    = kv_h * gqa + g0;
+        uint q_str4 = pc.q_head_stride >> 2u;
+
+        const float LOG2E = 1.4426950408889634;
+        const float LN2   = 0.6931471805599453;
+        float scale2 = pc.scale * LOG2E;
 
         F32Vec4Buf Q4 = F32Vec4Buf(pc.q_bda);
-        vec4  q_lo[4], q_hi[4];
-        vec4  acc_lo[4], acc_hi[4];
-        float m_cur[4], l_cur[4];
-        for (uint g = 0u; g < 4u; ++g) {
-            if (g < g_cnt) {
-                uint q_idx = (m * pc.n_heads_q + qh0 + g) * q_str4 + lane * 2u;
-                q_lo[g] = Q4.d[q_idx];
-                q_hi[g] = Q4.d[q_idx + 1u];
-            } else {
-                q_lo[g] = vec4(0.0);
-                q_hi[g] = vec4(0.0);
-            }
-            m_cur[g]  = -3.402823466e+38;
-            l_cur[g]  = 0.0;
-            acc_lo[g] = vec4(0.0);
-            acc_hi[g] = vec4(0.0);
+        vec4 q0_lo = vec4(0.0), q0_hi = vec4(0.0);
+        vec4 q1_lo = vec4(0.0), q1_hi = vec4(0.0);
+        if (has0) {
+            uint qi0 = (m * pc.n_heads_q + qh0) * q_str4 + lane * 2u;
+            q0_lo = Q4.d[qi0];
+            q0_hi = Q4.d[qi0 + 1u];
         }
+        if (has1) {
+            uint qi1 = (m * pc.n_heads_q + qh0 + 1u) * q_str4 + lane * 2u;
+            q1_lo = Q4.d[qi1];
+            q1_hi = Q4.d[qi1 + 1u];
+        }
+
+        vec4  a0_lo = vec4(0.0), a0_hi = vec4(0.0);
+        vec4  a1_lo = vec4(0.0), a1_hi = vec4(0.0);
+        float m0 = -3.402823466e+38, l0 = 0.0;
+        float m1 = -3.402823466e+38, l1 = 0.0;
 
         uint n_sel   = (pc.sel_counts_bda != 0ul) ? U32Buf(pc.sel_counts_bda).d[m] : pc.dense_len;
         uint i_start = 0u;
@@ -174,67 +179,123 @@ void main() {
 
         U32Buf SEL    = U32Buf(pc.sel_cells_bda);
         uint sel_base = m * pc.max_sel;
-        const float LOG2E = 1.4426950408889634;
-        const float LN2   = 0.6931471805599453;
-        float scale2 = pc.scale * LOG2E;
 
-        for (uint i = i_start; i < i_end; ++i) {
-            uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
-            vec4 k_lo, k_hi, v_lo, v_hi;
-            load_kv8(pc.k_cache_bda, cell, kv_h, lane, k_lo, k_hi);
-            load_kv8(pc.v_cache_bda, cell, kv_h, lane, v_lo, v_hi);
+        if (KV_MODE == 1u) {
+            for (uint i = i_start; i < i_end; ++i) {
+                uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
+                uvec2 qk, qv;
+                float dk, dv;
+                load_kv8_q8_raw(pc.k_cache_bda, cell, kv_h, lane, qk, dk);
+                load_kv8_q8_raw(pc.v_cache_bda, cell, kv_h, lane, qv, dv);
 
-            for (uint g = 0u; g < 4u; ++g) {
-                if (g >= g_cnt) break;
-                float score = subgroupAdd(dot(q_lo[g], k_lo) + dot(q_hi[g], k_hi)) * scale2;
-                float m_new = max(m_cur[g], score);
-                float alpha = (l_cur[g] > 0.0) ? exp2(m_cur[g] - m_new) : 0.0;
-                float p     = exp2(score - m_new);
-                l_cur[g]    = l_cur[g] * alpha + p;
-                acc_lo[g]   = acc_lo[g] * alpha + p * v_lo;
-                acc_hi[g]   = acc_hi[g] * alpha + p * v_hi;
-                m_cur[g]    = m_new;
+                vec4 kv_lo, kv_hi;
+                unpack_i8x8(qk, kv_lo, kv_hi);
+                float s0 = subgroupAdd((dot(q0_lo, kv_lo) + dot(q0_hi, kv_hi)) * dk) * scale2;
+                float s1 = subgroupAdd((dot(q1_lo, kv_lo) + dot(q1_hi, kv_hi)) * dk) * scale2;
+
+                unpack_i8x8(qv, kv_lo, kv_hi);
+
+                float mn0 = max(m0, s0);
+                float al0 = (l0 > 0.0) ? exp2(m0 - mn0) : 0.0;
+                float p0  = exp2(s0 - mn0);
+                float pv0 = p0 * dv;
+                l0    = l0 * al0 + p0;
+                a0_lo = a0_lo * al0 + pv0 * kv_lo;
+                a0_hi = a0_hi * al0 + pv0 * kv_hi;
+                m0    = mn0;
+
+                float mn1 = max(m1, s1);
+                float al1 = (l1 > 0.0) ? exp2(m1 - mn1) : 0.0;
+                float p1  = exp2(s1 - mn1);
+                float pv1 = p1 * dv;
+                l1    = l1 * al1 + p1;
+                a1_lo = a1_lo * al1 + pv1 * kv_lo;
+                a1_hi = a1_hi * al1 + pv1 * kv_hi;
+                m1    = mn1;
+            }
+        } else {
+            for (uint i = i_start; i < i_end; ++i) {
+                uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                load_kv8_f16(pc.k_cache_bda, cell, kv_h, lane, k_lo, k_hi);
+                load_kv8_f16(pc.v_cache_bda, cell, kv_h, lane, v_lo, v_hi);
+
+                float s0  = subgroupAdd(dot(q0_lo, k_lo) + dot(q0_hi, k_hi)) * scale2;
+                float mn0 = max(m0, s0);
+                float al0 = (l0 > 0.0) ? exp2(m0 - mn0) : 0.0;
+                float p0  = exp2(s0 - mn0);
+                l0    = l0 * al0 + p0;
+                a0_lo = a0_lo * al0 + p0 * v_lo;
+                a0_hi = a0_hi * al0 + p0 * v_hi;
+                m0    = mn0;
+
+                float s1  = subgroupAdd(dot(q1_lo, k_lo) + dot(q1_hi, k_hi)) * scale2;
+                float mn1 = max(m1, s1);
+                float al1 = (l1 > 0.0) ? exp2(m1 - mn1) : 0.0;
+                float p1  = exp2(s1 - mn1);
+                l1    = l1 * al1 + p1;
+                a1_lo = a1_lo * al1 + p1 * v_lo;
+                a1_hi = a1_hi * al1 + p1 * v_hi;
+                m1    = mn1;
             }
         }
 
         if (n_splits > 1u) {
             F32Vec4Buf SO4 = F32Vec4Buf(pc.out_bda);
             F32Buf     SML = F32Buf(pc.out_bda + SPLIT_ML_OFF);
-            for (uint g = 0u; g < 4u; ++g) {
-                if (g >= g_cnt) break;
-                uint slot = (m * pc.n_heads_q + qh0 + g) * n_splits + sp;
-                SO4.d[slot * 64u + lane * 2u]      = acc_lo[g];
-                SO4.d[slot * 64u + lane * 2u + 1u] = acc_hi[g];
+            if (has0) {
+                uint slot0 = (m * pc.n_heads_q + qh0) * n_splits + sp;
+                SO4.d[slot0 * 64u + lane * 2u]      = a0_lo;
+                SO4.d[slot0 * 64u + lane * 2u + 1u] = a0_hi;
                 if (lane == 0u) {
-                    SML.d[slot * 2u]      = (l_cur[g] > 0.0) ? (m_cur[g] * LN2) : m_cur[g];
-                    SML.d[slot * 2u + 1u] = l_cur[g];
+                    SML.d[slot0 * 2u]      = (l0 > 0.0) ? (m0 * LN2) : m0;
+                    SML.d[slot0 * 2u + 1u] = l0;
+                }
+            }
+            if (has1) {
+                uint slot1 = (m * pc.n_heads_q + qh0 + 1u) * n_splits + sp;
+                SO4.d[slot1 * 64u + lane * 2u]      = a1_lo;
+                SO4.d[slot1 * 64u + lane * 2u + 1u] = a1_hi;
+                if (lane == 0u) {
+                    SML.d[slot1 * 2u]      = (l1 > 0.0) ? (m1 * LN2) : m1;
+                    SML.d[slot1 * 2u + 1u] = l1;
                 }
             }
         } else {
             F32Vec4Buf OUT4 = F32Vec4Buf(pc.out_bda);
             F32Vec4Buf G4   = F32Vec4Buf(pc.gate_bda);
             uint g_str4 = pc.gate_head_stride >> 2u;
-            for (uint g = 0u; g < 4u; ++g) {
-                if (g >= g_cnt) break;
-                float inv_l = (l_cur[g] > 0.0) ? (1.0 / l_cur[g]) : 0.0;
-                vec4 out_lo = acc_lo[g] * inv_l;
-                vec4 out_hi = acc_hi[g] * inv_l;
+            if (has0) {
+                float inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+                vec4 o0_lo = a0_lo * inv0;
+                vec4 o0_hi = a0_hi * inv0;
                 if (pc.gate_bda != 0ul) {
-                    uint g_idx = (m * pc.n_heads_q + qh0 + g) * g_str4 + lane * 2u;
-                    vec4 gl = G4.d[g_idx];
-                    vec4 gh = G4.d[g_idx + 1u];
-                    out_lo *= vec4(sc_sigmoid(gl.x), sc_sigmoid(gl.y), sc_sigmoid(gl.z), sc_sigmoid(gl.w));
-                    out_hi *= vec4(sc_sigmoid(gh.x), sc_sigmoid(gh.y), sc_sigmoid(gh.z), sc_sigmoid(gh.w));
+                    uint gi0 = (m * pc.n_heads_q + qh0) * g_str4 + lane * 2u;
+                    vec4 gl = G4.d[gi0], gh = G4.d[gi0 + 1u];
+                    o0_lo *= vec4(sc_sigmoid(gl.x), sc_sigmoid(gl.y), sc_sigmoid(gl.z), sc_sigmoid(gl.w));
+                    o0_hi *= vec4(sc_sigmoid(gh.x), sc_sigmoid(gh.y), sc_sigmoid(gh.z), sc_sigmoid(gh.w));
                 }
-                uint o_idx = (m * pc.n_heads_q + qh0 + g) * 64u + lane * 2u;
-                OUT4.d[o_idx]      = out_lo;
-                OUT4.d[o_idx + 1u] = out_hi;
+                uint oi0 = (m * pc.n_heads_q + qh0) * 64u + lane * 2u;
+                OUT4.d[oi0] = o0_lo; OUT4.d[oi0 + 1u] = o0_hi;
+            }
+            if (has1) {
+                float inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
+                vec4 o1_lo = a1_lo * inv1;
+                vec4 o1_hi = a1_hi * inv1;
+                if (pc.gate_bda != 0ul) {
+                    uint gi1 = (m * pc.n_heads_q + qh0 + 1u) * g_str4 + lane * 2u;
+                    vec4 gl = G4.d[gi1], gh = G4.d[gi1 + 1u];
+                    o1_lo *= vec4(sc_sigmoid(gl.x), sc_sigmoid(gl.y), sc_sigmoid(gl.z), sc_sigmoid(gl.w));
+                    o1_hi *= vec4(sc_sigmoid(gh.x), sc_sigmoid(gh.y), sc_sigmoid(gh.z), sc_sigmoid(gh.w));
+                }
+                uint oi1 = (m * pc.n_heads_q + qh0 + 1u) * 64u + lane * 2u;
+                OUT4.d[oi1] = o1_lo; OUT4.d[oi1 + 1u] = o1_hi;
             }
         }
         return;
     }
 
-    /* QSA_MODE == 0: P6-1 Zero-Barrier Wave32 1 Q-head/WG (sg0 = even cells, sg1 = odd cells, 1 merge at end) */
+    /* QSA_MODE == 0: 2x Wave32 1 Q-head/WG (bit-exact reduction order with baseline, 16B SoA Q8_0 KV) */
     uint qh = gl_WorkGroupID.x;
     uint m  = gl_WorkGroupID.y;
     if (qh >= pc.n_heads_q) return;
@@ -254,20 +315,47 @@ void main() {
     vec4  acc_lo = vec4(0.0);
     vec4  acc_hi = vec4(0.0);
 
-    for (uint i = sg_id; i < n_sel; i += 2u) {
-        uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
-        vec4 k_lo, k_hi, v_lo, v_hi;
-        load_kv8(pc.k_cache_bda, cell, kv_h, lane, k_lo, k_hi);
-        load_kv8(pc.v_cache_bda, cell, kv_h, lane, v_lo, v_hi);
+    if (sg_id < 2u) {
+        if (KV_MODE == 1u) {
+            for (uint i = sg_id; i < n_sel; i += 2u) {
+                uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
+                uvec2 qk, qv;
+                float dk, dv;
+                load_kv8_q8_raw(pc.k_cache_bda, cell, kv_h, lane, qk, dk);
+                load_kv8_q8_raw(pc.v_cache_bda, cell, kv_h, lane, qv, dv);
 
-        float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * pc.scale;
-        float m_new = max(m_cur, score);
-        float alpha = (l_cur > 0.0) ? exp(m_cur - m_new) : 0.0;
-        float p     = exp(score - m_new);
-        l_cur       = l_cur * alpha + p;
-        acc_lo      = acc_lo * alpha + p * v_lo;
-        acc_hi      = acc_hi * alpha + p * v_hi;
-        m_cur       = m_new;
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                unpack_i8x8(qk, k_lo, k_hi);
+                k_lo *= dk; k_hi *= dk;
+                unpack_i8x8(qv, v_lo, v_hi);
+                v_lo *= dv; v_hi *= dv;
+
+                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * pc.scale;
+                float m_new = max(m_cur, score);
+                float alpha = (l_cur > 0.0) ? exp(m_cur - m_new) : 0.0;
+                float p     = exp(score - m_new);
+                l_cur       = l_cur * alpha + p;
+                acc_lo      = acc_lo * alpha + p * v_lo;
+                acc_hi      = acc_hi * alpha + p * v_hi;
+                m_cur       = m_new;
+            }
+        } else {
+            for (uint i = sg_id; i < n_sel; i += 2u) {
+                uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                load_kv8_f16(pc.k_cache_bda, cell, kv_h, lane, k_lo, k_hi);
+                load_kv8_f16(pc.v_cache_bda, cell, kv_h, lane, v_lo, v_hi);
+
+                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * pc.scale;
+                float m_new = max(m_cur, score);
+                float alpha = (l_cur > 0.0) ? exp(m_cur - m_new) : 0.0;
+                float p     = exp(score - m_new);
+                l_cur       = l_cur * alpha + p;
+                acc_lo      = acc_lo * alpha + p * v_lo;
+                acc_hi      = acc_hi * alpha + p * v_hi;
+                m_cur       = m_new;
+            }
+        }
     }
 
     if (sg_id == 1u) {
@@ -285,7 +373,7 @@ void main() {
                 float w1 = exp(s_m1  - m_glob);
                 acc_lo = acc_lo * w0 + s_acc_lo[lane] * w1;
                 acc_hi = acc_hi * w0 + s_acc_hi[lane] * w1;
-                l_cur  = l_cur * w0 + s_l1 * w1;
+                l_cur  = l_cur  * w0 + s_l1 * w1;
             } else {
                 acc_lo = s_acc_lo[lane];
                 acc_hi = s_acc_hi[lane];

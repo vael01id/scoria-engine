@@ -3,6 +3,8 @@
 #include "common_bda.glsl"
 
 /* GPU K/V Cache Quantize & Direct Store (eliminates mid-QSA CPU submit+wait stalls).
+ * Q8_0 uses 16B-aligned Coalesced SoA layout (272 B/head for hdim=256: f16 d[8] + u32 qs[64])
+ * for bit-exact 0.00e+00 parity with BlockQ8_0 and 1x coalesced uvec2 loads in qsa_attn.
  * Dispatch: gx = hdim / 32 (8), gy = M * n_hkv, gz = 2 (z=0: K, z=1: V). Wave32 required.
  */
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -10,17 +12,15 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform Push {
     uint64_t k_src_bda; /* F32 [M, n_hkv, hdim] */
     uint64_t v_src_bda; /* F32 [M, n_hkv, hdim] */
-    uint64_t k_dst_bda; /* F16 or BlockQ8_0 [max_ctx, n_hkv, hdim] */
+    uint64_t k_dst_bda; /* F16 or KvHeadQ8SoA [max_ctx, n_hkv, hdim] */
     uint64_t v_dst_bda;
     uint     hdim;      /* 256 */
     uint     n_hkv;     /* 2 */
     uint     pos;       /* base KV token position */
-    uint     M;         /* 1..4 */
-    uint     kv_f16;    /* 1 = F16, 0 = Q8_0 */
+    uint     M;         /* 1..64 */
+    uint     kv_f16;    /* 1 = F16, 0 = Q8_0 SoA */
     uint     pad;
 } pc;
-
-shared int s_q[32];
 
 void main() {
     uint blk  = gl_WorkGroupID.x;
@@ -49,22 +49,22 @@ void main() {
         return;
     }
 
-    /* Q8_0: 32 elems -> { f16 d, uint16_t qs[16] } matching sc_quantize_row_q8_0 */
+    /* Zero-LDS, zero-barrier Wave32 Q8_0 SoA pack: [float16_t d[nb] | uint32_t qs[nb*8]] */
     float amax = subgroupMax(abs(v));
     float d    = amax / 127.0;
     float id   = (d != 0.0) ? (1.0 / d) : 0.0;
-    int   q    = clamp(int(round(v * id)), -127, 127);
-    s_q[tid]   = q;
-    barrier();
+    uint  q0   = uint(clamp(int(round(v * id)), -127, 127)) & 0xFFu;
+    uint  q1   = subgroupShuffleXor(q0, 1u);
+    uint  q2   = subgroupShuffleXor(q0, 2u);
+    uint  q3   = subgroupShuffleXor(q0, 3u);
 
-    BlockQ8_0Buf DST = BlockQ8_0Buf(dst_bda);
-    uint out_blk = dst_row * nb + blk;
-    if (tid < 16u) {
-        uint lo = uint(s_q[2u * tid])      & 0xFFu;
-        uint hi = uint(s_q[2u * tid + 1u]) & 0xFFu;
-        DST.b[out_blk].qs[tid] = uint16_t(lo | (hi << 8u));
+    uint64_t head_bda = dst_bda + uint64_t(dst_row) * uint64_t(nb * 34u);
+    if ((tid & 3u) == 0u) {
+        U32Buf QS = U32Buf(head_bda + uint64_t(nb * 2u));
+        QS.d[blk * 8u + (tid >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
     }
     if (tid == 0u) {
-        DST.b[out_blk].d = sc_to_f16_rte(d);
+        F16Buf DS = F16Buf(head_bda);
+        DS.d[blk] = sc_to_f16_rte(d);
     }
 }

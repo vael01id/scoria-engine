@@ -417,6 +417,19 @@ typedef struct {
 } pc_qsa_attn_t;
 
 typedef struct {
+    uint64_t k_src_bda;
+    uint64_t v_src_bda;
+    uint64_t k_dst_bda;
+    uint64_t v_dst_bda;
+    uint32_t hdim;
+    uint32_t n_hkv;
+    uint32_t pos;
+    uint32_t M;
+    uint32_t kv_f16;
+    uint32_t pad;
+} pc_kv_store_t;
+
+typedef struct {
     uint64_t a_bda;
     uint64_t b_bda;
     uint64_t c_bda;
@@ -1090,15 +1103,26 @@ static void test_deltanet_step(harness_t *h) {
 
 static void test_qsa_indexer_and_attn(harness_t *h) {
     printf("\n[5] qsa_indexer (pool+norm+IMRoPE+ReLU+Top512) & qsa_attn (F16 + Q8_0 KV, M=1 & M=4)\n");
-    sc_vk_pipeline_t p_idx, p_attn_f16, p_attn_q8;
-    uint32_t kv_f16 = 0, kv_q8 = 1;
-    VkSpecializationMapEntry ent = { 0, 0, sizeof(uint32_t) };
-    VkSpecializationInfo sp_f16 = { 1, &ent, sizeof(uint32_t), &kv_f16 };
-    VkSpecializationInfo sp_q8  = { 1, &ent, sizeof(uint32_t), &kv_q8  };
+    sc_vk_pipeline_t p_idx, p_kv_store, p_attn_f16, p_attn_q8, p_attn_q8_sp, p_attn_comb;
+    uint32_t spec_f16[2]  = { 0u, 0u };
+    uint32_t spec_q8[2]   = { 1u, 0u };
+    uint32_t spec_q8sp[2] = { 1u, 1u };
+    uint32_t spec_comb[2] = { 0u, 2u };
+    VkSpecializationMapEntry ents[2] = {
+        { 0, 0, sizeof(uint32_t) },
+        { 1, sizeof(uint32_t), sizeof(uint32_t) }
+    };
+    VkSpecializationInfo sp_f16  = { 2, ents, sizeof(spec_f16),  spec_f16  };
+    VkSpecializationInfo sp_q8   = { 2, ents, sizeof(spec_q8),   spec_q8   };
+    VkSpecializationInfo sp_q8sp = { 2, ents, sizeof(spec_q8sp), spec_q8sp };
+    VkSpecializationInfo sp_comb = { 2, ents, sizeof(spec_comb), spec_comb };
 
-    if (!load_pipe(h, "qsa_indexer.spv", sizeof(pc_qsa_idx_t),  32, NULL,    &p_idx) ||
-        !load_pipe(h, "qsa_attn.spv",    sizeof(pc_qsa_attn_t), 32, &sp_f16, &p_attn_f16) ||
-        !load_pipe(h, "qsa_attn.spv",    sizeof(pc_qsa_attn_t), 32, &sp_q8,  &p_attn_q8)) {
+    if (!load_pipe(h, "qsa_indexer.spv",    sizeof(pc_qsa_idx_t),  32, NULL,     &p_idx) ||
+        !load_pipe(h, "kv_quant_store.spv", sizeof(pc_kv_store_t), 32, NULL,     &p_kv_store) ||
+        !load_pipe(h, "qsa_attn.spv",       sizeof(pc_qsa_attn_t), 32, &sp_f16,  &p_attn_f16) ||
+        !load_pipe(h, "qsa_attn.spv",       sizeof(pc_qsa_attn_t), 32, &sp_q8,   &p_attn_q8) ||
+        !load_pipe(h, "qsa_attn.spv",       sizeof(pc_qsa_attn_t), 32, &sp_q8sp, &p_attn_q8_sp) ||
+        !load_pipe(h, "qsa_attn.spv",       sizeof(pc_qsa_attn_t), 32, &sp_comb, &p_attn_comb)) {
         h->n_fail++;
         return;
     }
@@ -1221,28 +1245,53 @@ static void test_qsa_indexer_and_attn(harness_t *h) {
     for (int mi = 0; mi < 2; ++mi) {
         uint32_t M_cur = ms[mi];
         sc_vk_slab_reset_bump(&h->arena);
-        VkDeviceAddress qg_bda, kf16_bda, vf16_bda, kq8_bda, vq8_bda, scells_bda, scnt_bda, out_bda;
-        float *qg, *out;
+        VkDeviceAddress qg_bda, kf16_bda, vf16_bda, kq8_bda, vq8_bda, ksrc_bda, vsrc_bda, scells_bda, scnt_bda, out_bda, split_bda;
+        float *qg, *out, *ksrc, *vsrc;
         uint16_t *kf16, *vf16;
-        sc_block_q8_0_t *kq8, *vq8;
+        uint8_t *kq8, *vq8;
         uint32_t *scells, *scnt;
         sc_vk_slab_suballoc(&h->arena, M_cur * HQ * 512u * 4u, 64, NULL, &qg_bda, (void **)&qg);
         sc_vk_slab_suballoc(&h->arena, (uint64_t)N_KV * HKV * HD * 2u, 64, NULL, &kf16_bda, (void **)&kf16);
         sc_vk_slab_suballoc(&h->arena, (uint64_t)N_KV * HKV * HD * 2u, 64, NULL, &vf16_bda, (void **)&vf16);
         sc_vk_slab_suballoc(&h->arena, (uint64_t)N_KV * HKV * 8u * sizeof(sc_block_q8_0_t), 64, NULL, &kq8_bda, (void **)&kq8);
         sc_vk_slab_suballoc(&h->arena, (uint64_t)N_KV * HKV * 8u * sizeof(sc_block_q8_0_t), 64, NULL, &vq8_bda, (void **)&vq8);
+        sc_vk_slab_suballoc(&h->arena, (uint64_t)N_KV * HKV * HD * 4u, 64, NULL, &ksrc_bda, (void **)&ksrc);
+        sc_vk_slab_suballoc(&h->arena, (uint64_t)N_KV * HKV * HD * 4u, 64, NULL, &vsrc_bda, (void **)&vsrc);
         sc_vk_slab_suballoc(&h->arena, M_cur * N_SEL * 4u, 64, NULL, &scells_bda, (void **)&scells);
         sc_vk_slab_suballoc(&h->arena, M_cur * 4u, 64, NULL, &scnt_bda, (void **)&scnt);
         sc_vk_slab_suballoc(&h->arena, M_cur * HQ * HD * 4u, 64, NULL, &out_bda, (void **)&out);
+        sc_vk_slab_suballoc(&h->arena, 2u * 1024u * 1024u, 64, NULL, &split_bda, NULL);
 
         for (uint32_t i = 0; i < M_cur * HQ * 512u; ++i) qg[i] = rand_f32(-1.0f, 1.0f);
         for (uint32_t i = 0; i < N_KV * HKV * HD; ++i) {
             float kv = rand_f32(-1.0f, 1.0f), vv = rand_f32(-1.0f, 1.0f);
             kf16[i] = f32_to_fp16(kv); vf16[i] = f32_to_fp16(vv);
             kf_ref[i] = fp16_to_f32(kf16[i]); vf_ref[i] = fp16_to_f32(vf16[i]);
+            ksrc[i] = kf_ref[i]; vsrc[i] = vf_ref[i];
         }
-        ref_quant_q8_0(kf_ref, kq8, N_KV * HKV * HD);
-        ref_quant_q8_0(vf_ref, vq8, N_KV * HKV * HD);
+        /* Quantize K/V directly via kv_quant_store.spv (16B-aligned SoA Q8_0) & verify vs ref_quant_q8_0 */
+        pc_kv_store_t kpc = { ksrc_bda, vsrc_bda, kq8_bda, vq8_bda, HD, HKV, 0u, N_KV, 0u, 0u };
+        bool r_kvs = dispatch_one(h, &p_kv_store, &kpc, HD / 32u, N_KV * HKV, 2u);
+        sc_block_q8_0_t *kq8_ref = (sc_block_q8_0_t *)malloc((size_t)N_KV * HKV * 8u * sizeof(sc_block_q8_0_t));
+        sc_block_q8_0_t *vq8_ref = (sc_block_q8_0_t *)malloc((size_t)N_KV * HKV * 8u * sizeof(sc_block_q8_0_t));
+        ref_quant_q8_0(kf_ref, kq8_ref, N_KV * HKV * HD);
+        ref_quant_q8_0(vf_ref, vq8_ref, N_KV * HKV * HD);
+        if (mi == 0) {
+            float kv_store_err = 0.0f;
+            for (uint32_t r = 0; r < N_KV * HKV; ++r) {
+                const uint16_t *ds = (const uint16_t *)(kq8 + (size_t)r * 272u);
+                const int8_t   *qs = (const int8_t   *)(kq8 + (size_t)r * 272u + 16u);
+                for (uint32_t b = 0; b < 8u; ++b) {
+                    const sc_block_q8_0_t *rb = &kq8_ref[r * 8u + b];
+                    float dr = fp16_to_f32(rb->d), dg = fp16_to_f32(ds[b]);
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        float diff = fabsf((float)qs[b * 32u + j] * dg - (float)rb->qs[j] * dr);
+                        if (diff > kv_store_err) kv_store_err = diff;
+                    }
+                }
+            }
+            record_case(h, "kv_quant_store SoA Q8_0 vs CPU", r_kvs && kv_store_err < 1.0e-2f, kv_store_err, 1.0e-2f);
+        }
 
         for (uint32_t m = 0; m < M_cur; ++m) {
             scnt[m] = N_SEL - m * 5u;
@@ -1287,9 +1336,10 @@ static void test_qsa_indexer_and_attn(harness_t *h) {
         snprintf(label, sizeof(label), "qsa_attn F16 KV + sigmoid gate (M=%u)", M_cur);
         record_case(h, label, r_f16 && e_f16 < 1e-3f, e_f16, 1e-3f);
 
-        /* Mode 1: Q8_0 KV (compare vs dequantized Q8_0 K/V exact attention) */
-        ref_dequant_q8_0(kq8, kf_ref, N_KV * HKV * HD);
-        ref_dequant_q8_0(vq8, vf_ref, N_KV * HKV * HD);
+        /* Mode 1: Q8_0 SoA KV (compare vs dequantized Q8_0 K/V exact attention) */
+        ref_dequant_q8_0(kq8_ref, kf_ref, N_KV * HKV * HD);
+        ref_dequant_q8_0(vq8_ref, vf_ref, N_KV * HKV * HD);
+        free(kq8_ref); free(vq8_ref);
         for (uint32_t m = 0; m < M_cur; ++m) {
             for (uint32_t qh = 0; qh < HQ; ++qh) {
                 uint32_t kvh = qh / (HQ / HKV);
@@ -1321,14 +1371,29 @@ static void test_qsa_indexer_and_attn(harness_t *h) {
         apc.v_cache_bda = vq8_bda;
         bool r_q8 = dispatch_one(h, &p_attn_q8, &apc, HQ, M_cur, 1);
         float e_q8 = max_abs_diff(out, o_ref, M_cur * HQ * HD);
-        snprintf(label, sizeof(label), "qsa_attn Q8_0 KV + sigmoid gate (M=%u)", M_cur);
+        snprintf(label, sizeof(label), "qsa_attn Q8_0 SoA KV + sigmoid gate (M=%u)", M_cur);
         record_case(h, label, r_q8 && e_q8 < 1e-3f, e_q8, 1e-3f);
+
+        /* Also verify Split-K QSA_MODE=1 + QSA_MODE=2 combine on Q8_0 SoA KV */
+        pc_qsa_attn_t spc = apc;
+        spc.out_bda = split_bda;
+        bool r_sp = dispatch_one(h, &p_attn_q8_sp, &spc, HKV, M_cur, 8u);
+        pc_qsa_attn_t cpc = apc;
+        cpc.k_cache_bda = split_bda;
+        cpc.dense_len   = 8u;
+        bool r_cb = r_sp && dispatch_one(h, &p_attn_comb, &cpc, HQ, M_cur, 1u);
+        float e_sp = max_abs_diff(out, o_ref, M_cur * HQ * HD);
+        snprintf(label, sizeof(label), "qsa_attn Q8_0 SoA Split-K (M=%u)", M_cur);
+        record_case(h, label, r_cb && e_sp < 1e-3f, e_sp, 1e-3f);
     }
 
     free(kf_ref); free(vf_ref); free(o_ref);
     sc_vk_pipeline_destroy(&h->ctx, &p_idx);
+    sc_vk_pipeline_destroy(&h->ctx, &p_kv_store);
     sc_vk_pipeline_destroy(&h->ctx, &p_attn_f16);
     sc_vk_pipeline_destroy(&h->ctx, &p_attn_q8);
+    sc_vk_pipeline_destroy(&h->ctx, &p_attn_q8_sp);
+    sc_vk_pipeline_destroy(&h->ctx, &p_attn_comb);
 }
 
 static void test_ple_engram(harness_t *h) {
@@ -1725,8 +1790,21 @@ static void test_p6_fast_kernels(harness_t *h) {
                             vf[i] = f32_to_fp16(rand_f32(-0.5f, 0.5f));
                         }
                     } else {
-                        gen_q8_0((sc_block_q8_0_t *)k_p, N_CELLS * HKV * (D / 32u), 0.004f);
-                        gen_q8_0((sc_block_q8_0_t *)v_p, N_CELLS * HKV * (D / 32u), 0.004f);
+                        /* Pack 16B-aligned SoA KvHeadQ8SoA: [f16 d[8] | int8 qs[256]] per head */
+                        for (uint32_t r = 0; r < N_CELLS * HKV; ++r) {
+                            uint8_t *kp = (uint8_t *)k_p + (size_t)r * 272u;
+                            uint8_t *vp = (uint8_t *)v_p + (size_t)r * 272u;
+                            uint16_t *kd = (uint16_t *)kp, *vd = (uint16_t *)vp;
+                            int8_t   *kq = (int8_t *)(kp + 16u), *vq = (int8_t *)(vp + 16u);
+                            for (uint32_t b = 0; b < 8u; ++b) {
+                                kd[b] = f32_to_fp16(rand_f32(0.0005f, 0.004f));
+                                vd[b] = f32_to_fp16(rand_f32(0.0005f, 0.004f));
+                            }
+                            for (uint32_t j = 0; j < 256u; ++j) {
+                                kq[j] = (int8_t)(int32_t)rand_f32(-127.0f, 127.0f);
+                                vq[j] = (int8_t)(int32_t)rand_f32(-127.0f, 127.0f);
+                            }
+                        }
                     }
                     pc_qsa_attn_t pa0 = { qg_bda, qg_bda + 256u * 4u, k_bda, v_bda, 0, 0, o0_bda,
                                           HQ, HKV, 2051u, N_CELLS, 512u, 512u, 1.0f / 16.0f };
