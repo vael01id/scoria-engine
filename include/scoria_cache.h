@@ -31,7 +31,7 @@ typedef enum {
 
 #define SC_CACHE_MAX_SLAB_BYTES     (1730ULL * 1024ULL * 1024ULL) /* <= 1.69 GiB (< 2 GiB RDNA2 limit) */
 #define SC_CACHE_HARD_CEILING_MB    10000.0                       /* 10.0 GB decimal hard ceiling */
-#define SC_CACHE_MAX_SLABS_PER_TP   8U
+#define SC_CACHE_MAX_SLABS_PER_TP   16U
 #define SC_CACHE_MAX_PLAN_XFERS     4U
 
 #define SC_EMBD_ROW_BYTES           ((SC_HIDDEN_SIZE / 32U) * 34U) /* 2,176 B Q8_0 row */
@@ -58,6 +58,8 @@ typedef struct {
     double   hard_ceiling_mb;         /* decimal MB cap (0 -> default 10,000 MB = 10.0 GB) */
     uint32_t explicit_slots[SC_TIER_COUNT][SC_POOL_COUNT]; /* optional exact override */
     uint32_t pool_slot_bytes_override[SC_POOL_COUNT];      /* optional slot byte override (0 = default) */
+    uint32_t borrow_slabs[SC_TIER_COUNT][SC_POOL_COUNT];   /* optional borrowable tail slabs */
+    uint32_t borrow_slab_slots[SC_TIER_COUNT][SC_POOL_COUNT]; /* slots per borrowable tail slab */
     bool     prefer_free_slot_on_evict;                    /* true -> place new/evicted into freed tier (0 cascade demotes) */
     bool     alloc_tier2_host_ram;    /* true -> VirtualAlloc real pinned RAM for Tier-2 */
     bool              enable_embd_cache;       /* true -> allocate 4,096-entry hot token_embd cache */
@@ -175,6 +177,28 @@ void sc_cache_destroy(sc_cache_t *cache);
 void sc_cache_get_sizing(const sc_cache_t *cache, sc_cache_sizing_t *out);
 void sc_cache_get_slab_layout(const sc_cache_t *cache, sc_tier_t tier, sc_pool_id_t pool, sc_slab_layout_t *out);
 int  sc_cache_attach_slab(sc_cache_t *cache, sc_tier_t tier, sc_pool_id_t pool, uint16_t slab_id, uint64_t gpu_bda_base, void *host_ptr_base);
+uint32_t sc_cache_borrow_slabs_avail(const sc_cache_t *cache, sc_tier_t tier, sc_pool_id_t pool);
+int  sc_cache_reclaim_last_slab(
+    sc_cache_t      *cache,
+    sc_tier_t        tier,
+    sc_pool_id_t     pool,
+    sc_cache_xfer_t *out_xfers,
+    uint32_t         max_xfers,
+    uint32_t        *out_n_xfers,
+    uint16_t        *out_evicted_keys,
+    uint32_t         max_evicted,
+    uint32_t        *out_n_evicted,
+    uint16_t        *out_slab_id,
+    uint32_t        *out_slots_reclaimed
+);
+int  sc_cache_return_last_slab(
+    sc_cache_t  *cache,
+    sc_tier_t    tier,
+    sc_pool_id_t pool,
+    uint16_t     slab_id,
+    uint64_t     gpu_bda_base,
+    void        *host_ptr_base
+);
 
 /* O(1) lookup via lookup[41][256]. Updates freq = min(freq+1, 3) and tier hit counters. */
 bool sc_cache_lookup(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_cache_slot_t *out_slot);

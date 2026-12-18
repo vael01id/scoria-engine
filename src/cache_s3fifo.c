@@ -137,8 +137,10 @@ static uint32_t small_cap_of(uint32_t n) { uint32_t s = (n + 5U) / 10U; return s
 
 typedef struct {
     uint32_t  n, sps, slot_bytes, slabs, free_n, hand;
+    uint32_t  base_n, base_slabs, borrow_sps, borrow_init, borrow_live, borrow_held_n;
     int32_t  *owner;
     uint32_t *free;
+    uint32_t *borrow_ents;
     uint64_t  bda[SC_CACHE_MAX_SLABS_PER_TP];
     uint8_t  *host[SC_CACHE_MAX_SLABS_PER_TP];
     bool      host_owned;
@@ -261,7 +263,23 @@ static void compute_sizing(const sc_cache_config_t *cfg, sc_cache_sizing_t *z) {
     z->total_engine_gb = (z->total_cache_mib + cfg->non_cache_mib) * 1048576.0 / 1e9;
 }
 
-static void rebalance_layer_floors(sc_cache_t *c, uint32_t p);
+static uint32_t eff_borrow_cnt(const sc_cache_config_t *cfg, int t, uint32_t p, uint32_t n, uint32_t sps) {
+    if (!cfg || (t == SC_TIER_2 && cfg->alloc_tier2_host_ram)) return 0U;
+    uint32_t bs_cnt = cfg->borrow_slabs[t][p];
+    uint32_t bs_slt = cfg->borrow_slab_slots[t][p];
+    if (bs_cnt == 0U || bs_slt == 0U) return 0U;
+    if (bs_cnt > n / bs_slt) bs_cnt = n / bs_slt;
+    while (bs_cnt > 0U) {
+        uint32_t base_n = n - bs_cnt * bs_slt;
+        uint32_t base_sl = base_n ? ((base_n + sps - 1U) / sps) : 0U;
+        if (base_sl + bs_cnt <= SC_CACHE_MAX_SLABS_PER_TP) break;
+        bs_cnt--;
+    }
+    return bs_cnt;
+}
+
+static void    rebalance_layer_floors(sc_cache_t *c, uint32_t p);
+static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p);
 
 int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     if (!out || !cfg) return -1;
@@ -277,7 +295,11 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     size_t nu = 0;
     for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) {
         nu += 3ULL * c->sz.pool_slots[p] + 2ULL * c->sz.pool_ghost_cap[p];
-        for (int t = 0; t < SC_TIER_COUNT; ++t) nu += 2ULL * c->sz.slots[t][p];
+        uint32_t sps = (uint32_t)(SC_CACHE_MAX_SLAB_BYTES / c->sz.pool_slot_bytes[p]);
+        for (int t = 0; t < SC_TIER_COUNT; ++t) {
+            uint32_t bc = eff_borrow_cnt(cfg, t, p, c->sz.slots[t][p], sps);
+            nu += 2ULL * c->sz.slots[t][p] + (size_t)bc * cfg->borrow_slab_slots[t][p];
+        }
     }
     c->ents = (ent_t *)calloc(c->sz.total_slots + 1U, sizeof(ent_t));
     c->u32  = (uint32_t *)calloc(nu + 1U, sizeof(uint32_t));
@@ -302,7 +324,21 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
             x->n = c->sz.slots[t][p];
             x->slot_bytes = c->sz.pool_slot_bytes[p];
             x->sps   = (uint32_t)(SC_CACHE_MAX_SLAB_BYTES / x->slot_bytes);
-            x->slabs = (x->n + x->sps - 1U) / x->sps;
+            uint32_t bc = eff_borrow_cnt(cfg, t, p, x->n, x->sps);
+            if (bc > 0U) {
+                uint32_t bs_slt = cfg->borrow_slab_slots[t][p];
+                x->borrow_sps  = bs_slt;
+                x->borrow_init = bc;
+                x->borrow_live = bc;
+                x->base_n      = x->n - bc * bs_slt;
+                x->base_slabs  = x->base_n ? ((x->base_n + x->sps - 1U) / x->sps) : 0U;
+                x->slabs       = x->base_slabs + bc;
+                x->borrow_ents = cur; cur += (size_t)bc * bs_slt;
+            } else {
+                x->base_n      = x->n;
+                x->slabs       = (x->n + x->sps - 1U) / x->sps;
+                x->base_slabs  = x->slabs;
+            }
             x->owner = (int32_t *)cur; cur += x->n;
             x->free  = cur; cur += x->n;
             for (uint32_t i = 0; i < x->n; ++i) { x->owner[i] = -1; x->free[i] = x->n - 1U - i; }
@@ -356,10 +392,189 @@ void sc_cache_get_slab_layout(const sc_cache_t *c, sc_tier_t t, sc_pool_id_t p, 
     memset(o, 0, sizeof(*o));
     const tp_t *x = &c->tp[t][p];
     o->slab_count = x->slabs;
-    for (uint32_t sl = 0; sl < x->slabs; ++sl) {
-        o->slab_slots[sl] = x->n - sl * x->sps < x->sps ? x->n - sl * x->sps : x->sps;
+    for (uint32_t sl = 0; sl < x->base_slabs; ++sl) {
+        uint32_t rem = x->base_n - sl * x->sps;
+        o->slab_slots[sl] = rem < x->sps ? rem : x->sps;
         o->slab_bytes[sl] = (uint64_t)o->slab_slots[sl] * x->slot_bytes;
     }
+    for (uint32_t b = 0; b < x->borrow_init; ++b) {
+        uint32_t sl = x->base_slabs + b;
+        o->slab_slots[sl] = x->borrow_sps;
+        o->slab_bytes[sl] = (uint64_t)x->borrow_sps * x->slot_bytes;
+    }
+}
+
+uint32_t sc_cache_borrow_slabs_avail(const sc_cache_t *c, sc_tier_t t, sc_pool_id_t p) {
+    if (!c || t >= SC_TIER_COUNT || p >= SC_POOL_COUNT) return 0U;
+    return c->tp[t][p].borrow_live;
+}
+
+static sc_cache_slot_t slot_desc(const sc_cache_t *c, uint32_t t, uint32_t p, uint32_t s, const ent_t *e);
+
+int sc_cache_reclaim_last_slab(
+    sc_cache_t      *c,
+    sc_tier_t        t,
+    sc_pool_id_t     p,
+    sc_cache_xfer_t *out_xfers,
+    uint32_t         max_xfers,
+    uint32_t        *out_n_xfers,
+    uint16_t        *out_evicted_keys,
+    uint32_t         max_evicted,
+    uint32_t        *out_n_evicted,
+    uint16_t        *out_slab_id,
+    uint32_t        *out_slots_reclaimed
+) {
+    if (out_n_xfers) *out_n_xfers = 0U;
+    if (out_n_evicted) *out_n_evicted = 0U;
+    if (!c || t >= SC_TIER_COUNT || p >= SC_POOL_COUNT || !out_slab_id || !out_slots_reclaimed) return -1;
+    tp_t *x = &c->tp[t][p];
+    if (x->host_owned || x->borrow_live == 0U || x->borrow_sps == 0U) return -1;
+
+    uint32_t k     = x->borrow_sps;
+    uint32_t old_n = x->n;
+    uint32_t new_n = old_n - k;
+    uint16_t sid   = (uint16_t)(x->base_slabs + x->borrow_live - 1U);
+
+    uint32_t n_occ = 0U;
+    for (uint32_t s = new_n; s < old_n; ++s) {
+        int32_t ei = x->owner[s];
+        if (ei >= 0) {
+            if (c->ents[ei].pinned) return -2;
+            n_occ++;
+        }
+    }
+    if (n_occ > 0U && (!out_xfers || n_occ > max_xfers)) return -3;
+
+    uint32_t n_evict_need = (c->ent_free_n[p] < k) ? (k - c->ent_free_n[p]) : 0U;
+    if (out_evicted_keys && n_evict_need > max_evicted) return -3;
+    if (n_evict_need > 0U) {
+        uint32_t unpinned = 0U;
+        for (int kt = 0; kt < SC_TIER_COUNT; ++kt) {
+            const tp_t *tk = &c->tp[kt][p];
+            for (uint32_t s = 0U; s < tk->n; ++s) {
+                int32_t ei = tk->owner[s];
+                if (ei >= 0 && !c->ents[ei].pinned) unpinned++;
+            }
+        }
+        if (unpinned < n_evict_need) return -2;
+    }
+
+    /* Step A: remove any free slots inside [new_n, old_n) */
+    uint32_t keep = 0U;
+    for (uint32_t i = 0U; i < x->free_n; ++i) {
+        if (x->free[i] < new_n) x->free[keep++] = x->free[i];
+    }
+    x->free_n = keep;
+
+    /* Step B: evict cold victims via pool policy until ent_free_n[p] >= k */
+    uint32_t n_ev = 0U;
+    while (c->ent_free_n[p] < k) {
+        int32_t vi = s3_evict_policy(c, p);
+        if (vi < 0) return -2;
+        ent_t   *ve   = &c->ents[vi];
+        uint32_t vt   = ve->tier;
+        uint32_t vs   = ve->slot;
+        uint32_t ev_l = ve->key >> 8;
+        uint32_t ev_e = ve->key & 0xFFU;
+        c->tp[vt][p].owner[vs] = -1;
+        c->lookup[ev_l][ev_e]  = -1;
+        if (c->layer_res[ev_l] > 0U) c->layer_res[ev_l]--;
+        c->ent_free[p][c->ent_free_n[p]++] = (uint32_t)vi;
+        c->st.evictions++;
+        if (out_evicted_keys && n_ev < max_evicted) out_evicted_keys[n_ev] = (uint16_t)ve->key;
+        n_ev++;
+        if (!(vt == (uint32_t)t && vs >= new_n)) {
+            c->tp[vt][p].free[c->tp[vt][p].free_n++] = vs;
+        }
+    }
+
+    /* Step C: relocate remaining residents of [new_n, old_n) preferring same tier, then T1A->T1B->T2 */
+    uint32_t n_xf = 0U;
+    for (uint32_t s = new_n; s < old_n; ++s) {
+        int32_t ei = x->owner[s];
+        if (ei < 0) continue;
+        int dt = -1;
+        if (x->free_n > 0U) {
+            dt = (int)t;
+        } else {
+            for (int cand = 0; cand < SC_TIER_COUNT; ++cand) {
+                if (c->tp[cand][p].free_n > 0U) { dt = cand; break; }
+            }
+        }
+        if (dt < 0) return -2;
+        uint32_t d = c->tp[dt][p].free[--c->tp[dt][p].free_n];
+        ent_t   *e = &c->ents[ei];
+        sc_cache_xfer_t *xf = &out_xfers[n_xf++];
+        memset(xf, 0, sizeof(*xf));
+        xf->kind      = SC_XFER_DEMOTE;
+        xf->layer     = (uint8_t)(e->key >> 8);
+        xf->expert_id = (uint8_t)(e->key & 0xFFU);
+        xf->nbytes    = x->slot_bytes;
+        xf->src       = slot_desc(c, (uint32_t)t, p, s, e);
+        xf->dst       = slot_desc(c, (uint32_t)dt, p, d, e);
+        x->owner[s]   = -1;
+        c->tp[dt][p].owner[d] = ei;
+        e->tier = (uint8_t)dt;
+        e->slot = d;
+        if (dt > (int)t) c->st.tier_demotions++;
+    }
+
+    /* Step D: hold k entry IDs in private LIFO stack & shrink tier/pool accounting */
+    for (uint32_t i = 0U; i < k; ++i) {
+        x->borrow_ents[x->borrow_held_n++] = c->ent_free[p][--c->ent_free_n[p]];
+    }
+    x->n = new_n;
+    if (x->hand >= x->n) x->hand = 0U;
+    x->borrow_live--;
+    x->bda[sid]  = 0ULL;
+    x->host[sid] = NULL;
+    c->sz.slots[t][p]   -= k;
+    c->sz.pool_slots[p] -= k;
+    c->sz.total_slots   -= k;
+    c->sz.tier_mib[t]    = slots_mib_sz(c->sz.slots, c->sz.pool_slot_bytes, (int)t);
+    c->sz.total_cache_mib = slots_mib_sz(c->sz.slots, c->sz.pool_slot_bytes, -1);
+
+    if (out_n_xfers) *out_n_xfers = n_xf;
+    if (out_n_evicted) *out_n_evicted = n_ev;
+    *out_slab_id = sid;
+    *out_slots_reclaimed = k;
+    return 0;
+}
+
+int sc_cache_return_last_slab(
+    sc_cache_t  *c,
+    sc_tier_t    t,
+    sc_pool_id_t p,
+    uint16_t     slab_id,
+    uint64_t     gpu_bda_base,
+    void        *host_ptr_base
+) {
+    if (!c || t >= SC_TIER_COUNT || p >= SC_POOL_COUNT) return -1;
+    tp_t *x = &c->tp[t][p];
+    if (x->host_owned || x->borrow_live >= x->borrow_init || x->borrow_sps == 0U) return -1;
+    if (slab_id != (uint16_t)(x->base_slabs + x->borrow_live) || x->bda[slab_id] != 0ULL) return -1;
+    if (x->borrow_held_n < x->borrow_sps) return -1;
+
+    uint32_t k     = x->borrow_sps;
+    uint32_t old_n = x->n;
+    uint32_t new_n = old_n + k;
+    x->bda[slab_id]  = gpu_bda_base;
+    x->host[slab_id] = (uint8_t *)host_ptr_base;
+    for (uint32_t s = old_n; s < new_n; ++s) {
+        x->owner[s] = -1;
+        x->free[x->free_n++] = s;
+    }
+    x->n = new_n;
+    x->borrow_live++;
+    for (uint32_t i = 0U; i < k; ++i) {
+        c->ent_free[p][c->ent_free_n[p]++] = x->borrow_ents[--x->borrow_held_n];
+    }
+    c->sz.slots[t][p]   += k;
+    c->sz.pool_slots[p] += k;
+    c->sz.total_slots   += k;
+    c->sz.tier_mib[t]    = slots_mib_sz(c->sz.slots, c->sz.pool_slot_bytes, (int)t);
+    c->sz.total_cache_mib = slots_mib_sz(c->sz.slots, c->sz.pool_slot_bytes, -1);
+    return 0;
 }
 
 int sc_cache_attach_slab(sc_cache_t *c, sc_tier_t t, sc_pool_id_t p, uint16_t slab, uint64_t bda, void *host) {
@@ -371,8 +586,16 @@ int sc_cache_attach_slab(sc_cache_t *c, sc_tier_t t, sc_pool_id_t p, uint16_t sl
 
 static sc_cache_slot_t slot_desc(const sc_cache_t *c, uint32_t t, uint32_t p, uint32_t s, const ent_t *e) {
     const tp_t *x = &c->tp[t][p];
-    uint32_t sl = s / x->sps;
-    uint64_t off = (uint64_t)(s % x->sps) * x->slot_bytes;
+    uint32_t sl;
+    uint64_t off;
+    if (x->borrow_sps == 0U || s < x->base_n) {
+        sl  = s / x->sps;
+        off = (uint64_t)(s % x->sps) * x->slot_bytes;
+    } else {
+        uint32_t rs = s - x->base_n;
+        sl  = x->base_slabs + rs / x->borrow_sps;
+        off = (uint64_t)(rs % x->borrow_sps) * x->slot_bytes;
+    }
     sc_cache_slot_t o;
     memset(&o, 0, sizeof(o));
     o.tier = (sc_tier_t)t;

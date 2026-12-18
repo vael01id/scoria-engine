@@ -9,10 +9,14 @@
  */
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf {
+    uint64_t d[];
+};
+
 layout(push_constant) uniform Push {
     uint64_t k_src_bda; /* F32 [M, n_hkv, hdim] */
     uint64_t v_src_bda; /* F32 [M, n_hkv, hdim] */
-    uint64_t k_dst_bda; /* F16 or KvHeadQ8SoA [max_ctx, n_hkv, hdim] */
+    uint64_t k_dst_bda; /* U64 chunk table -> F16/KvHeadQ8SoA [4096, n_hkv, hdim] */
     uint64_t v_dst_bda;
     uint     hdim;      /* 256 */
     uint     n_hkv;     /* 2 */
@@ -35,13 +39,15 @@ void main() {
     uint kh = mh % pc.n_hkv;
 
     uint64_t src_bda = (is_v == 0u) ? pc.k_src_bda : pc.v_src_bda;
-    uint64_t dst_bda = (is_v == 0u) ? pc.k_dst_bda : pc.v_dst_bda;
+    uint64_t tbl_bda = (is_v == 0u) ? pc.k_dst_bda : pc.v_dst_bda;
 
     F32Buf SRC = F32Buf(src_bda);
     uint src_idx = mh * pc.hdim + blk * 32u + tid;
     float v = SRC.d[src_idx];
 
-    uint dst_row = (pc.pos + m) * pc.n_hkv + kh;
+    uint     tok     = pc.pos + m;
+    uint64_t dst_bda = U64Buf(tbl_bda).d[tok >> 12u];
+    uint     dst_row = (tok & 4095u) * pc.n_hkv + kh;
 
     if (pc.kv_f16 != 0u) {
         F16Buf DST = F16Buf(dst_bda);

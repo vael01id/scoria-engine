@@ -85,13 +85,14 @@ void main() {
         U32Buf PIDS = U32Buf(pc.d_bda);
         I32Buf PPOS = I32Buf(pc.e_bda);
 
+        const uint IDX_RAW_RING_MASK = 1023u;
         uint pool_id = (pc.d_bda != 0ul) ? PIDS.d[idx] : idx;
         uint c0 = pool_id * 4u;
         float avg = 0.25 * (
-            KRAW.d[(c0 + 0u) * 128u + tid] +
-            KRAW.d[(c0 + 1u) * 128u + tid] +
-            KRAW.d[(c0 + 2u) * 128u + tid] +
-            KRAW.d[(c0 + 3u) * 128u + tid]
+            KRAW.d[((c0 + 0u) & IDX_RAW_RING_MASK) * 128u + tid] +
+            KRAW.d[((c0 + 1u) & IDX_RAW_RING_MASK) * 128u + tid] +
+            KRAW.d[((c0 + 2u) & IDX_RAW_RING_MASK) * 128u + tid] +
+            KRAW.d[((c0 + 3u) & IDX_RAW_RING_MASK) * 128u + tid]
         );
         float ss      = wg_sum_128(avg * avg);
         float inv_rms = inversesqrt(ss / 128.0 + pc.eps);

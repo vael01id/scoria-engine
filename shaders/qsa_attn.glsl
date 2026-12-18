@@ -47,16 +47,20 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) buffer KvHeadQ8SoA
     KvHeadQ8SoA h[];
 };
 
-void load_kv8_f16(uint64_t cache_bda, uint cell, uint kv_h, uint lane, out vec4 lo, out vec4 hi) {
-    U32Vec4Buf B4 = U32Vec4Buf(cache_bda);
-    uvec4 pk = B4.d[(cell * pc.n_heads_kv + kv_h) * 32u + lane];
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf {
+    uint64_t d[];
+};
+
+void load_kv8_f16(uint64_t tbl_bda, uint cell, uint kv_h, uint lane, out vec4 lo, out vec4 hi) {
+    U32Vec4Buf B4 = U32Vec4Buf(U64Buf(tbl_bda).d[cell >> 12u]);
+    uvec4 pk = B4.d[((cell & 4095u) * pc.n_heads_kv + kv_h) * 32u + lane];
     lo = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
     hi = vec4(unpackHalf2x16(pk.z), unpackHalf2x16(pk.w));
 }
 
-void load_kv8_q8_raw(uint64_t cache_bda, uint cell, uint kv_h, uint lane, out uvec2 pk, out float d) {
-    KvHeadQ8SoABuf H = KvHeadQ8SoABuf(cache_bda);
-    uint idx = cell * pc.n_heads_kv + kv_h;
+void load_kv8_q8_raw(uint64_t tbl_bda, uint cell, uint kv_h, uint lane, out uvec2 pk, out float d) {
+    KvHeadQ8SoABuf H = KvHeadQ8SoABuf(U64Buf(tbl_bda).d[cell >> 12u]);
+    uint idx = (cell & 4095u) * pc.n_heads_kv + kv_h;
     d  = float(H.h[idx].d[lane >> 2u]);
     pk = H.h[idx].qs[lane];
 }

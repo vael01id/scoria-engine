@@ -1415,6 +1415,78 @@ static int run_self_test(bool validate) {
     }
 #endif
 
+    /* P8-2: Verify idx_raw 1024-tok ring wrap + borrowable KV chunks (8k -> 12k -> 16k) vs upfront KV */
+    {
+        const uint32_t TEST_CTX   = 16384U;
+        const uint32_t PROBE_POS[4] = { 1028U, 4100U, 8196U, 12292U };
+        int32_t *seq = (int32_t *)malloc((size_t)12300U * sizeof(int32_t));
+        float (*ref_lg)[SYNTH_VOCAB] = (float (*)[SYNTH_VOCAB])calloc(4U, sizeof(*ref_lg));
+        float (*got_lg)[SYNTH_VOCAB] = (float (*)[SYNTH_VOCAB])calloc(4U, sizeof(*got_lg));
+        float *tmp_lg = (float *)calloc(SYNTH_VOCAB, sizeof(float));
+        CHECK(seq && ref_lg && got_lg && tmp_lg, "P8-2 alloc");
+        for (uint32_t i = 0U; i < 12300U; ++i) seq[i] = (int32_t)(1U + ((i * 37U + 13U) % (SYNTH_VOCAB - 2U)));
+
+        sc_engine_config_t cb = sc_engine_default_config();
+        cb.shard1_path       = s1_path;
+        cb.shard2_path       = s2_path;
+        cb.max_ctx           = TEST_CTX;
+        cb.kv_f16            = false;
+        cb.enable_validation = validate;
+        cb.max_cache_mib     = 256.0; /* borrowable KV enabled: 8k init + 2 borrowed chunks -> 16k */
+
+        sc_engine_config_t cu = cb;
+        cu.max_cache_mib     = 128.0; /* tiny_kv_test: upfront all 4 KV chunks (0 borrows) */
+
+        sc_engine_t *eb = NULL, *eu = NULL;
+        CHECK(sc_engine_create(&eb, &cb, err, sizeof(err)) == 0, "P8-2 borrow engine: %s", err);
+        CHECK(sc_engine_create(&eu, &cu, err, sizeof(err)) == 0, "P8-2 upfront engine: %s", err);
+
+        for (int pass = 0; pass < 3; ++pass) {
+            sc_engine_t *e = (pass == 0) ? eu : eb;
+            float (*dst)[SYNTH_VOCAB] = (pass == 0) ? ref_lg : got_lg;
+            if (pass == 2) sc_engine_reset_state(eb); /* return borrowed chunks & re-grow */
+            uint32_t cur = 0U;
+            for (int p = 0; p < 4; ++p) {
+                uint32_t target = PROBE_POS[p];
+                /* On pass 0 use P=512 chunks; on pass 1/2 split awkwardly across 1024 to force ring wrap mid-dispatch */
+                while (cur < target) {
+                    uint32_t rem = target - cur;
+                    uint32_t step = (pass == 0) ? (rem > 512U ? 512U : rem)
+                                                : ((cur < 1000U && cur + 512U > 1000U) ? (1000U - cur)
+                                                  : (cur == 1000U ? 64U : (rem > 512U ? 512U : rem)));
+                    if (step > rem) step = rem;
+                    if (cur + step == target && step > 1U) {
+                        CHECK(sc_engine_prefill(e, seq + cur, step - 1U, NULL, NULL) == 0, "P8-2 pf pass=%d", pass);
+                        cur += step - 1U;
+                    } else if (cur + step == target) {
+                        CHECK(sc_engine_forward(e, seq + cur, 1U, dst[p], NULL) == 0, "P8-2 probe pass=%d p=%d", pass, p);
+                        cur += 1U;
+                    } else {
+                        CHECK(sc_engine_prefill(e, seq + cur, step, NULL, NULL) == 0, "P8-2 pf2 pass=%d", pass);
+                        cur += step;
+                    }
+                }
+            }
+            if (pass >= 1) {
+                for (int p = 0; p < 4; ++p) {
+                    float d = max_abs_err(ref_lg[p], got_lg[p], SYNTH_VOCAB);
+                    CHECK(d < 1e-4f, "P8-2 pass=%d pos=%u diff=%.6e (>=1e-4)", pass, PROBE_POS[p], d);
+                }
+            }
+        }
+        sc_engine_telemetry_t tb, tu;
+        sc_engine_get_telemetry(eb, &tb);
+        sc_engine_get_telemetry(eu, &tu);
+        CHECK(tb.vk_validation_errors == 0U && tb.vk_validation_warnings == 0U,
+              "P8-2 borrow vk_val=%u/%u", tb.vk_validation_errors, tb.vk_validation_warnings);
+        CHECK(tu.vk_validation_errors == 0U && tu.vk_validation_warnings == 0U,
+              "P8-2 upfront vk_val=%u/%u", tu.vk_validation_errors, tu.vk_validation_warnings);
+        printf("PASS [P8-2]: idx_raw ring wrap (1024) + borrowable KV (8k->12k->16k) + reset/re-grow exact (val=0/0)\n");
+        sc_engine_destroy(eb);
+        sc_engine_destroy(eu);
+        free(seq); free(ref_lg); free(got_lg); free(tmp_lg);
+    }
+
     printf("=== ALL test_vk_vs_cpu --self-test PASSED ===\n");
     ret = 0;
 

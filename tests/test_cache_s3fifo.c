@@ -539,6 +539,152 @@ static void test_p7_session_affinity(void) {
     sc_cache_destroy(c);
 }
 
+static void check_cache_invariants(sc_cache_t *c, uint32_t expected_total_slots, const char *label) {
+    sc_cache_sizing_t sz;
+    sc_cache_get_sizing(c, &sz);
+    CHECK(sz.total_slots == expected_total_slots, "%s total_slots=%u exp=%u",
+          label, sz.total_slots, expected_total_slots);
+    uint32_t gpu_hits = 0U;
+    for (uint32_t L = 0U; L < SC_N_LAYERS; ++L) {
+        for (uint32_t e = 0U; e < SC_N_EXPERTS; ++e) {
+            if (sc_cache_is_gpu_hit(c, L, e, NULL)) gpu_hits++;
+        }
+    }
+    CHECK(gpu_hits <= sz.slots[SC_TIER_1A][SC_POOL_A] + sz.slots[SC_TIER_1B][SC_POOL_A] +
+                      sz.slots[SC_TIER_1A][SC_POOL_B] + sz.slots[SC_TIER_1B][SC_POOL_B] +
+                      sz.slots[SC_TIER_1A][SC_POOL_C] + sz.slots[SC_TIER_1B][SC_POOL_C],
+          "%s gpu_hits=%u exceeds GPU slots", label, gpu_hits);
+}
+
+static void test_p8_borrowable_slabs(void) {
+    printf("[P8-2B borrowable tail slabs reclaim/return]\n");
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 200U; /* 44 base + 6*26=156 borrowable */
+    cfg.explicit_slots[SC_TIER_1B][SC_POOL_A] = 32U;
+    cfg.explicit_slots[SC_TIER_2][SC_POOL_A]  = 32U;
+    cfg.borrow_slabs[SC_TIER_1A][SC_POOL_A]      = 6U;
+    cfg.borrow_slab_slots[SC_TIER_1A][SC_POOL_A] = 26U;
+    cfg.prefer_free_slot_on_evict = true;
+    cfg.alloc_tier2_host_ram      = true;
+    cfg.eviction_policy           = SC_CACHE_POLICY_LEAST_STALE;
+
+    sc_cache_t *c = NULL;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P8-2B cache");
+    if (!c) return;
+
+    sc_slab_layout_t lay;
+    sc_cache_get_slab_layout(c, SC_TIER_1A, SC_POOL_A, &lay);
+    CHECK(lay.slab_count == 7U, "slab_count=%u exp=7 (1 base + 6 borrow)", lay.slab_count);
+    CHECK(lay.slab_slots[0] == 44U, "base slab slots=%u exp=44", lay.slab_slots[0]);
+    for (uint32_t s = 0U; s < lay.slab_count; ++s) {
+        CHECK(sc_cache_attach_slab(c, SC_TIER_1A, SC_POOL_A, (uint16_t)s,
+                                   0x100000000ULL + (uint64_t)s * 0x10000000ULL, NULL) == 0,
+              "attach T1A slab %u", s);
+    }
+    sc_slab_layout_t l1b;
+    sc_cache_get_slab_layout(c, SC_TIER_1B, SC_POOL_A, &l1b);
+    for (uint32_t s = 0U; s < l1b.slab_count; ++s) {
+        CHECK(sc_cache_attach_slab(c, SC_TIER_1B, SC_POOL_A, (uint16_t)s,
+                                   0x200000000ULL + (uint64_t)s * 0x10000000ULL, NULL) == 0,
+              "attach T1B slab %u", s);
+    }
+
+    CHECK(sc_cache_borrow_slabs_avail(c, SC_TIER_1A, SC_POOL_A) == 6U, "avail=6");
+    const uint32_t orig_total = 264U;
+
+    for (int round = 0; round < 3; ++round) {
+        /* Fill pool completely so reclaim MUST evict cold entries & relocate hot residents */
+        for (uint32_t i = 0U; i < 280U; ++i) {
+            uint32_t L = 3U + (i % 8U);
+            uint32_t e = (uint32_t)((round * 37U + i) & 255U);
+            sc_cache_tick(c);
+            if (!sc_cache_lookup(c, L, e, NULL)) {
+                CHECK(sc_cache_insert(c, L, e, NULL) == 0, "fill insert r=%d i=%u", round, i);
+            }
+            if ((i & 3U) == 0U) (void)sc_cache_lookup(c, L, e, NULL);
+        }
+
+        /* Pinned resident in tail slab MUST reject reclaim cleanly without state mutation */
+        uint32_t pin_l = 0U, pin_e = 0U;
+        bool found_pin = false;
+        for (uint32_t L = 3U; L <= 10U && !found_pin; ++L) {
+            for (uint32_t e = 0U; e < 256U; ++e) {
+                sc_cache_slot_t sl;
+                if (sc_cache_is_gpu_hit(c, L, e, &sl) && sl.tier == SC_TIER_1A && sl.slab_id == 6U) {
+                    pin_l = L; pin_e = e; found_pin = true; break;
+                }
+            }
+        }
+        if (found_pin) {
+            sc_cache_xfer_t px[26];
+            uint16_t pe[26];
+            uint32_t nx = 0U, ne = 0U, rec = 0U;
+            uint16_t sid = 0U;
+            CHECK(sc_cache_pin(c, pin_l, pin_e) == 0, "pin tail");
+            CHECK(sc_cache_reclaim_last_slab(c, SC_TIER_1A, SC_POOL_A, px, 26U, &nx, pe, 26U, &ne, &sid, &rec) == -2,
+                  "pinned tail must block reclaim");
+            CHECK(sc_cache_borrow_slabs_avail(c, SC_TIER_1A, SC_POOL_A) == 6U, "avail unchanged after blocked reclaim");
+            CHECK(sc_cache_unpin(c, pin_l, pin_e) == 0, "unpin tail");
+        }
+
+        uint16_t reclaimed_ids[6];
+        for (uint32_t b = 0U; b < 6U; ++b) {
+            sc_cache_xfer_t xfers[26];
+            uint16_t ev_keys[26];
+            uint32_t n_xf = 0U, n_ev = 0U, rec = 0U;
+            uint16_t sid = 0xFFFFU;
+            CHECK(sc_cache_reclaim_last_slab(c, SC_TIER_1A, SC_POOL_A,
+                                             xfers, 26U, &n_xf,
+                                             ev_keys, 26U, &n_ev,
+                                             &sid, &rec) == 0,
+                  "reclaim r=%d b=%u", round, b);
+            CHECK(rec == 26U && sid == (uint16_t)(6U - b), "reclaim sid=%u rec=%u", (unsigned)sid, rec);
+            reclaimed_ids[b] = sid;
+            for (uint32_t i = 0U; i < n_xf; ++i) {
+                CHECK(xfers[i].src.tier == SC_TIER_1A && xfers[i].src.slab_id == sid, "xfer src mismatch");
+                CHECK(!(xfers[i].dst.tier == SC_TIER_1A && xfers[i].dst.slab_id >= sid), "xfer dst inside reclaimed slab");
+                if (xfers[i].dst.tier == SC_TIER_2) CHECK(xfers[i].dst.host_ptr != NULL, "T2 dst host_ptr NULL");
+                else CHECK(xfers[i].dst.gpu_bda != 0ULL, "GPU dst bda 0");
+            }
+            for (uint32_t i = 0U; i < n_ev; ++i) {
+                uint32_t el = ev_keys[i] >> 8, ee = ev_keys[i] & 0xFFU;
+                CHECK(!sc_cache_is_gpu_hit(c, el, ee, NULL), "evicted key still in GPU cache");
+            }
+            /* Interleave inserts while slabs are lent out to stress borrow_ents LIFO isolation */
+            for (uint32_t j = 0U; j < 20U; ++j) {
+                uint32_t L = 3U + ((b + j) % 8U);
+                uint32_t e = (uint32_t)((round * 53U + b * 29U + j) & 255U);
+                if (!sc_cache_lookup(c, L, e, NULL)) {
+                    CHECK(sc_cache_insert(c, L, e, NULL) == 0, "mid-reclaim insert");
+                }
+            }
+            check_cache_invariants(c, orig_total - (b + 1U) * 26U, "post-reclaim");
+        }
+        CHECK(sc_cache_borrow_slabs_avail(c, SC_TIER_1A, SC_POOL_A) == 0U, "avail=0 after 6 reclaims");
+        /* 7th reclaim must fail cleanly */
+        {
+            sc_cache_xfer_t xfers[26];
+            uint32_t n_xf = 0U, rec = 0U;
+            uint16_t sid = 0U;
+            CHECK(sc_cache_reclaim_last_slab(c, SC_TIER_1A, SC_POOL_A, xfers, 26U, &n_xf, NULL, 0U, NULL, &sid, &rec) == -1,
+                  "7th reclaim must fail");
+        }
+
+        /* Return all 6 slabs LIFO */
+        for (int b = 5; b >= 0; --b) {
+            uint16_t sid = reclaimed_ids[b];
+            CHECK(sc_cache_return_last_slab(c, SC_TIER_1A, SC_POOL_A, sid,
+                                            0x100000000ULL + (uint64_t)sid * 0x10000000ULL, NULL) == 0,
+                  "return r=%d sid=%u", round, (unsigned)sid);
+        }
+        CHECK(sc_cache_borrow_slabs_avail(c, SC_TIER_1A, SC_POOL_A) == 6U, "avail=6 after return");
+        check_cache_invariants(c, orig_total, "post-return");
+    }
+
+    sc_cache_destroy(c);
+}
+
 int main(void) {
     test_sizing();
     test_lookup_full();
@@ -549,6 +695,7 @@ int main(void) {
     test_p7_least_stale_skewed_trace();
     test_p7_prefill_mode_bypass();
     test_p7_session_affinity();
+    test_p8_borrowable_slabs();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

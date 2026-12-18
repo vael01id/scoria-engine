@@ -34,6 +34,12 @@
 #define SC_PREFILL_MAX_P        512U
 #define SC_MAX_RES_SLABS        6U
 #define SC_MAX_KV_SLABS         4U
+#define SC_IDX_RAW_RING         1024U
+#define SC_IDX_RAW_RING_MASK    (SC_IDX_RAW_RING - 1U)
+#define SC_KV_CHUNK_TOK         4096U
+#define SC_KV_CHUNK_SHIFT       12U
+#define SC_KV_MAX_CHUNKS        16U
+#define SC_KV_INIT_CHUNKS       2U
 #define SC_RES_SLAB_LIMIT       (1300ULL * 1024ULL * 1024ULL) /* <= 1.27 GiB (< 1.75 GiB) */
 #define SC_STAGING_SLOT_BYTES   (4ULL * 1024ULL * 1024ULL)    /* 4 MiB per IoRing slot */
 #define SC_STAGING_SLOTS        38U                           /* 152 MiB zero-copy ring (<= 128 IoRing reg bufs) */
@@ -533,6 +539,8 @@ typedef struct {
     VkBuffer        buf;
     uint64_t        k_off, v_off, idx_raw_off, idx_pool_off;
     VkDeviceAddress k_bda, v_bda, idx_raw_bda, idx_pool_bda;
+    VkDeviceAddress k_tbl_bda, v_tbl_bda;
+    uint64_t       *k_tbl_ptr, *v_tbl_ptr;
     uint32_t        kv_head_bytes;
 } sc_gpu_qsa_t;
 
@@ -733,6 +741,16 @@ struct sc_engine {
     uint32_t           n_res_slabs;
     sc_vk_slab_t       kv_slabs[SC_MAX_KV_SLABS];
     uint32_t           n_kv_slabs;
+    uint32_t           kv_init_chunks;
+    uint32_t           n_kv_chunks;
+    uint32_t           kv_alloc_chunks;
+    uint32_t           kv_alloc_ctx;
+    uint32_t           kv_borrow_sps;
+    uint64_t           kv_chunk_layer_bytes;
+    uint64_t           kv_chunk_bytes;
+    uint8_t            kv_chunk_borrowed[SC_KV_MAX_CHUNKS];
+    uint16_t           kv_chunk_slab_id[SC_KV_MAX_CHUNKS];
+    sc_vk_slab_t       kv_extra_slabs[SC_KV_MAX_CHUNKS];
     sc_vk_slab_t       state_slab;     /* heap[0]: DeltaNet ssm + conv + PLE conv_hist */
     sc_vk_slab_t       ckpt_slab;      /* GPU checkpoint ring for zero-replay MTP rollback */
     uint64_t           state_ssm_bytes;
@@ -1887,6 +1905,34 @@ static void cmd_matvec(
     float               scale
 ) {
     cmd_matvec_rows(eng, cmd, mat, 0U, mat->ne1, x_f32, x_q8, y_f32, M, accum, scale);
+}
+
+static void emit_idx_k_proj_ring(
+    const sc_engine_t  *eng,
+    VkCommandBuffer     cmd,
+    const sc_gpu_mat_t *mat,
+    VkDeviceAddress     x_f32,
+    VkDeviceAddress     x_q8,
+    VkDeviceAddress     idx_raw_bda,
+    uint32_t            key_len,
+    uint32_t            pos,
+    uint32_t            M
+) {
+    const uint64_t row_b = (uint64_t)key_len * 4ULL;
+    const uint32_t off   = pos & SC_IDX_RAW_RING_MASK;
+    if (off + M <= SC_IDX_RAW_RING) {
+        cmd_matvec(eng, cmd, mat, x_f32, x_q8, idx_raw_bda + (uint64_t)off * row_b, M, 0U, 1.0f);
+        return;
+    }
+    const uint32_t n0 = SC_IDX_RAW_RING - off;
+    const uint32_t n1 = M - n0;
+    const uint64_t xf_step = (uint64_t)mat->ne0 * 4ULL;
+    const uint64_t xq_step = (uint64_t)(mat->ne0 >> 5U) * 36ULL;
+    cmd_matvec(eng, cmd, mat, x_f32, x_q8, idx_raw_bda + (uint64_t)off * row_b, n0, 0U, 1.0f);
+    cmd_matvec(eng, cmd, mat,
+               x_f32 ? (x_f32 + (uint64_t)n0 * xf_step) : 0ULL,
+               x_q8  ? (x_q8  + (uint64_t)n0 * xq_step) : 0ULL,
+               idx_raw_bda, n1, 0U, 1.0f);
 }
 
 static void cmd_argmax_stage2_vals(
@@ -3667,10 +3713,27 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         }
     }
 
-    /* 2. Allocate KV Cache + QSA Indexer in heap[0] (partitioned <= 1.3 GiB slabs) */
+    /* 2. Allocate initial KV Cache chunks + ring-buffer idx_raw in heap[0] (chunked 4096-tok slabs) */
     uint32_t kv_hb = (uint32_t)sc_quant_row_bytes(eng->cfg.kv_f16 ? SC_TYPE_F16 : SC_TYPE_Q8_0, hp->key_length);
-    uint64_t kv_one_layer = (uint64_t)eng->max_ctx * hp->n_heads_kv * kv_hb;
-    uint64_t idx_raw_one  = (uint64_t)eng->max_ctx * hp->idx_key_length * 4ULL;
+    uint32_t n_chunks = (eng->max_ctx + SC_KV_CHUNK_TOK - 1U) / SC_KV_CHUNK_TOK;
+    if (n_chunks == 0U) n_chunks = 1U;
+    if (n_chunks > SC_KV_MAX_CHUNKS) {
+        set_err(err_buf, err_cap, "KV cache chunks %u exceed SC_KV_MAX_CHUNKS for ctx=%u", n_chunks, eng->max_ctx);
+        return -1;
+    }
+    bool tiny_kv_test = (eng->cfg.max_cache_mib >= 48.0 && eng->cfg.max_cache_mib <= 128.0);
+    eng->n_kv_chunks    = n_chunks;
+    eng->kv_init_chunks = (n_chunks > SC_KV_INIT_CHUNKS && !tiny_kv_test) ? SC_KV_INIT_CHUNKS : n_chunks;
+    uint32_t chunk_tok  = (n_chunks == 1U) ? eng->max_ctx : SC_KV_CHUNK_TOK;
+    eng->kv_chunk_layer_bytes = ((uint64_t)chunk_tok * hp->n_heads_kv * kv_hb + 63ULL) & ~63ULL;
+    eng->kv_chunk_bytes       = ((uint64_t)eng->n_qsa * 2ULL * eng->kv_chunk_layer_bytes + 4095ULL) & ~4095ULL;
+    eng->kv_alloc_chunks      = eng->kv_init_chunks;
+    eng->kv_alloc_ctx         = (n_chunks == 1U) ? eng->max_ctx : (eng->kv_init_chunks * SC_KV_CHUNK_TOK);
+    memset(eng->kv_chunk_borrowed, 0, sizeof(eng->kv_chunk_borrowed));
+    memset(eng->kv_chunk_slab_id, 0, sizeof(eng->kv_chunk_slab_id));
+
+    uint64_t kv_one_layer = (uint64_t)eng->kv_init_chunks * eng->kv_chunk_layer_bytes;
+    uint64_t idx_raw_one  = (uint64_t)SC_IDX_RAW_RING * hp->idx_key_length * 4ULL;
     uint64_t idx_pool_one = (uint64_t)((eng->max_ctx + 3U) / 4U) * hp->idx_key_length * 2ULL;
     uint64_t qsa_layer_bytes = ((kv_one_layer + 63ULL) & ~63ULL) * 2ULL
                              + ((idx_raw_one + 63ULL) & ~63ULL)
@@ -3859,6 +3922,21 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     eng->bar_pf_ctrl_ptr = (uint8_t *)p_tmp;
     sc_vk_slab_suballoc(&eng->bar_slab, 65536ULL, 64, &eng->bar_kv_off, &eng->bar_kv_bda, &p_tmp);
     eng->bar_kv_ptr = (uint8_t *)p_tmp;
+    if (eng->bar_kv_ptr) {
+        memset(eng->bar_kv_ptr, 0, 65536U);
+        for (uint32_t j = 0U; j < eng->n_qsa; ++j) {
+            sc_gpu_qsa_t *q = &eng->qsa[j];
+            uint64_t off = (uint64_t)j * 256ULL;
+            q->k_tbl_bda = eng->bar_kv_bda + off;
+            q->k_tbl_ptr = (uint64_t *)(eng->bar_kv_ptr + off);
+            q->v_tbl_bda = eng->bar_kv_bda + off + 128ULL;
+            q->v_tbl_ptr = (uint64_t *)(eng->bar_kv_ptr + off + 128ULL);
+            for (uint32_t c = 0U; c < eng->kv_init_chunks; ++c) {
+                q->k_tbl_ptr[c] = q->k_bda + (uint64_t)c * eng->kv_chunk_layer_bytes;
+                q->v_tbl_ptr[c] = q->v_bda + (uint64_t)c * eng->kv_chunk_layer_bytes;
+            }
+        }
+    }
     sc_vk_slab_suballoc(&eng->bar_slab, 65536ULL, 64, &eng->bar_ctrl_off, &eng->bar_ctrl_bda, &p_tmp);
     eng->bar_ctrl_ptr = (uint8_t *)p_tmp;
     sc_vk_slab_suballoc(&eng->bar_slab, 65536ULL, 64, &eng->bar_shexp_h_off, &eng->bar_shexp_h_bda, &p_tmp);
@@ -4114,6 +4192,15 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         ccfg.eviction_policy      = eng->cfg.cache_policy;
         ccfg.session_affinity     = eng->cfg.session_affinity;
 
+        uint32_t want_borrow = (eng->n_kv_chunks > eng->kv_init_chunks) ? (eng->n_kv_chunks - eng->kv_init_chunks) : 0U;
+        uint32_t slot_a = sc_cache_pool_slot_bytes(SC_POOL_A);
+        uint32_t borrow_sps = slot_a ? (uint32_t)((eng->kv_chunk_bytes + slot_a - 1ULL) / slot_a) : 0U;
+        if (want_borrow > 0U && borrow_sps > 0U && !tiny_test_cap) {
+            ccfg.borrow_slabs[SC_TIER_1A][SC_POOL_A]      = want_borrow;
+            ccfg.borrow_slab_slots[SC_TIER_1A][SC_POOL_A] = borrow_sps;
+        }
+        eng->kv_borrow_sps = borrow_sps;
+
         if (sc_cache_create(&eng->cache, &ccfg) != 0) {
             set_err(err_buf, err_cap, "sc_cache_create failed (attempt %d)", attempt);
             return -7;
@@ -4295,6 +4382,147 @@ static bool ensure_live_in_state_slab(sc_engine_t *eng) {
     return true;
 }
 
+static bool grow_kv_one_chunk(sc_engine_t *eng) {
+    if (!eng || eng->kv_alloc_chunks >= eng->n_kv_chunks) return false;
+    flush_open_cmd(eng);
+    promo_pool_wait_all(&eng->promo_pool);
+    comp_wait(eng, eng->comp_val);
+    xfer_wait(eng, eng->xfer_val);
+    markov_drain_unused(eng);
+
+    const uint32_t c = eng->kv_alloc_chunks;
+    uint64_t slab_bda = 0ULL;
+    bool borrowed = false;
+    uint16_t sid = 0U;
+    uint32_t n_xf = 0U, n_ev = 0U;
+
+    if (eng->cache && eng->kv_borrow_sps > 0U &&
+        sc_cache_borrow_slabs_avail(eng->cache, SC_TIER_1A, SC_POOL_A) > 0U) {
+        const uint32_t max_k = eng->kv_borrow_sps;
+        sc_cache_xfer_t *xfers = (sc_cache_xfer_t *)malloc((size_t)max_k * sizeof(*xfers));
+        uint16_t *ev_keys = (uint16_t *)malloc((size_t)max_k * sizeof(*ev_keys));
+        uint32_t reclaimed = 0U;
+        if (!xfers || !ev_keys) { free(xfers); free(ev_keys); return false; }
+
+        int rc = sc_cache_reclaim_last_slab(eng->cache, SC_TIER_1A, SC_POOL_A,
+                                            xfers, max_k, &n_xf,
+                                            ev_keys, max_k, &n_ev,
+                                            &sid, &reclaimed);
+        if (rc != 0) {
+            free(xfers);
+            free(ev_keys);
+            fprintf(stderr, "[scoria] WARN: reclaim_last_slab failed rc=%d at chunk %u\n", rc, c);
+            return false;
+        }
+        for (uint32_t i = 0U; i < n_ev; ++i) {
+            uint32_t el = (uint32_t)(ev_keys[i] >> 8);
+            uint32_t ee = (uint32_t)(ev_keys[i] & 0xFFU);
+            if (el < SC_N_LAYERS) {
+                eng->in_cache_q2k[el][ee] = 0U;
+                if (eng->gpu_exp_bda_ptr) eng->gpu_exp_bda_ptr[el * SC_N_EXPERTS + ee] = 0ULL;
+            }
+        }
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        uint32_t gpu_copies = 0U;
+        const sc_vk_slab_t *src_slab = &eng->t1a_slabs[SC_POOL_A][sid];
+        for (uint32_t i = 0U; i < n_xf; ++i) {
+            const sc_cache_xfer_t *xf = &xfers[i];
+            if (xf->dst.tier == SC_TIER_2) {
+                if (gpu_copies > 0U && cmd) {
+                    sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                    uint64_t sv = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                    comp_wait(eng, sv);
+                    cmd = VK_NULL_HANDLE;
+                    gpu_copies = 0U;
+                }
+                copy_buf_on_compute(eng, src_slab->buffer, xf->src.slot_offset,
+                                    eng->staging_slab.buffer,
+                                    (uint64_t)SC_STAGING_MISC_SLOT * SC_STAGING_SLOT_BYTES,
+                                    xf->nbytes);
+                if (xf->dst.host_ptr) {
+                    memcpy(xf->dst.host_ptr, staging_slot_ptr(eng, SC_STAGING_MISC_SLOT), xf->nbytes);
+                }
+            } else {
+                const sc_vk_slab_t *dst_slab = cache_slab_for(eng, xf->dst.tier, xf->dst.pool, xf->dst.slab_id);
+                if (dst_slab) {
+                    if (!cmd) cmd = comp_begin(eng);
+                    if (gpu_copies > 0U) cmd_barrier_transfer(cmd);
+                    VkBufferCopy reg = { xf->src.slot_offset, xf->dst.slot_offset, xf->nbytes };
+                    vkCmdCopyBuffer(cmd, src_slab->buffer, dst_slab->buffer, 1U, &reg);
+                    gpu_copies++;
+                }
+            }
+            if (eng->gpu_exp_bda_ptr && xf->layer < SC_N_LAYERS) {
+                uint64_t qf = eng->in_cache_q2k[xf->layer][xf->expert_id] ? 1ULL : 0ULL;
+                uint64_t val = (xf->dst.tier == SC_TIER_1A || xf->dst.tier == SC_TIER_1B)
+                             ? (xf->dst.gpu_bda | qf) : 0ULL;
+                eng->gpu_exp_bda_ptr[(uint32_t)xf->layer * SC_N_EXPERTS + xf->expert_id] = val;
+            }
+        }
+        if (gpu_copies > 0U && cmd) {
+            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            uint64_t sv = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+            comp_wait(eng, sv);
+        }
+        slab_bda = src_slab->bda;
+        borrowed = true;
+        free(xfers);
+        free(ev_keys);
+    } else {
+        if (!sc_vk_slab_alloc(&eng->vk, eng->kv_chunk_bytes, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->kv_extra_slabs[c])) {
+            return false;
+        }
+        slab_bda = eng->kv_extra_slabs[c].bda;
+    }
+
+    for (uint32_t j = 0U; j < eng->n_qsa; ++j) {
+        sc_gpu_qsa_t *q = &eng->qsa[j];
+        q->k_tbl_ptr[c] = slab_bda + (uint64_t)j * 2ULL * eng->kv_chunk_layer_bytes;
+        q->v_tbl_ptr[c] = slab_bda + ((uint64_t)j * 2ULL + 1ULL) * eng->kv_chunk_layer_bytes;
+    }
+    eng->kv_chunk_borrowed[c] = borrowed ? 1U : 0U;
+    eng->kv_chunk_slab_id[c]  = sid;
+    uint32_t old_ctx = eng->kv_alloc_ctx;
+    eng->kv_alloc_chunks++;
+    uint32_t new_ctx = eng->kv_alloc_chunks * SC_KV_CHUNK_TOK;
+    if (new_ctx > eng->max_ctx) new_ctx = eng->max_ctx;
+    eng->kv_alloc_ctx = new_ctx;
+    fprintf(stderr, "[scoria] KV chunk %u grown (%u -> %u tok, %s=%u, relocated=%u, evicted=%u)\n",
+            c, old_ctx, new_ctx, borrowed ? "borrowed_t1a_slab" : "alloc", (uint32_t)sid, n_xf, n_ev);
+    return true;
+}
+
+static bool ensure_kv_capacity(sc_engine_t *eng, uint32_t need_pos) {
+    if (!eng || need_pos > eng->max_ctx) return false;
+    while (need_pos > eng->kv_alloc_ctx) {
+        if (!grow_kv_one_chunk(eng)) return false;
+    }
+    return true;
+}
+
+static void return_borrowed_kv_chunks(sc_engine_t *eng) {
+    while (eng->kv_alloc_chunks > eng->kv_init_chunks) {
+        uint32_t c = --eng->kv_alloc_chunks;
+        for (uint32_t j = 0U; j < eng->n_qsa; ++j) {
+            if (eng->qsa[j].k_tbl_ptr) eng->qsa[j].k_tbl_ptr[c] = 0ULL;
+            if (eng->qsa[j].v_tbl_ptr) eng->qsa[j].v_tbl_ptr[c] = 0ULL;
+        }
+        if (eng->kv_chunk_borrowed[c]) {
+            uint16_t sid = eng->kv_chunk_slab_id[c];
+            int rc = sc_cache_return_last_slab(eng->cache, SC_TIER_1A, SC_POOL_A, sid,
+                                               eng->t1a_slabs[SC_POOL_A][sid].bda, NULL);
+            if (rc != 0) {
+                fprintf(stderr, "[scoria] WARN: return_last_slab failed rc=%d slab=%u\n", rc, (uint32_t)sid);
+            }
+            eng->kv_chunk_borrowed[c] = 0U;
+            eng->kv_chunk_slab_id[c]  = 0U;
+        } else if (eng->kv_extra_slabs[c].buffer != VK_NULL_HANDLE) {
+            sc_vk_slab_free(&eng->vk, &eng->kv_extra_slabs[c]);
+        }
+    }
+    eng->kv_alloc_ctx = (eng->n_kv_chunks == 1U) ? eng->max_ctx : (eng->kv_init_chunks * SC_KV_CHUNK_TOK);
+}
+
 void sc_engine_reset_state(sc_engine_t *eng) {
     if (!eng) return;
     flush_open_cmd(eng);
@@ -4302,6 +4530,8 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     comp_wait(eng, eng->comp_val);
     xfer_wait(eng, eng->xfer_val);
     markov_drain_unused(eng);
+
+    return_borrowed_kv_chunks(eng);
 
     set_live_state_slot(eng, eng->ckpt_cap);
     VkCommandBuffer cmd = comp_begin(eng);
@@ -5305,6 +5535,11 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_slab_free(&eng->vk, &eng->ckpt_slab);
     sc_vk_slab_free(&eng->vk, &eng->state_slab);
     for (uint32_t s = 0; s < eng->n_kv_slabs; ++s)  sc_vk_slab_free(&eng->vk, &eng->kv_slabs[s]);
+    for (uint32_t c = 0; c < SC_KV_MAX_CHUNKS; ++c) {
+        if (eng->kv_extra_slabs[c].buffer != VK_NULL_HANDLE) {
+            sc_vk_slab_free(&eng->vk, &eng->kv_extra_slabs[c]);
+        }
+    }
     for (uint32_t s = 0; s < eng->n_res_slabs; ++s) sc_vk_slab_free(&eng->vk, &eng->res_slabs[s]);
 
     sc_vk_ts_pool_destroy(&eng->vk, eng->ts_pool);
@@ -6362,8 +6597,8 @@ static int run_gpu_layer(
         uint32_t new_pools[4], n_new_pools = 0;
         int32_t  new_ppos[4];
         if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda) {
-            VkDeviceAddress kraw_dst = qc->idx_raw_bda + (uint64_t)pos * hp->idx_key_length * 4ULL;
-            cmd_matvec(eng, cmd, &L->idx_k_proj, eng->bda_cur, cur_q8, kraw_dst, M, 0U, 1.0f);
+            emit_idx_k_proj_ring(eng, cmd, &L->idx_k_proj, eng->bda_cur, cur_q8,
+                                 qc->idx_raw_bda, hp->idx_key_length, pos, M);
             if (n_pool_total > top_k_pools) {
                 cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, cur_q8, eng->bda_b1, M, 0U, 1.0f);
             }
@@ -6443,8 +6678,8 @@ static int run_gpu_layer(
         pc_kv_store_t pkv = {
             .k_src_bda = eng->rb_k_cur_bda,
             .v_src_bda = eng->rb_v_cur_bda,
-            .k_dst_bda = qc->k_bda,
-            .v_dst_bda = qc->v_bda,
+            .k_dst_bda = qc->k_tbl_bda,
+            .v_dst_bda = qc->v_tbl_bda,
             .hdim      = hdim,
             .n_hkv     = n_hkv,
             .pos       = pos,
@@ -6495,8 +6730,8 @@ static int run_gpu_layer(
         pc_qsa_attn_t pa = {
             .q_bda            = eng->bda_b0,
             .gate_bda         = eng->bda_b0 + (uint64_t)hdim * 4ULL,
-            .k_cache_bda      = qc->k_bda,
-            .v_cache_bda      = qc->v_bda,
+            .k_cache_bda      = qc->k_tbl_bda,
+            .v_cache_bda      = qc->v_tbl_bda,
             .sel_cells_bda    = use_sel ? eng->bda_qsa_sel_cells : 0ULL,
             .sel_counts_bda   = use_sel ? eng->bda_qsa_sel_cnts  : 0ULL,
             .out_bda          = use_split ? eng->bda_qsa_split : eng->bda_b2,
@@ -7302,6 +7537,7 @@ static int forward_chunk_gpu(
 ) {
     if (M == 0U || M > SC_MAX_BATCH_GPU) return -1;
     if (eng->pos + M > eng->max_ctx) return -2;
+    if (!ensure_kv_capacity(eng, eng->pos + M)) return -2;
     eng->pending_ffn_combine = false;
 
     const sc_hparams_t *hp = &eng->hp;
@@ -7959,6 +8195,7 @@ static int forward_prefill_chunk_gpu(
 ) {
     if (P == 0U || P > SC_PREFILL_MAX_P) return -1;
     if (eng->pos + P > eng->max_ctx) return -2;
+    if (!ensure_kv_capacity(eng, eng->pos + P)) return -2;
     double t_psync0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
     flush_open_cmd(eng);
     if (eng->xfer_val > 0ULL) xfer_wait(eng, eng->xfer_val);
@@ -8303,8 +8540,8 @@ static int forward_prefill_chunk_gpu(
                 uint32_t new_pools[64], n_new_pools = 0U;
                 int32_t  new_ppos[64];
                 if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda) {
-                    VkDeviceAddress kraw_dst = qc->idx_raw_bda + (uint64_t)pos * hp->idx_key_length * 4ULL;
-                    cmd_matvec(eng, cmd, &L->idx_k_proj, eng->bda_cur, eng->bda_cur_q8, kraw_dst, sm, 0U, 1.0f);
+                    emit_idx_k_proj_ring(eng, cmd, &L->idx_k_proj, eng->bda_cur, eng->bda_cur_q8,
+                                         qc->idx_raw_bda, hp->idx_key_length, pos, sm);
                     if (n_pool_total > top_k_pools) {
                         cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, eng->bda_cur_q8, eng->bda_b1, sm, 0U, 1.0f);
                     }
@@ -8351,7 +8588,7 @@ static int forward_prefill_chunk_gpu(
 
                 pc_kv_store_t pkv = {
                     .k_src_bda = eng->rb_k_cur_bda, .v_src_bda = eng->rb_v_cur_bda,
-                    .k_dst_bda = qc->k_bda, .v_dst_bda = qc->v_bda,
+                    .k_dst_bda = qc->k_tbl_bda, .v_dst_bda = qc->v_tbl_bda,
                     .hdim = hdim, .n_hkv = n_hkv, .pos = pos, .M = sm,
                     .kv_f16 = eng->cfg.kv_f16 ? 1U : 0U
                 };
@@ -8428,7 +8665,7 @@ static int forward_prefill_chunk_gpu(
                     const uint32_t n_splits = use_split ? 24U : 1U;
                     pc_qsa_attn_t pa = {
                         .q_bda = qb_s, .gate_bda = qb_s + (uint64_t)hdim * 4ULL,
-                        .k_cache_bda = qc->k_bda, .v_cache_bda = qc->v_bda,
+                        .k_cache_bda = qc->k_tbl_bda, .v_cache_bda = qc->v_tbl_bda,
                         .sel_cells_bda = use_sel ? eng->bda_qsa_sel_cells : 0ULL,
                         .sel_counts_bda = use_sel ? eng->bda_qsa_sel_cnts : 0ULL,
                         .out_bda = use_split ? eng->bda_qsa_split : b2_s,
@@ -9140,6 +9377,7 @@ int sc_engine_mtp_step(
 ) {
     if (!eng || !eng->has_mtp || !h_nextn) return -1;
     if (eng->mtp_pos >= eng->max_ctx) return -2;
+    if (!ensure_kv_capacity(eng, eng->mtp_pos + 1U)) return -2;
 
     if (!eng->in_mtp_draft) {
         eng->mtp_draft_base = eng->mtp_pos;
@@ -9251,6 +9489,7 @@ int sc_engine_mtp_step_greedy_top3_margin(
 ) {
     if (!eng || !eng->has_mtp || !out_top3_ids || !eng->mtp_enorm_bda || !eng->mtp_hnorm_bda) return -1;
     if (eng->mtp_pos >= eng->max_ctx) return -2;
+    if (!ensure_kv_capacity(eng, eng->mtp_pos + 1U)) return -2;
     if (step_idx == 0U && h_select_idx >= SC_SPEC_MAX_VERIFY_M) return -1;
 
     if (!eng->in_mtp_draft) {
@@ -9393,6 +9632,7 @@ int sc_engine_mtp_step_topk(
     if (!eng || !eng->has_mtp || !sp || !out_row || !eng->mtp_enorm_bda || !eng->mtp_hnorm_bda) return -1;
     if (sp->top_k <= 0 || (uint32_t)sp->top_k > SC_GPU_TOPK_MAX) return -1;
     if (eng->mtp_pos >= eng->max_ctx) return -2;
+    if (!ensure_kv_capacity(eng, eng->mtp_pos + 1U)) return -2;
     if (step_idx == 0U && h_select_idx >= SC_SPEC_MAX_VERIFY_M) return -1;
 
     if (!eng->in_mtp_draft) {
@@ -9692,6 +9932,8 @@ uint32_t sc_engine_ckpt_pre_pos(const sc_engine_t *eng) {
     return eng ? eng->ckpt_pre_pos : 0U;
 }
 
+/* Invariant (P8-2A): idx_raw is a 1024-token circular ring; rollback <= 1024 tokens keeps
+ * pool tail rows intact. Rollback > 1024 tokens must align new_pos to a pool-4 boundary or re-eval <= 3 tail tokens. */
 int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
     if (!eng || new_pos > eng->max_ctx) return -1;
     double t0 = now_ms(eng);
