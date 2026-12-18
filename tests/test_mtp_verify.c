@@ -2129,6 +2129,277 @@ static void test_p8_1_gpu_topk_spec(void) {
     printf("PASS: P8-1 GPU top-K + penalty bitset + protected token parity & top_k>32 fallback\n");
 }
 
+typedef struct {
+    float p_logits[STOCH_V];
+    float q_logits[STOCH_V];
+    uint32_t pos;
+    uint32_t sd_calls;
+} p83_stoch_t;
+
+static void p83_make_row(
+    const float                   *lg,
+    const sc_spec_sample_params_t *sp,
+    int32_t                        draft_tok,
+    sc_gpu_topk_row_t             *row
+) {
+    memset(row, 0, sizeof(*row));
+    const float inv_t = 1.0f / sp->temperature;
+    float max_v = -1e30f;
+    for (uint32_t i = 0U; i < STOCH_V; ++i) if (lg[i] > max_v) max_v = lg[i];
+    float max_z = max_v * inv_t;
+    double sum = 0.0;
+    for (uint32_t i = 0U; i < STOCH_V; ++i) sum += (double)expf(lg[i] * inv_t - max_z);
+    uint32_t used[STOCH_V] = { 0 };
+    uint32_t kw = (sp->top_k > 0 && (uint32_t)sp->top_k < STOCH_V) ? (uint32_t)sp->top_k : STOCH_V;
+    for (uint32_t r = 0U; r < kw; ++r) {
+        float bv = -1e30f; uint32_t bi = 0U;
+        for (uint32_t i = 0U; i < STOCH_V; ++i) if (!used[i] && lg[i] > bv) { bv = lg[i]; bi = i; }
+        used[bi] = 1U;
+        row->ids[r] = (int32_t)bi;
+        row->vals[r] = bv;
+    }
+    row->k = kw;
+    row->max_z = max_z;
+    row->sum_exp = (float)sum;
+    row->draft_val = (draft_tok >= 0 && draft_tok < (int32_t)STOCH_V) ? lg[draft_tok] : -3.402823466e+38f;
+}
+
+static int p83_fb_topk(
+    void *ctx, const int32_t *tokens, uint32_t n,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+    const int32_t *pen_extra, sc_gpu_topk_row_t *out_rows
+) {
+    (void)pen_bits; (void)pen_extra;
+    p83_stoch_t *s = (p83_stoch_t *)ctx;
+    for (uint32_t i = 0U; i < n; ++i) {
+        int32_t dt = (i + 1U < n) ? tokens[i + 1U] : -1;
+        p83_make_row(s->p_logits, sp, dt, &out_rows[i]);
+    }
+    s->pos += n;
+    return 0;
+}
+
+static int p83_mtp_topk(
+    void *ctx, int32_t tok, uint32_t step_idx, uint32_t h_sel,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+    const int32_t *pen_extra, uint32_t n_extra, sc_gpu_topk_row_t *out_row
+) {
+    (void)tok; (void)step_idx; (void)h_sel; (void)pen_bits; (void)pen_extra; (void)n_extra;
+    p83_stoch_t *s = (p83_stoch_t *)ctx;
+    p83_make_row(s->q_logits, sp, -1, out_row);
+    return 0;
+}
+
+static int p83_sd_topk(
+    void *ctx, int32_t seed_tok, uint32_t k_steps, float evict_penalty,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+    const int32_t *pen_extra, uint32_t n_extra,
+    int32_t (*pick_fn)(void *, uint32_t, const sc_gpu_topk_row_t *, float *),
+    void *pick_ctx, int32_t *out_ids, float *out_confs
+) {
+    (void)seed_tok; (void)evict_penalty; (void)pen_bits; (void)pen_extra; (void)n_extra;
+    p83_stoch_t *s = (p83_stoch_t *)ctx;
+    s->sd_calls++;
+    for (uint32_t j = 0U; j < k_steps; ++j) {
+        sc_gpu_topk_row_t row;
+        p83_make_row(s->q_logits, sp, -1, &row);
+        float conf = 0.0f;
+        int32_t tok = pick_fn(pick_ctx, j, &row, &conf);
+        if (tok < 0) return (int)j;
+        out_ids[j] = tok;
+        if (out_confs) out_confs[j] = conf;
+    }
+    return (int)k_steps;
+}
+
+static int p83_trunc(void *ctx, uint32_t new_pos) {
+    ((p83_stoch_t *)ctx)->pos = new_pos;
+    return 0;
+}
+
+static float g_p83_risk = 0.02f;
+static float p83_risk(void *ctx, int32_t tok, uint32_t step_idx) {
+    (void)ctx; (void)tok; (void)step_idx;
+    return g_p83_risk;
+}
+
+static void test_p8_3_stoch_mtp_evict_self_draft_pld(void) {
+    const uint64_t N_TRIALS = 200000ULL;
+    p83_stoch_t sb = {
+        .p_logits = { 2.1f, 1.4f, 0.9f, 0.4f, 0.1f, -0.3f, -1.2f, -2.5f },
+        .q_logits = { 0.2f, 2.3f, -0.8f, 1.5f, 0.9f, 0.7f, 0.0f, -0.5f }
+    };
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.ctx = &sb; be.vocab_size = STOCH_V; be.h_dim = 0U;
+    be.forward_batch = stoch_fwd;
+    be.forward_batch_topk = p83_fb_topk;
+    be.mtp_step_topk = p83_mtp_topk;
+    be.self_draft_cache_only_topk = p83_sd_topk;
+    be.state_truncate = p83_trunc;
+
+    sc_spec_sample_params_t sp = { 0.85f, 6, 0.92f, 1.0f, 0.0f };
+    double p_exact[STOCH_V];
+    compute_exact_probs(sb.p_logits, sp.temperature, sp.top_k, sp.top_p, p_exact);
+
+    /* A. Stochastic MTP K=2 + EVICT exact distribution invariance */
+    {
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 2U; cfg.adaptive_k = false; cfg.enable_prompt_lookup = false;
+        cfg.evict_miss_penalty = 0.35f; cfg.rng_seed = 0x83A123456789ULL;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p8-3A create");
+        uint64_t counts[STOCH_V] = { 0 };
+        for (uint64_t t = 0; t < N_TRIALS; ++t) {
+            int32_t out[1U + SC_SPEC_MAX_K];
+            int n_em = sc_spec_step(spec, 0, &sp, out, NULL);
+            CHECK(n_em >= 1, "p8-3A step");
+            counts[out[0]]++;
+            if ((t & 2047ULL) == 2047ULL) sc_spec_reset(spec, NULL, 0U, 0U, NULL);
+        }
+        double tvd = 0.0, chi2 = 0.0;
+        for (uint32_t v = 0; v < STOCH_V; ++v) {
+            double emp = (double)counts[v] / (double)N_TRIALS;
+            tvd += 0.5 * fabs(emp - p_exact[v]);
+            if (p_exact[v] > 0.0) {
+                double ec = p_exact[v] * (double)N_TRIALS, df = (double)counts[v] - ec;
+                chi2 += (df * df) / ec;
+            } else {
+                CHECK(counts[v] == 0ULL, "p8-3A masked tok %u emitted", v);
+            }
+        }
+        CHECK(tvd < 0.005 && chi2 < 30.0, "p8-3A TVD=%.5f chi2=%.2f", tvd, chi2);
+        printf("PASS: P8-3A stochastic MTP K=2 + EVICT invariance (N=%llu): TVD=%.5f, chi2=%.2f\n",
+               (unsigned long long)N_TRIALS, tvd, chi2);
+        sc_spec_free(spec);
+    }
+
+    /* B. Stochastic self_draft_cache_only_topk exact distribution invariance */
+    {
+        sb.sd_calls = 0U;
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 0U; cfg.adaptive_k = false; cfg.enable_prompt_lookup = false;
+        cfg.self_draft_k = 2U; cfg.rng_seed = 0x83B987654321ULL;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p8-3B create");
+        uint64_t counts[STOCH_V] = { 0 };
+        for (uint64_t t = 0; t < N_TRIALS; ++t) {
+            int32_t out[1U + SC_SPEC_MAX_K];
+            int n_em = sc_spec_step(spec, 0, &sp, out, NULL);
+            CHECK(n_em >= 1, "p8-3B step");
+            counts[out[0]]++;
+            if ((t & 2047ULL) == 2047ULL) sc_spec_reset(spec, NULL, 0U, 0U, NULL);
+        }
+        double tvd = 0.0, chi2 = 0.0;
+        for (uint32_t v = 0; v < STOCH_V; ++v) {
+            double emp = (double)counts[v] / (double)N_TRIALS;
+            tvd += 0.5 * fabs(emp - p_exact[v]);
+            if (p_exact[v] > 0.0) {
+                double ec = p_exact[v] * (double)N_TRIALS, df = (double)counts[v] - ec;
+                chi2 += (df * df) / ec;
+            } else {
+                CHECK(counts[v] == 0ULL, "p8-3B masked tok %u emitted", v);
+            }
+        }
+        CHECK(sb.sd_calls == N_TRIALS && tvd < 0.005 && chi2 < 30.0,
+              "p8-3B sd=%u TVD=%.5f chi2=%.2f", sb.sd_calls, tvd, chi2);
+        printf("PASS: P8-3B stochastic self_draft_cache_only_topk invariance (N=%llu): TVD=%.5f, chi2=%.2f\n",
+               (unsigned long long)N_TRIALS, tvd, chi2);
+        sc_spec_free(spec);
+    }
+
+    /* C. High-freq pld_corpus protection & 1-hit bypass when MTP active */
+    {
+        const char *cp = "scoria_test_p83_pld.bin";
+        remove(cp);
+        evict_mock_t em = { 0U, 0U, 4.0f };
+        sc_spec_backend_t pbe;
+        memset(&pbe, 0, sizeof(pbe));
+        pbe.ctx = &em; pbe.vocab_size = 64U; pbe.h_dim = 0U;
+        pbe.forward_batch = evict_mock_fb;
+        pbe.forward_batch_greedy = evict_mock_fb_greedy;
+        pbe.mtp_step_greedy_top3_margin = evict_mock_mtp_top3_margin;
+        pbe.state_truncate = evict_mock_trunc;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 0U; cfg.pld_max_k = 4U; cfg.enable_prompt_lookup = true;
+        sc_spec_ctx_t *s_rec = NULL;
+        CHECK(sc_spec_create(&s_rec, &pbe, &cfg) == 0, "p8-3C rec create");
+        CHECK(sc_spec_pld_cache_load(s_rec, cp) == 0, "p8-3C rec load");
+        int32_t seq[] = {
+            1, 2, 3, 4, 10, 11, 12,
+            1, 2, 3, 4, 10, 11, 12,
+            1, 2, 3, 4, 10, 11, 12,
+            1, 2, 3, 4, 63,         /* single 1-hit noise after established 3-hit 4-gram */
+            21, 22, 23, 24, 30, 31  /* 1-hit-only 4-gram */
+        };
+        CHECK(sc_spec_reset(s_rec, seq, sizeof(seq) / sizeof(seq[0]), 0U, NULL) == 0, "p8-3C rec reset");
+        CHECK(sc_spec_pld_cache_save(s_rec, cp) > 0, "p8-3C save");
+        sc_spec_free(s_rec);
+
+        cfg.max_draft_k = 1U; cfg.adaptive_k = false;
+        sc_spec_ctx_t *s_chk = NULL;
+        CHECK(sc_spec_create(&s_chk, &pbe, &cfg) == 0, "p8-3C chk create");
+        CHECK(sc_spec_pld_cache_load(s_chk, cp) > 0, "p8-3C chk load");
+        int32_t p_hi[] = { 1, 2, 3 };
+        sc_spec_sample_params_t gs = { 0.0f, 0, 1.0f, 1.0f, 0.0f };
+        int32_t out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+        CHECK(sc_spec_reset(s_chk, p_hi, 3U, 0U, NULL) == 0, "p8-3C hi reset");
+        CHECK(sc_spec_step(s_chk, 4, &gs, out, &info) >= 1 && info.draft_source == SC_DRAFT_PLD && info.k_drafted >= 3U,
+              "p8-3C high-freq corpus entry clobbered by 1-hit noise (src=%d kd=%u)",
+              (int)info.draft_source, info.k_drafted);
+
+        int32_t p_lo[] = { 21, 22, 23 };
+        CHECK(sc_spec_reset(s_chk, p_lo, 3U, 0U, NULL) == 0, "p8-3C lo reset");
+        CHECK(sc_spec_step(s_chk, 24, &gs, out, &info) >= 1 && info.draft_source == SC_DRAFT_MTP,
+              "p8-3C 1-hit corpus entry should be bypassed when MTP active (src=%d)", (int)info.draft_source);
+        sc_spec_free(s_chk);
+        remove(cp);
+        printf("PASS: P8-3C pld_corpus high-freq noise protection & 1-hit bypass\n");
+    }
+
+    /* D. Tier-aware draft depth via draft_miss_risk */
+    {
+        evict_mock_t em = { 0U, 0U, 0.4f }; /* conf = 1/(1+e^-0.4) = 0.5987 */
+        sc_spec_backend_t tbe;
+        memset(&tbe, 0, sizeof(tbe));
+        tbe.ctx = &em; tbe.vocab_size = 16U; tbe.h_dim = 0U;
+        tbe.forward_batch = evict_mock_fb;
+        tbe.forward_batch_greedy = evict_mock_fb_greedy;
+        tbe.mtp_step_greedy_top3_margin = evict_mock_mtp_top3_margin;
+        tbe.state_truncate = evict_mock_trunc;
+        tbe.draft_miss_risk = p83_risk;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 3U; cfg.adaptive_k = false; cfg.enable_prompt_lookup = false;
+        cfg.evict_miss_penalty = 0.40f;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &tbe, &cfg) == 0, "p8-3D create");
+        sc_spec_sample_params_t gs = { 0.0f, 0, 1.0f, 1.0f, 0.0f };
+        int32_t out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info_hot, info_cold;
+        sc_spec_stats_t st;
+
+        g_p83_risk = 0.02f; /* hot GPU -> eff_penalty=0.276 -> opens K>=2 */
+        CHECK(sc_spec_reset(spec, NULL, 0U, 0U, NULL) == 0, "p8-3D hot reset");
+        CHECK(sc_spec_step(spec, 0, &gs, out, &info_hot) >= 2 && info_hot.k_drafted >= 2U,
+              "p8-3D hot GPU should allow K>=2 (kd=%u)", info_hot.k_drafted);
+
+        g_p83_risk = 0.25f; /* cold NVMe -> eff_penalty=0.690 -> holds K=1 */
+        em.pos = 0U; em.mtp_pos = 0U;
+        CHECK(sc_spec_reset(spec, NULL, 0U, 0U, NULL) == 0, "p8-3D cold reset");
+        CHECK(sc_spec_step(spec, 0, &gs, out, &info_cold) >= 1 && info_cold.k_drafted == 1U,
+              "p8-3D cold NVMe should hold K=1 (kd=%u)", info_cold.k_drafted);
+        sc_spec_get_stats(spec, &st);
+        CHECK(st.evict_truncated >= 2ULL, "p8-3D expected evict_truncated >= 2, got %llu",
+              (unsigned long long)st.evict_truncated);
+        sc_spec_free(spec);
+        printf("PASS: P8-3D tier-aware draft depth (hot kd=%u, cold kd=%u)\n",
+               info_hot.k_drafted, info_cold.k_drafted);
+    }
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -2142,6 +2413,7 @@ int main(void) {
     test_p7_1_evict_truncation();
     test_p7_2_self_cache_draft();
     test_p8_1_gpu_topk_spec();
+    test_p8_3_stoch_mtp_evict_self_draft_pld();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

@@ -98,6 +98,29 @@ static int vk_self_draft_cache_only(void *ctx, int32_t seed_tok, uint32_t k_step
     return sc_engine_self_draft_cache_only((sc_engine_t *)ctx, seed_tok, k_steps, evict_penalty, out_ids, out_confs);
 }
 
+static int vk_self_draft_cache_only_topk(
+    void                          *ctx,
+    int32_t                        seed_tok,
+    uint32_t                       k_steps,
+    float                          evict_penalty,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    int32_t                      (*pick_fn)(void *pick_ctx, uint32_t step_j, const sc_gpu_topk_row_t *row, float *out_conf),
+    void                          *pick_ctx,
+    int32_t                       *out_ids,
+    float                         *out_confs
+) {
+    return sc_engine_self_draft_cache_only_topk((sc_engine_t *)ctx, seed_tok, k_steps, evict_penalty,
+                                                sp, pen_bits, pen_extra, n_extra, pick_fn, pick_ctx,
+                                                out_ids, out_confs);
+}
+
+static float vk_draft_miss_risk(void *ctx, int32_t token, uint32_t step_idx) {
+    return sc_engine_draft_miss_risk((const sc_engine_t *)ctx, token, step_idx);
+}
+
 static int vk_fb_topk(
     void                          *ctx,
     const int32_t                 *tokens,
@@ -2789,7 +2812,9 @@ int main(int argc, char **argv) {
         .mtp_step_greedy_top3_margin = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy_top3_margin : NULL,
         .self_draft_cache_only       = vk_self_draft_cache_only,
         .forward_batch_topk          = vk_fb_topk,
-        .mtp_step_topk               = sc_engine_has_mtp(app.eng) ? vk_mtp_topk : NULL
+        .mtp_step_topk               = sc_engine_has_mtp(app.eng) ? vk_mtp_topk : NULL,
+        .self_draft_cache_only_topk  = vk_self_draft_cache_only_topk,
+        .draft_miss_risk             = vk_draft_miss_risk
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");

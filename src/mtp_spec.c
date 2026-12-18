@@ -136,7 +136,7 @@ struct sc_spec_ctx {
     float          *target_probs;  /* lazily allocated: [vocab_size] */
     float          *resid_probs;   /* lazily allocated: [vocab_size] */
     sc_prob_item_t *cand_buf;      /* lazily allocated: [vocab_size] */
-    sc_sparse_prob_t draft_sp[SC_MTP_MAX_K];
+    sc_sparse_prob_t draft_sp[SC_SPEC_MAX_K];
     sc_sparse_prob_t target_sp;
 
     /* P8-1 persistent GPU penalty bitset synchronized to last SC_PENALTY_WIN_TOKS history tokens */
@@ -235,10 +235,12 @@ static inline void pld_corpus_insert_head(sc_pld_corpus_entry_t *e, uint64_t key
     } else if (e->key == key) {
         if (e->next[0] == tok) {
             if (e->hits < 65535U) e->hits++;
-        } else {
+        } else if (e->hits <= 1U) {
             e->next[0] = tok;
             e->len     = 1U;
-            e->hits    = (e->hits > 1U) ? (uint16_t)(e->hits >> 1) : 1U;
+            e->hits    = 1U;
+        } else {
+            e->hits--;
         }
     } else {
         if (e->hits <= 1U) {
@@ -248,7 +250,7 @@ static inline void pld_corpus_insert_head(sc_pld_corpus_entry_t *e, uint64_t key
             e->ngram   = ngram;
             e->hits    = 1U;
         } else {
-            e->hits >>= 1;
+            e->hits--;
         }
     }
 }
@@ -506,15 +508,18 @@ static uint32_t st_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out
         if (u == 0U || st->nodes[u].count < 2U || st->nodes[u].prev_end == UINT32_MAX) continue;
         if ((size_t)st->nodes[u].prev_end < min_start) continue;
 
-        /* Bypass noisy low-frequency 3-grams / 2-grams when MTP blk.40 is active */
-        if (high_conf_only && n <= 3U) {
+        /* Bypass noisy low-frequency / branching 2..5-grams when MTP blk.40 is active */
+        if (high_conf_only && n <= 5U) {
             uint32_t tot_c = 0U, best_c = 0U;
             for (uint32_t c = st->nodes[u].first_child; c != 0U; c = st->nodes[c].next_sibling) {
                 if ((size_t)st->nodes[c].last_end < min_start) continue;
                 tot_c += st->nodes[c].count;
                 if (st->nodes[c].count > best_c) best_c = st->nodes[c].count;
             }
-            if (tot_c == 0U || best_c < 2U || ((float)best_c / (float)tot_c) < 0.70f) continue;
+            if ((n <= 3U && tot_c == 0U) ||
+                (tot_c > 0U && (best_c < 2U || ((float)best_c / (float)tot_c) < 0.70f))) {
+                continue;
+            }
         }
 
         int32_t cur_path[SC_SPEC_MAX_K];
@@ -571,7 +576,7 @@ static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int3
         const int32_t *suf = h + (hl - 4U);
         uint64_t k4 = pld_key4(suf[0], suf[1], suf[2], suf[3]);
         const sc_pld_corpus_entry_t *e = &corp[(uint32_t)(k4 & SC_PLD_CORPUS_MASK)];
-        if (e->len > 0U && e->key == k4) {
+        if (e->len > 0U && e->key == k4 && (!high_conf_only || e->hits >= 2U)) {
             uint32_t take = (e->len < max_k) ? (uint32_t)e->len : max_k;
             for (uint32_t j = 0U; j < take; ++j) out_draft[j] = e->next[j];
             return take;
@@ -1568,6 +1573,42 @@ static float greedy_margin_conf(const float *logits, uint32_t V) {
     return 1.0f / (1.0f + expf(-margin));
 }
 
+static inline float evict_tier_penalty(const sc_spec_ctx_t *ctx, int32_t tok, uint32_t step_idx) {
+    float base = ctx->cfg.evict_miss_penalty;
+    if (base <= 0.0f || !ctx->be.draft_miss_risk) return base;
+    float risk = ctx->be.draft_miss_risk(ctx->be.ctx, tok, step_idx);
+    if (risk < 0.0f) return base;
+    if (risk > 1.0f) risk = 1.0f;
+    float scale = 0.6f + 4.5f * risk;
+    if (scale < 0.5f) scale = 0.5f;
+    if (scale > 2.5f) scale = 2.5f;
+    return base * scale;
+}
+
+static inline bool evict_marginal_ok(float exp_tok, float cum_p, uint32_t k_so_far, float miss_penalty) {
+    if (miss_penalty <= 0.0f) return true;
+    return (cum_p * (1.0f + miss_penalty * (float)k_so_far)) > (miss_penalty * exp_tok);
+}
+
+typedef struct {
+    sc_spec_ctx_t                 *ctx;
+    const sc_spec_sample_params_t *sp;
+    uint32_t                       base_k;
+} sc_sd_pick_ctx_t;
+
+static int32_t sd_topk_pick(void *pctx, uint32_t step_j, const sc_gpu_topk_row_t *row, float *out_conf) {
+    sc_sd_pick_ctx_t *pc = (sc_sd_pick_ctx_t *)pctx;
+    uint32_t slot = pc->base_k + step_j;
+    if (slot >= SC_SPEC_MAX_K) return -1;
+    topk_row_to_sparse(row, pc->sp, &pc->ctx->draft_sp[slot]);
+    int32_t d_tok = sample_from_sparse(pc->ctx, &pc->ctx->draft_sp[slot]);
+    if (out_conf) {
+        *out_conf = (d_tok >= 0 && (uint32_t)d_tok < pc->ctx->be.vocab_size)
+                  ? sparse_prob_of(&pc->ctx->draft_sp[slot], d_tok) : 0.0f;
+    }
+    return d_tok;
+}
+
 static uint32_t evict_select_k(
     const float *conf,
     uint32_t     k_drafted,
@@ -1633,8 +1674,9 @@ int sc_spec_step(
                               ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
                               : (use_gpu_topk ? (ctx->be.mtp_step_topk != NULL) : (ctx->be.mtp_step != NULL))) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
-    const bool has_self_draft = greedy && !has_penalty && (ctx->cfg.self_draft_k > 0U) &&
-                                (ctx->be.self_draft_cache_only != NULL);
+    const bool has_self_draft = (ctx->cfg.self_draft_k > 0U) &&
+                                (greedy ? (!has_penalty && ctx->be.self_draft_cache_only != NULL)
+                                        : (use_gpu_topk && ctx->be.self_draft_cache_only_topk != NULL));
     const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_mtp || has_self_draft;
     if (may_draft && ctx->be.state_capture) {
         int crc = ctx->be.state_capture(ctx->be.ctx, ctx->be.snap);
@@ -1663,6 +1705,7 @@ int sc_spec_step(
                 for (uint32_t j = 0U; j < k_drafted; ++j) {
                     draft_kind[j] = 1U;
                     draft_conf[j] = (j == 0U) ? 0.85f : ((j == 1U) ? 0.78f : 0.72f);
+                    ctx->draft_sp[j].n = 0U;
                 }
             }
         }
@@ -1678,6 +1721,7 @@ int sc_spec_step(
             for (uint32_t j = 0U; j < k_tr; ++j) {
                 draft_kind[j] = 2U;
                 draft_conf[j] = (j == 0U) ? 0.70f : 0.55f;
+                ctx->draft_sp[j].n = 0U;
             }
             k_drafted    = k_tr;
             draft_source = SC_DRAFT_TR;
@@ -1686,10 +1730,13 @@ int sc_spec_step(
 
     /* 2. Phase 5 Iterative 1-layer MTP draft fallback / unified fill for remaining slots */
     uint32_t k_mtp_ran = 0U;
+    float eff_evict_penalty = ctx->cfg.evict_miss_penalty;
+    bool  eff_evict_set = false;
     if (has_mtp && k_drafted < ctx->cur_k) {
         const uint32_t k_pre = k_drafted;
         const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
         float mtp_cum_p = 1.0f;
+        float mtp_exp_tok = 1.0f;
         for (uint32_t j = 0U; j < ctx->cur_k; ++j) {
             const int32_t d_in = batch[j];
             if (use_gpu_greedy) {
@@ -1717,9 +1764,17 @@ int sc_spec_step(
                     draft_conf[j] = d_conf;
                     k_drafted++;
                     mtp_cum_p *= d_conf;
-                    if (ctx->cfg.evict_miss_penalty > 0.0f && mtp_cum_p < ctx->cfg.evict_miss_penalty) {
-                        if (j + 1U < ctx->cur_k) ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
-                        break;
+                    mtp_exp_tok += mtp_cum_p;
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < ctx->cur_k) {
+                        float step_p = evict_tier_penalty(ctx, d_tok, j + 1U);
+                        if (!eff_evict_set || step_p > eff_evict_penalty) {
+                            eff_evict_penalty = step_p;
+                            eff_evict_set = true;
+                        }
+                        if (!evict_marginal_ok(mtp_exp_tok, mtp_cum_p, j + 1U, step_p)) {
+                            ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                            break;
+                        }
                     }
                 }
             } else if (use_gpu_topk) {
@@ -1743,9 +1798,17 @@ int sc_spec_step(
                     draft_conf[j] = d_conf;
                     k_drafted++;
                     mtp_cum_p *= d_conf;
-                    if (ctx->cfg.evict_miss_penalty > 0.0f && mtp_cum_p < ctx->cfg.evict_miss_penalty) {
-                        if (j + 1U < ctx->cur_k) ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
-                        break;
+                    mtp_exp_tok += mtp_cum_p;
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < ctx->cur_k) {
+                        float step_p = evict_tier_penalty(ctx, d_tok, j + 1U);
+                        if (!eff_evict_set || step_p > eff_evict_penalty) {
+                            eff_evict_penalty = step_p;
+                            eff_evict_set = true;
+                        }
+                        if (!evict_marginal_ok(mtp_exp_tok, mtp_cum_p, j + 1U, step_p)) {
+                            ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                            break;
+                        }
                     }
                 }
             } else {
@@ -1780,9 +1843,17 @@ int sc_spec_step(
                     draft_conf[j] = d_conf;
                     k_drafted++;
                     mtp_cum_p *= d_conf;
-                    if (ctx->cfg.evict_miss_penalty > 0.0f && mtp_cum_p < ctx->cfg.evict_miss_penalty) {
-                        if (j + 1U < ctx->cur_k) ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
-                        break;
+                    mtp_exp_tok += mtp_cum_p;
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < ctx->cur_k) {
+                        float step_p = evict_tier_penalty(ctx, d_tok, j + 1U);
+                        if (!eff_evict_set || step_p > eff_evict_penalty) {
+                            eff_evict_penalty = step_p;
+                            eff_evict_set = true;
+                        }
+                        if (!evict_marginal_ok(mtp_exp_tok, mtp_cum_p, j + 1U, step_p)) {
+                            ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                            break;
+                        }
                     }
                 }
                 h_in = h_out;
@@ -1800,34 +1871,50 @@ int sc_spec_step(
         for (uint32_t j = 0U; j < k_ext; ++j) {
             draft_kind[k_drafted + j] = 2U;
             draft_conf[k_drafted + j] = (j == 0U) ? 0.70f : 0.55f;
+            ctx->draft_sp[k_drafted + j].n = 0U;
         }
         k_drafted += k_ext;
     }
 
-    /* 2b2. P7-2 Cache-Only Self-Assisted Drafting (SpecMoE, greedy & lossless only) */
+    /* 2b2. P7-2 / P8-3B Cache-Only Self-Assisted Drafting (SpecMoE, greedy & stochastic top-K) */
     if (has_self_draft && k_drafted < ctx->cfg.self_draft_k && k_drafted < SC_SPEC_MAX_K) {
         uint32_t want_k = ctx->cfg.self_draft_k - k_drafted;
         if (k_drafted + want_k > SC_SPEC_MAX_K) want_k = SC_SPEC_MAX_K - k_drafted;
         int32_t sd_ids[SC_SPEC_MAX_K];
         float   sd_confs[SC_SPEC_MAX_K];
-        int sd_n = ctx->be.self_draft_cache_only(ctx->be.ctx, batch[k_drafted], want_k,
-                                                 ctx->cfg.evict_miss_penalty, sd_ids, sd_confs);
+        int     sd_n = 0;
+        if (greedy) {
+            sd_n = ctx->be.self_draft_cache_only(ctx->be.ctx, batch[k_drafted], want_k,
+                                                 eff_evict_penalty, sd_ids, sd_confs);
+        } else {
+            int32_t sd_extra[SC_SPEC_MAX_K];
+            for (uint32_t e = 0U; e < k_drafted; ++e) {
+                int32_t et = batch[1U + e];
+                sd_extra[e] = (et >= 0 && (uint32_t)et < V && !is_asd_protected(ctx, et)) ? et : -1;
+            }
+            sc_sd_pick_ctx_t pctx = { ctx, sp, k_drafted };
+            sd_n = ctx->be.self_draft_cache_only_topk(ctx->be.ctx, batch[k_drafted], want_k,
+                                                      eff_evict_penalty, sp, pen_bits_ptr,
+                                                      (k_drafted > 0U) ? sd_extra : NULL, k_drafted,
+                                                      sd_topk_pick, &pctx, sd_ids, sd_confs);
+        }
         if (sd_n > 0) {
             if (k_drafted == 0U) draft_source = SC_DRAFT_SELF_CACHE;
             for (int j = 0; j < sd_n && k_drafted < SC_SPEC_MAX_K; ++j) {
-                batch[1U + k_drafted]  = sd_ids[j];
-                draft_kind[k_drafted]  = 3U;
-                draft_conf[k_drafted]  = sd_confs[j];
+                batch[1U + k_drafted] = sd_ids[j];
+                draft_kind[k_drafted] = 3U;
+                draft_conf[k_drafted] = sd_confs[j];
+                if (greedy) ctx->draft_sp[k_drafted].n = 0U;
                 k_drafted++;
             }
         }
     }
 
-    /* 2c. P7-1 EVICT cost-aware multi-step draft truncation before forward_batch */
+    /* 2c. P7-1 / P8-3D EVICT cost-aware multi-step draft truncation before forward_batch */
     bool evict_trimmed_mtp = false;
-    if (ctx->cfg.evict_miss_penalty > 0.0f && k_drafted > 1U && k_drafted > k_pld) {
+    if (eff_evict_penalty > 0.0f && k_drafted > 1U && k_drafted > k_pld) {
         uint32_t min_k = (k_pld > 0U) ? k_pld : ((draft_source == SC_DRAFT_MTP) ? 1U : 0U);
-        uint32_t k_opt = evict_select_k(draft_conf, k_drafted, min_k, ctx->cfg.evict_miss_penalty);
+        uint32_t k_opt = evict_select_k(draft_conf, k_drafted, min_k, eff_evict_penalty);
         if (k_opt < k_drafted) {
             if (k_mtp_ran > 0U) evict_trimmed_mtp = true;
             ctx->evict_truncated += (uint64_t)(k_drafted - k_opt);
@@ -1951,7 +2038,7 @@ int sc_spec_step(
             const double  p_d  = d_ok ? (double)(sp_t ? sparse_prob_of(&ctx->target_sp, d) : ctx->target_probs[d]) : 0.0;
             const double  u    = rng_uniform01(&ctx->rng);
 
-            if (draft_kind[i] != 0U) {
+            if (draft_kind[i] != 0U && !(draft_kind[i] == 3U && ctx->draft_sp[i].n > 0U)) {
                 /* Point-mass draft Q(d)=1: accept w.p. P(d); else ASD gate or residual P(x)/(1-P(d)) */
                 if (d_ok && u < p_d) {
                     out_tokens[accepted++] = d;
@@ -2163,7 +2250,7 @@ verify_done:
             ctx->cur_pld_k++;
         }
         if (ctx->pld_ema < 0.35f && ctx->pld_drafted >= 6ULL) {
-            ctx->pld_cooldown = 4U;
+            ctx->pld_cooldown = (ctx->pld_ema < 0.25f) ? 8U : 4U;
         }
     }
 

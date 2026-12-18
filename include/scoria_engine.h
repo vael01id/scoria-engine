@@ -229,6 +229,25 @@ int sc_engine_self_draft_cache_only(
     float       *out_draft_confs
 );
 
+/* P8-3B stochastic cache-only self-draft with GPU top-K proposal Q via pick_fn */
+int sc_engine_self_draft_cache_only_topk(
+    sc_engine_t                   *eng,
+    int32_t                        seed_tok,
+    uint32_t                       k_steps,
+    float                          evict_penalty,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    int32_t                      (*pick_fn)(void *pick_ctx, uint32_t step_j, const sc_gpu_topk_row_t *row, float *out_conf),
+    void                          *pick_ctx,
+    int32_t                       *out_draft_ids,
+    float                         *out_draft_confs
+);
+
+/* P8-3D tier-aware NVMe miss risk estimate in [0.0, 1.0] for additional draft depth */
+float sc_engine_draft_miss_risk(const sc_engine_t *eng, int32_t token, uint32_t step_idx);
+
 /* P8-1 fused GPU Top-K (K <= 32) + online softmax + penalty bitset (zero rb_logits bounce) */
 int sc_engine_forward_topk(
     sc_engine_t                   *eng,

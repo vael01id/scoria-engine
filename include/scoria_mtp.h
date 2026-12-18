@@ -110,6 +110,23 @@ typedef struct sc_spec_backend {
         uint32_t                       n_extra,
         sc_gpu_topk_row_t             *out_row
     );
+    /* P8-3B stochastic cache-only self-draft callback (returns sampled draft Q via pick_fn) */
+    int (*self_draft_cache_only_topk)(
+        void                          *ctx,
+        int32_t                        seed_tok,
+        uint32_t                       k_steps,
+        float                          evict_penalty,
+        const sc_spec_sample_params_t *sp,
+        const uint32_t                *pen_bits,
+        const int32_t                 *pen_extra,
+        uint32_t                       n_extra,
+        int32_t                      (*pick_fn)(void *pick_ctx, uint32_t step_j, const sc_gpu_topk_row_t *row, float *out_conf),
+        void                          *pick_ctx,
+        int32_t                       *out_ids,
+        float                         *out_confs
+    );
+    /* P8-3D tier-aware NVMe miss risk in [0.0, 1.0] for additional draft depth */
+    float (*draft_miss_risk)(void *ctx, int32_t token, uint32_t step_idx);
 } sc_spec_backend_t;
 
 typedef struct {

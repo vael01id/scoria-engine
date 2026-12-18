@@ -949,6 +949,13 @@ struct sc_engine {
     uint32_t           pf_count;
     bool               markov_active;
     bool               draft_cache_only; /* P7-2: cache-only self-draft mode (0 NVMe I/O, no cache mutation) */
+    uint32_t           step_act_exps;    /* P8-3D per-step active expert stats for tier-aware draft depth */
+    uint32_t           step_miss_exps;
+    uint32_t           step_mk_checked;
+    uint32_t           step_mk_uncached;
+    float              step_miss_rate_ema;
+    float              last_mtp_miss_rate;
+    float              last_markov_miss_risk;
     bool               ple_inflight;
     bool               ple_completed;
     uint64_t           ple_io_tag;
@@ -7176,6 +7183,23 @@ static int run_gpu_layer(
         n_miss_io++;
         n_io_submitted++;
     }
+    if (!draft_co) {
+        if (il < eng->n_trunk) {
+            eng->step_act_exps  += n_act;
+            eng->step_miss_exps += n_miss_io;
+            if (eng->markov && il + 1U < eng->n_trunk && n_act > 0U && top_ids[0][0] < SC_N_EXPERTS) {
+                const sc_markov_entry_t *me = &eng->markov[il * SC_N_EXPERTS + top_ids[0][0]];
+                if (me->obs >= 2U && me->exp[0] < SC_N_EXPERTS && (uint32_t)me->cnt[0] * 2U >= me->obs) {
+                    eng->step_mk_checked++;
+                    if (!eng->in_cache[cache_layer_id(eng, il + 1U)][me->exp[0]]) {
+                        eng->step_mk_uncached++;
+                    }
+                }
+            }
+        } else {
+            eng->last_mtp_miss_rate = (n_act > 0U) ? ((float)n_miss_io / (float)n_act) : 0.0f;
+        }
+    }
 
     /* Submit high-confidence L+1 Residual-Lookahead (+ Markov fallback) prefetches early when current layer QD is low */
     const bool do_markov_pf = !draft_co && eng->markov_active && (il + 1U < eng->n_trunk);
@@ -7546,6 +7570,12 @@ static int forward_chunk_gpu(
     const uint32_t hc_dim  = hc * D;
     const uint32_t pos0    = eng->pos;
     eng->exp_freq_tokens  += eng->draft_cache_only ? 0ULL : M;
+    if (!eng->draft_cache_only) {
+        eng->step_act_exps    = 0U;
+        eng->step_miss_exps   = 0U;
+        eng->step_mk_checked  = 0U;
+        eng->step_mk_uncached = 0U;
+    }
     if (!eng->draft_cache_only && eng->cache && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE) {
         sc_cache_tick(eng->cache);
     }
@@ -7737,6 +7767,14 @@ static int forward_chunk_gpu(
         flush_open_cmd(eng);
     }
 
+    if (!eng->draft_cache_only && eng->step_act_exps > 0U) {
+        float sr = (float)eng->step_miss_exps / (float)eng->step_act_exps;
+        eng->step_miss_rate_ema = (eng->step_miss_rate_ema <= 0.0f) ? sr : (0.7f * eng->step_miss_rate_ema + 0.3f * sr);
+        if (eng->step_mk_checked > 0U) {
+            float mr = (float)eng->step_mk_uncached / (float)eng->step_mk_checked;
+            eng->last_markov_miss_risk = 0.7f * eng->last_markov_miss_risk + 0.3f * mr;
+        }
+    }
     if (eng->kv_tokens && pos0 + M <= eng->max_ctx) {
         memcpy(eng->kv_tokens + pos0, tokens, (size_t)M * sizeof(int32_t));
         eng->kv_len = pos0 + M;
@@ -9734,15 +9772,22 @@ int sc_engine_mtp_step_topk(
     return 0;
 }
 
-int sc_engine_self_draft_cache_only(
-    sc_engine_t *eng,
-    int32_t      seed_tok,
-    uint32_t     k_steps,
-    float        evict_penalty,
-    int32_t     *out_draft_ids,
-    float       *out_draft_confs
+static int self_draft_cache_only_impl(
+    sc_engine_t                   *eng,
+    int32_t                        seed_tok,
+    uint32_t                       k_steps,
+    float                          evict_penalty,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    int32_t                      (*pick_fn)(void *pick_ctx, uint32_t step_j, const sc_gpu_topk_row_t *row, float *out_conf),
+    void                          *pick_ctx,
+    int32_t                       *out_draft_ids,
+    float                         *out_draft_confs
 ) {
     if (!eng || !out_draft_ids || k_steps == 0U) return -1;
+    if (pick_fn && (!sp || sp->top_k <= 0 || (uint32_t)sp->top_k > SC_GPU_TOPK_MAX)) return -1;
     if (eng->ckpt_cap < 1U || eng->ckpt_slab.buffer == VK_NULL_HANDLE) return 0;
     if (eng->pos + k_steps >= eng->max_ctx) return 0;
 
@@ -9763,11 +9808,11 @@ int sc_engine_self_draft_cache_only(
     const uint32_t pre_pos        = eng->pos;
     const uint64_t pre_decode_tok = eng->decode_tokens;
     const uint32_t pre_kv_len     = eng->kv_len;
-    const uint32_t pre_mtp_pos  = eng->mtp_pos;
-    const int32_t  pre_ple0     = eng->ple_prev_tok[0];
-    const int32_t  pre_ple1     = eng->ple_prev_tok[1];
-    const bool     pre_in_mtp   = eng->in_mtp_draft;
-    const uint32_t pre_mtp_base = eng->mtp_draft_base;
+    const uint32_t pre_mtp_pos    = eng->mtp_pos;
+    const int32_t  pre_ple0       = eng->ple_prev_tok[0];
+    const int32_t  pre_ple1       = eng->ple_prev_tok[1];
+    const bool     pre_in_mtp     = eng->in_mtp_draft;
+    const uint32_t pre_mtp_base   = eng->mtp_draft_base;
 
     eng->ckpt_count          = 1U;
     eng->ckpt_pos[0]         = pre_pos;
@@ -9777,24 +9822,51 @@ int sc_engine_self_draft_cache_only(
     eng->ckpt_pre_pos        = pre_pos;
     eng->ckpt_had_mtp_draft  = false;
 
+    int32_t  local_extra[SC_SPEC_MAX_K * 2U];
+    uint32_t cur_extra = 0U;
+    if (pick_fn && pen_extra && n_extra > 0U) {
+        uint32_t copy_n = (n_extra <= SC_SPEC_MAX_K) ? n_extra : SC_SPEC_MAX_K;
+        for (uint32_t i = 0U; i < copy_n; ++i) local_extra[cur_extra++] = pen_extra[i];
+    }
+
     eng->draft_cache_only = true;
     int32_t  cur       = seed_tok;
     uint32_t n_drafted = 0U;
     float    cum_p     = 1.0f;
+    float    exp_tok   = 1.0f;
     for (uint32_t j = 0U; j < k_steps; ++j) {
         int32_t next_id = -1;
-        int rc = forward_chunk_gpu(eng, &cur, 1U, true, false, NULL, &next_id, false,
+        float   conf    = 0.0f;
+        int     rc      = 0;
+        if (pick_fn) {
+            sc_gpu_topk_row_t row;
+            sc_topk_req_t req = {
+                .sp = sp,
+                .pen_bits = pen_bits,
+                .pen_extra = (cur_extra > 0U) ? local_extra : NULL,
+                .out_rows = &row
+            };
+            rc = forward_chunk_gpu(eng, &cur, 1U, true, false, NULL, NULL, false,
+                                   NULL, &req, NULL, false, UINT32_MAX, false, 0U, 0U, 0U);
+            if (rc != 0) break;
+            next_id = pick_fn(pick_ctx, j, &row, &conf);
+            if (next_id < 0) break;
+            if (cur_extra < SC_SPEC_MAX_K * 2U) local_extra[cur_extra++] = next_id;
+        } else {
+            rc = forward_chunk_gpu(eng, &cur, 1U, true, false, NULL, &next_id, false,
                                    NULL, NULL, NULL, false, UINT32_MAX, false, 0U, 0U, 0U);
-        if (rc != 0 || next_id < 0) break;
-        float margin = eng->rb_argmax_vals[0] - eng->rb_argmax_vals[SC_SPEC_MAX_VERIFY_M];
-        if (margin < 0.0f) margin = 0.0f;
-        float conf = 1.0f / (1.0f + expf(-margin));
+            if (rc != 0 || next_id < 0) break;
+            float margin = eng->rb_argmax_vals[0] - eng->rb_argmax_vals[SC_SPEC_MAX_VERIFY_M];
+            if (margin < 0.0f) margin = 0.0f;
+            conf = 1.0f / (1.0f + expf(-margin));
+        }
         out_draft_ids[n_drafted] = next_id;
         if (out_draft_confs) out_draft_confs[n_drafted] = conf;
         n_drafted++;
         cur = next_id;
         cum_p *= conf;
-        if (evict_penalty > 0.0f && cum_p < evict_penalty) break;
+        exp_tok += cum_p;
+        if (evict_penalty > 0.0f && (cum_p * (1.0f + evict_penalty * (float)n_drafted)) <= (evict_penalty * exp_tok)) break;
     }
     eng->draft_cache_only = false;
 
@@ -9808,6 +9880,51 @@ int sc_engine_self_draft_cache_only(
     eng->mtp_draft_base  = pre_mtp_base;
     eng->decode_ms      += now_ms(eng) - t0;
     return (trc < 0) ? trc : (int)n_drafted;
+}
+
+int sc_engine_self_draft_cache_only(
+    sc_engine_t *eng,
+    int32_t      seed_tok,
+    uint32_t     k_steps,
+    float        evict_penalty,
+    int32_t     *out_draft_ids,
+    float       *out_draft_confs
+) {
+    return self_draft_cache_only_impl(eng, seed_tok, k_steps, evict_penalty,
+                                      NULL, NULL, NULL, 0U, NULL, NULL,
+                                      out_draft_ids, out_draft_confs);
+}
+
+int sc_engine_self_draft_cache_only_topk(
+    sc_engine_t                   *eng,
+    int32_t                        seed_tok,
+    uint32_t                       k_steps,
+    float                          evict_penalty,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    int32_t                      (*pick_fn)(void *pick_ctx, uint32_t step_j, const sc_gpu_topk_row_t *row, float *out_conf),
+    void                          *pick_ctx,
+    int32_t                       *out_draft_ids,
+    float                         *out_draft_confs
+) {
+    if (!pick_fn) return -1;
+    return self_draft_cache_only_impl(eng, seed_tok, k_steps, evict_penalty,
+                                      sp, pen_bits, pen_extra, n_extra, pick_fn, pick_ctx,
+                                      out_draft_ids, out_draft_confs);
+}
+
+float sc_engine_draft_miss_risk(const sc_engine_t *eng, int32_t token, uint32_t step_idx) {
+    (void)token;
+    if (!eng || eng->total_expert_lookups == 0ULL) return -1.0f;
+    float trunk = eng->step_miss_rate_ema;
+    float risk  = (step_idx > 0U)
+                ? (0.60f * trunk + 0.25f * eng->last_mtp_miss_rate + 0.15f * eng->last_markov_miss_risk)
+                : (0.80f * trunk + 0.20f * eng->last_markov_miss_risk);
+    if (risk < 0.0f) risk = 0.0f;
+    if (risk > 1.0f) risk = 1.0f;
+    return risk;
 }
 
 int sc_engine_mtp_step_greedy(
