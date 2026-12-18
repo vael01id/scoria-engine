@@ -1,6 +1,7 @@
 #ifndef SCORIA_ENGINE_H
 #define SCORIA_ENGINE_H
 
+#include "scoria_cache.h"
 #include "scoria_gguf.h"
 #include "scoria_reap.h"
 #include "scoria_types.h"
@@ -44,6 +45,7 @@ typedef struct {
     const char *ace_proxy_path;          /* P5-2 optional: .reap file for per-expert L2 proxies (NULL -> 1.0f) */
     float       mtp_ace_thresh;          /* P6-4 opt-in lossless draft-only ACE inside MTP blk.40 (0.0 = OFF) */
     uint32_t    mtp_min_k;               /* P6-4 minimum kept experts per MTP draft token (default 5U) */
+    sc_cache_policy_t cache_policy;      /* P7-3 opt-in eviction policy (0 = S3-FIFO, 1 = Least-Stale) */
 } sc_engine_config_t;
 
 typedef struct {

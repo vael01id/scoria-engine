@@ -3714,6 +3714,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         ccfg.alloc_tier2_host_ram      = true;
         ccfg.enable_embd_cache    = true;
         ccfg.embd_cache_cap       = SC_EMBD_CACHE_DEFAULT_CAP;
+        ccfg.eviction_policy      = eng->cfg.cache_policy;
 
         if (sc_cache_create(&eng->cache, &ccfg) != 0) {
             set_err(err_buf, err_cap, "sc_cache_create failed (attempt %d)", attempt);
@@ -3838,6 +3839,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.ace_proxy_path     = NULL;
     c.mtp_ace_thresh     = 0.0f;
     c.mtp_min_k          = 5U;
+    c.cache_policy       = SC_CACHE_POLICY_S3FIFO;
     return c;
 }
 
@@ -6748,6 +6750,13 @@ static int run_gpu_layer(
         }
     }
     for (uint32_t u = 0; u < n_act; ++u) {
+        if (eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE && il < eng->n_trunk) {
+            float max_rw = 0.0f;
+            for (uint32_t m = 0U; m < M; ++m) {
+                if (act[u].rw[m] > max_rw) max_rw = act[u].rw[m];
+            }
+            sc_cache_record_weight(eng->cache, cl, act[u].eid, max_rw);
+        }
         if (act[u].is_hit_gpu) sc_cache_unpin(eng->cache, cl, act[u].eid);
     }
 
@@ -6797,6 +6806,9 @@ static int forward_chunk_gpu(
     const uint32_t hc_dim  = hc * D;
     const uint32_t pos0    = eng->pos;
     eng->exp_freq_tokens  += M;
+    if (eng->cache && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE) {
+        sc_cache_tick(eng->cache);
+    }
 
     /* 1. Fetch token_embd rows (hot cache / IoRing) & repeat_4 into res_hc via BAR */
     float emb_tmp[SC_MAX_BATCH_GPU * SC_HIDDEN_SIZE];

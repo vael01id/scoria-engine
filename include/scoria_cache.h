@@ -24,6 +24,11 @@ typedef enum {
     SC_CACHE_PRESET_HYBRID_Q4 = 1  /* --backbone-hybrid-q4: 3,970 slots (6,876.88 MiB) */
 } sc_cache_preset_t;
 
+typedef enum {
+    SC_CACHE_POLICY_S3FIFO      = 0,
+    SC_CACHE_POLICY_LEAST_STALE = 1
+} sc_cache_policy_t;
+
 #define SC_CACHE_MAX_SLAB_BYTES     (1730ULL * 1024ULL * 1024ULL) /* <= 1.69 GiB (< 2 GiB RDNA2 limit) */
 #define SC_CACHE_HARD_CEILING_MB    10000.0                       /* 10.0 GB decimal hard ceiling */
 #define SC_CACHE_MAX_SLABS_PER_TP   8U
@@ -55,8 +60,9 @@ typedef struct {
     uint32_t pool_slot_bytes_override[SC_POOL_COUNT];      /* optional slot byte override (0 = default) */
     bool     prefer_free_slot_on_evict;                    /* true -> place new/evicted into freed tier (0 cascade demotes) */
     bool     alloc_tier2_host_ram;    /* true -> VirtualAlloc real pinned RAM for Tier-2 */
-    bool     enable_embd_cache;       /* true -> allocate 4,096-entry hot token_embd cache */
-    uint32_t embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (16384) */
+    bool              enable_embd_cache;       /* true -> allocate 4,096-entry hot token_embd cache */
+    uint32_t          embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (16384) */
+    sc_cache_policy_t eviction_policy;         /* 0 = S3-FIFO (default), 1 = Least-Stale + soft floor */
 } sc_cache_config_t;
 
 typedef struct {
@@ -200,6 +206,8 @@ int sc_cache_unpin(sc_cache_t *cache, uint32_t layer, uint32_t expert_id);
 
 void sc_cache_get_stats(const sc_cache_t *cache, sc_cache_stats_t *out);
 void sc_cache_reset_stats(sc_cache_t *cache);
+void sc_cache_tick(sc_cache_t *cache);
+void sc_cache_record_weight(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, float router_weight);
 
 /* Access embedded hot token_embd row cache (NULL if enable_embd_cache was false). */
 sc_embd_cache_t *sc_cache_embd(sc_cache_t *cache);

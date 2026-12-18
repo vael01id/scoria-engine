@@ -353,6 +353,92 @@ static void test_embd(void) {
     sc_embd_cache_destroy(ec);
 }
 
+/* ---------------- P7-3: skew-aware soft floor + least-stale trace ---------------- */
+
+static uint64_t run_skewed_moe_trace(sc_cache_policy_t pol, uint32_t *out_pool_a_res) {
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[0][SC_POOL_A] = 480U;
+    cfg.explicit_slots[0][SC_POOL_B] = 160U;
+    cfg.eviction_policy = pol;
+
+    sc_cache_t *c = NULL;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P7-3 trace cache pol=%d", (int)pol);
+    if (!c) return UINT64_MAX;
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    #define NEXT_U64() (rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17, rng)
+
+    /* Realistic cacheable Base-256 MoE working set (476 core <= 480 Pool A slots)
+     * under periodic 2-hit prefill/domain-burst waves on deep layers L11..32:
+     * - L3..10 (8 shallow layers): 32 core experts/layer = 256, rw=0.25..0.40
+     * - L11..32 (22 deep layers): 10 core experts/layer = 220, rw=0.08..0.14
+     * - Every 50 steps: 2-pass burst of 8 experts/layer on L11..32 (rw=0.04) that
+     *   triggers Ghost promotions & pollutes global S3-FIFO Main. */
+    const uint32_t STEPS = 2000U;
+    for (uint32_t step = 0U; step < STEPS; ++step) {
+        sc_cache_tick(c);
+        for (uint32_t L = 3U; L <= 32U; ++L) {
+            for (uint32_t k = 0U; k < 4U; ++k) {
+                uint32_t eid;
+                float rw;
+                if (L <= 10U) {
+                    uint32_t rank = (uint32_t)(NEXT_U64() % 32U);
+                    eid = (L * 13U + rank) & 255U;
+                    rw  = (rank < 12U) ? 0.36f : 0.25f;
+                } else {
+                    uint32_t rank = (uint32_t)(NEXT_U64() % 10U);
+                    eid = (L * 7U + rank) & 255U;
+                    rw  = (rank < 4U) ? 0.14f : 0.08f;
+                }
+                if (!sc_cache_lookup(c, L, eid, NULL)) {
+                    sc_cache_insert(c, L, eid, NULL);
+                }
+                sc_cache_record_weight(c, L, eid, rw);
+            }
+        }
+        if ((step % 50U) == 25U) {
+            uint32_t epoch = (step / 50U) * 17U;
+            for (uint32_t pass = 0U; pass < 2U; ++pass) {
+                for (uint32_t L = 11U; L <= 32U; ++L) {
+                    for (uint32_t b = 0U; b < 8U; ++b) {
+                        uint32_t eid = (epoch + L * 11U + 64U + b) & 255U;
+                        if (!sc_cache_lookup(c, L, eid, NULL)) {
+                            sc_cache_insert(c, L, eid, NULL);
+                        }
+                        sc_cache_record_weight(c, L, eid, 0.04f);
+                    }
+                }
+            }
+        }
+    }
+    #undef NEXT_U64
+
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    uint32_t res_a = 0U;
+    for (uint32_t L = 3U; L <= 32U; ++L) {
+        for (uint32_t e = 0U; e < SC_N_EXPERTS; ++e) {
+            if (sc_cache_lookup(c, L, e, NULL)) res_a++;
+        }
+    }
+    if (out_pool_a_res) *out_pool_a_res = res_a;
+    sc_cache_destroy(c);
+    return st.nvme_misses;
+}
+
+static void test_p7_least_stale_skewed_trace(void) {
+    printf("[P7-3 skew-aware soft floor + least-stale]\n");
+    uint32_t res_s3 = 0U, res_ls = 0U;
+    uint64_t miss_s3 = run_skewed_moe_trace(SC_CACHE_POLICY_S3FIFO, &res_s3);
+    uint64_t miss_ls = run_skewed_moe_trace(SC_CACHE_POLICY_LEAST_STALE, &res_ls);
+    double red_pct = 100.0 * ((double)miss_s3 - (double)miss_ls) / (double)(miss_s3 ? miss_s3 : 1ULL);
+    printf("  skewed MoE trace misses: S3-FIFO=%llu vs Least-Stale=%llu (reduction=%.2f%%) | Pool A res=%u/%u\n",
+           (unsigned long long)miss_s3, (unsigned long long)miss_ls, red_pct, res_ls, res_s3);
+    CHECK(res_s3 == 480U && res_ls == 480U, "Pool A residency invariant (%u vs %u)", res_ls, res_s3);
+    CHECK(miss_ls * 100ULL <= miss_s3 * 90ULL, "Least-Stale must reduce NVMe misses >= 10%% (got %.2f%%)", red_pct);
+}
+
 int main(void) {
     test_sizing();
     test_lookup_full();
@@ -360,6 +446,7 @@ int main(void) {
     test_tiers();
     test_scan_resistance();
     test_embd();
+    test_p7_least_stale_skewed_trace();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

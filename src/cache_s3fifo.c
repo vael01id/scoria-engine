@@ -61,13 +61,15 @@ void *sc_alloc_large_or_4k(size_t bytes, bool *out_large) {
 /* --------------- generic S3-FIFO core (Small 10% / Main 90% / Ghost == Main) --------------- */
 
 typedef struct {
-    uint32_t key, slot;
+    uint32_t key, slot, last_step;
+    float    rw_ema;
     uint8_t  freq, in_main, pinned, ref, tier;
 } ent_t;
 
 typedef struct { uint32_t *buf, cap, head, len; } q_t;
 
 static void     q_push(q_t *q, uint32_t v) { q->buf[(q->head + q->len++) % q->cap] = v; }
+static void     q_push_front(q_t *q, uint32_t v) { q->head = (q->head == 0U) ? (q->cap - 1U) : (q->head - 1U); q->buf[q->head] = v; q->len++; }
 static uint32_t q_pop(q_t *q) { uint32_t v = q->buf[q->head]; q->head = (q->head + 1) % q->cap; q->len--; return v; }
 
 typedef struct {
@@ -155,6 +157,13 @@ struct sc_cache {
     sc_cache_stats_t  st;
     sc_embd_cache_t  *embd;
     bool              prefer_free_slot_on_evict;
+    sc_cache_policy_t policy;
+    uint32_t          access_step;
+    uint32_t          layer_res[SC_N_LAYERS];
+    uint32_t          layer_floor[SC_N_LAYERS];
+    uint64_t          layer_hits[SC_N_LAYERS];
+    uint64_t          layer_misses[SC_N_LAYERS];
+    uint64_t          floor_rebalance_ops;
 };
 
 /* Exact preset slot splits [tier][pool]: MiB totals match the plan to the KiB. */
@@ -248,12 +257,15 @@ static void compute_sizing(const sc_cache_config_t *cfg, sc_cache_sizing_t *z) {
     z->total_engine_gb = (z->total_cache_mib + cfg->non_cache_mib) * 1048576.0 / 1e9;
 }
 
+static void rebalance_layer_floors(sc_cache_t *c, uint32_t p);
+
 int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     if (!out || !cfg) return -1;
     *out = NULL;
     sc_cache_t *c = (sc_cache_t *)calloc(1, sizeof(sc_cache_t));
     if (!c) return -1;
     c->prefer_free_slot_on_evict = cfg->prefer_free_slot_on_evict;
+    c->policy = cfg->eviction_policy;
     compute_sizing(cfg, &c->sz);
     memset(c->lookup, 0xFF, sizeof(c->lookup));
 
@@ -311,6 +323,9 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
         sc_embd_cache_create(&c->embd, cfg->embd_cache_cap ? cfg->embd_cache_cap : SC_EMBD_CACHE_DEFAULT_CAP) != 0) {
         sc_cache_destroy(c);
         return -4;
+    }
+    if (c->policy == SC_CACHE_POLICY_LEAST_STALE) {
+        for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) rebalance_layer_floors(c, p);
     }
     *out = c;
     return 0;
@@ -414,6 +429,98 @@ static int32_t take_slot(sc_cache_t *c, uint32_t p, int t, sc_cache_plan_t *pl) 
     return v;
 }
 
+static void rebalance_layer_floors(sc_cache_t *c, uint32_t p) {
+    if (!c || p >= SC_POOL_COUNT || c->sz.pool_slots[p] == 0U) return;
+    double scores[SC_N_LAYERS];
+    double sum = 0.0;
+    uint32_t n_in_pool = 0U;
+    for (uint32_t L = 0U; L < SC_N_LAYERS; ++L) {
+        if ((uint32_t)sc_cache_pool_for_layer(L) != p) {
+            scores[L] = 0.0;
+            continue;
+        }
+        n_in_pool++;
+        double s = (double)(c->layer_hits[L] + 1ULL) / (double)(c->layer_hits[L] + c->layer_misses[L] + 16ULL);
+        if (L <= 8U) s *= 1.35;
+        scores[L] = s;
+        sum += s;
+    }
+    if (n_in_pool == 0U || sum <= 0.0) return;
+    double budget = 0.45 * (double)c->sz.pool_slots[p];
+    uint32_t max_fl = (uint32_t)floor(0.75 * (double)c->sz.pool_slots[p] / (double)n_in_pool * 2.0 + 0.5);
+    if (max_fl == 0U && c->sz.pool_slots[p] >= n_in_pool) max_fl = 1U;
+    for (uint32_t L = 0U; L < SC_N_LAYERS; ++L) {
+        if ((uint32_t)sc_cache_pool_for_layer(L) != p) continue;
+        uint32_t fl = (uint32_t)floor(budget * scores[L] / sum + 0.5);
+        if (fl > max_fl) fl = max_fl;
+        c->layer_floor[L] = fl;
+    }
+}
+
+static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p) {
+    if (c->policy == SC_CACHE_POLICY_S3FIFO) {
+        return s3_evict(&c->s3[p], c->ents, &c->st.promotions);
+    }
+    s3_t *s = &c->s3[p];
+    ent_t *ents = c->ents;
+    for (uint32_t guard = 4U * (s->small.len + s->main.len) + 8U; guard; --guard) {
+        if (s->small.len && (s->small.len >= s->small_cap || !s->main.len)) {
+            uint32_t e = q_pop(&s->small);
+            if (ents[e].freq || ents[e].pinned || ents[e].rw_ema >= 0.20f) {
+                if (ents[e].freq == 0U && !ents[e].pinned) ents[e].rw_ema *= 0.5f;
+                else ents[e].freq = 0;
+                ents[e].in_main = 1;
+                q_push(&s->main, e);
+                c->st.promotions++;
+                continue;
+            }
+            ghost_put(s, ents[e].key);
+            return (int32_t)e;
+        }
+        if (!s->main.len) return -1;
+        uint32_t cands[16], nc = 0U;
+        uint32_t scan = s->main.len;
+        while (scan-- && nc < 16U) {
+            uint32_t e = q_pop(&s->main);
+            if (ents[e].pinned || ents[e].freq >= 2U) {
+                if (!ents[e].pinned) ents[e].freq--;
+                q_push(&s->main, e);
+                continue;
+            }
+            cands[nc++] = e;
+        }
+        if (nc == 0U) continue;
+        uint32_t best_idx = 0U;
+        float best_score = -1.0f;
+        for (uint32_t i = 0U; i < nc; ++i) {
+            uint32_t ci = cands[i];
+            uint32_t L = ents[ci].key >> 8;
+            float age = (float)(c->access_step - ents[ci].last_step + 1U);
+            float f_prot = (ents[ci].freq > 0U) ? (1.0f + 2.0f * (float)ents[ci].freq) : 1.0f;
+            float w_prot = 1.0f + 4.0f * ents[ci].rw_ema;
+            float fl_prot = (c->layer_res[L] <= c->layer_floor[L]) ? 3.0f : 1.0f;
+            float score = age / (f_prot * w_prot * fl_prot);
+            if (score > best_score) {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        for (uint32_t i = nc; i > 0U; --i) {
+            uint32_t idx = i - 1U;
+            if (idx != best_idx) {
+                uint32_t ci = cands[idx];
+                if (ents[ci].freq == 1U &&
+                    (float)(c->access_step - ents[ci].last_step + 1U) > (float)c->sz.pool_slots[p]) {
+                    ents[ci].freq = 0U;
+                }
+                q_push_front(&s->main, ci);
+            }
+        }
+        return (int32_t)cands[best_idx];
+    }
+    return -1;
+}
+
 static bool key_ok(uint32_t layer, uint32_t expert) { return layer < SC_N_LAYERS && expert < SC_N_EXPERTS; }
 
 bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_slot_t *out) {
@@ -423,6 +530,11 @@ bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_sl
     ent_t *e = &c->ents[ei];
     if (e->freq < 3) e->freq++;
     e->ref = 1;
+    e->last_step = ++c->access_step;
+    c->layer_hits[layer]++;
+    if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 0ULL)) {
+        rebalance_layer_floors(c, sc_cache_pool_for_layer(layer));
+    }
     if (e->tier == SC_TIER_1A)      c->st.tier1a_hits++;
     else if (e->tier == SC_TIER_1B) c->st.tier1b_hits++;
     else                            c->st.tier2_hits++;
@@ -439,20 +551,26 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     int32_t ex = c->lookup[layer][expert];
     if (ex >= 0) { pl->target_slot = slot_desc(c, c->ents[ex].tier, p, c->ents[ex].slot, &c->ents[ex]); return 0; }
     if (!c->sz.pool_slots[p]) return -1;
+    c->layer_misses[layer]++;
+    if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 1ULL)) {
+        rebalance_layer_floors(c, p);
+    }
     int evicted_tier = -1;
     if (!c->ent_free_n[p]) {
-        int32_t v = s3_evict(&c->s3[p], c->ents, &c->st.promotions);
+        int32_t v = s3_evict_policy(c, p);
         if (v < 0) return -2;
         ent_t *e = &c->ents[v];
         evicted_tier = (int)e->tier;
         tp_t  *x = &c->tp[e->tier][p];
         x->owner[e->slot] = -1;
         x->free[x->free_n++] = e->slot;
-        c->lookup[e->key >> 8][e->key & 0xFFU] = -1;
+        uint32_t ev_layer = e->key >> 8;
+        c->lookup[ev_layer][e->key & 0xFFU] = -1;
+        if (c->layer_res[ev_layer] > 0U) c->layer_res[ev_layer]--;
         c->ent_free[p][c->ent_free_n[p]++] = (uint32_t)v;
         c->st.evictions++;
         pl->evicted_any = true;
-        pl->evicted_layer = (uint8_t)(e->key >> 8);
+        pl->evicted_layer = (uint8_t)ev_layer;
         pl->evicted_expert = (uint8_t)(e->key & 0xFFU);
     }
     bool gh = ghost_take(&c->s3[p], key);
@@ -482,9 +600,11 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     e->key = key;
     e->tier = (uint8_t)t0;
     e->slot = (uint32_t)s;
+    e->last_step = ++c->access_step;
     s3_admit(&c->s3[p], c->ents, ei, gh);
     c->tp[t0][p].owner[s] = (int32_t)ei;
     c->lookup[layer][expert] = (int32_t)ei;
+    c->layer_res[layer]++;
     c->st.nvme_misses++;
     c->st.bytes_read_nvme += c->sz.pool_slot_bytes[p];
     c->st.ghost_hits += gh;
@@ -526,9 +646,11 @@ int sc_cache_prewarm_slot(
     e->freq    = 1U; /* scan-resistant: survives 1 clock hand pass */
     e->in_main = 1U;
     e->ref     = 1U;
+    e->last_step = ++c->access_step;
     q_push(&c->s3[p].main, ei);
     x->owner[s] = (int32_t)ei;
     c->lookup[layer][expert] = (int32_t)ei;
+    c->layer_res[layer]++;
     if (out_slot) *out_slot = slot_desc(c, (uint32_t)t, p, s, e);
     return 0;
 }
@@ -623,6 +745,14 @@ int sc_cache_unpin(sc_cache_t *c, uint32_t layer, uint32_t expert) {
 
 void sc_cache_get_stats(const sc_cache_t *c, sc_cache_stats_t *o) { if (c && o) *o = c->st; }
 void sc_cache_reset_stats(sc_cache_t *c) { if (c) memset(&c->st, 0, sizeof(c->st)); }
+void sc_cache_tick(sc_cache_t *c) { if (c) c->access_step++; }
+void sc_cache_record_weight(sc_cache_t *c, uint32_t layer, uint32_t expert, float router_weight) {
+    if (!c || !key_ok(layer, expert) || router_weight <= 0.0f) return;
+    int32_t ei = c->lookup[layer][expert];
+    if (ei < 0) return;
+    ent_t *e = &c->ents[ei];
+    e->rw_ema = (e->rw_ema > 0.0f) ? (0.7f * e->rw_ema + 0.3f * router_weight) : router_weight;
+}
 sc_embd_cache_t *sc_cache_embd(sc_cache_t *c) { return c ? c->embd : NULL; }
 
 /* --------------- hot token_embd row cache (4,096 x 2,176 B Q8_0 = 8.5 MiB) --------------- */
