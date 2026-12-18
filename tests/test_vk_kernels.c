@@ -2085,6 +2085,53 @@ static void run_p6_bench(harness_t *h) {
             sc_vk_pipeline_destroy(&h->ctx, &p);
         }
     }
+    /* 5. moe_gemm_prefill (Class 0 IQ4_XS+Q4_K, 8 experts x M=16) */
+    {
+        typedef struct {
+            uint64_t gate_bda, up_bda, down_bda, x_q8_bda, inter_bda, inter_q8_bda, out_bda;
+            uint32_t M;
+            uint32_t tok_pack[4];
+            float    rw[16];
+            uint32_t pad;
+        } pf_desc_t;
+        typedef struct { uint64_t desc_bda, cb_bda; uint32_t hidden, ff_dim; } pf_pc_t;
+        for (uint32_t stg = 0u; stg < 2u; ++stg) {
+            sc_vk_pipeline_t p;
+            uint32_t sv[2] = { 0u, stg };
+            VkSpecializationMapEntry se[2] = { {0,0,4}, {1,4,4} };
+            VkSpecializationInfo si = { 2, se, sizeof(sv), sv };
+            if (!load_pipe(h, "moe_gemm_prefill.spv", sizeof(pf_pc_t), 32, &si, &p)) continue;
+            sc_vk_slab_reset_bump(&vram);
+            uint32_t cnt = 8u;
+            VkDeviceAddress g_bda, u_bda, d_bda, x_bda, i_bda, iq_bda, o_bda, desc_bda;
+            pf_desc_t *dp = NULL;
+            uint64_t gu_sz = 512ULL * 8ULL * sizeof(sc_block_iq4_xs_t);
+            uint64_t dn_sz = 2048ULL * 2ULL * sizeof(sc_block_q4_k_t);
+            sc_vk_slab_suballoc(&vram, gu_sz, 256, NULL, &g_bda, NULL);
+            sc_vk_slab_suballoc(&vram, gu_sz, 256, NULL, &u_bda, NULL);
+            sc_vk_slab_suballoc(&vram, dn_sz, 256, NULL, &d_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 64ULL * 64ULL * sizeof(sc_block_q8_1_t), 256, NULL, &x_bda, NULL);
+            sc_vk_slab_suballoc(&vram, cnt * 16ULL * 512ULL * 4ULL, 256, NULL, &i_bda, NULL);
+            sc_vk_slab_suballoc(&vram, cnt * 16ULL * 16ULL * sizeof(sc_block_q8_1_t), 256, NULL, &iq_bda, NULL);
+            sc_vk_slab_suballoc(&vram, cnt * 16ULL * 2048ULL * 4ULL, 256, NULL, &o_bda, NULL);
+            sc_vk_slab_reset_bump(&h->arena);
+            sc_vk_slab_suballoc(&h->arena, cnt * sizeof(pf_desc_t), 64, NULL, &desc_bda, (void **)&dp);
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                memset(&dp[k], 0, sizeof(pf_desc_t));
+                dp[k].gate_bda = g_bda; dp[k].up_bda = u_bda; dp[k].down_bda = d_bda;
+                dp[k].x_q8_bda = x_bda; dp[k].inter_bda = i_bda + k * 16ULL * 512ULL * 4ULL;
+                dp[k].inter_q8_bda = iq_bda + k * 16ULL * 16ULL * sizeof(sc_block_q8_1_t);
+                dp[k].out_bda = o_bda + k * 16ULL * 2048ULL * 4ULL;
+                dp[k].M = 16u;
+                for (uint32_t m = 0u; m < 16u; ++m) { dp[k].tok_pack[m >> 2u] |= (m & 0xFFu) << ((m & 3u) << 3u); dp[k].rw[m] = 0.25f; }
+            }
+            pf_pc_t pc = { desc_bda, 0ULL, 2048u, 512u };
+            uint32_t gx = (stg == 0u) ? (512u / 2u) : (2048u / 4u);
+            double dt = bench_dispatch_ms(h, qp, &p, &pc, gx, cnt, 1u, 40u);
+            printf("  moe_gemm_prefill Class0 stg=%u (8xM=16): %.4f ms\n", stg, dt);
+            sc_vk_pipeline_destroy(&h->ctx, &p);
+        }
+    }
 
     vkDestroyQueryPool(h->ctx.device, qp, NULL);
     sc_vk_slab_free(&h->ctx, &vram);

@@ -1577,6 +1577,89 @@ static void test_p4_4_asd_and_suffix_tree(void) {
     printf("PASS: P4-4 SuffixDecoding CPU Suffix Tree + ASD Regret Gate (lossless=0.0e+00, DP path, cum-cap, protected)\n");
 }
 
+typedef struct {
+    uint32_t pos;
+    uint32_t mtp_calls;
+} tr_mock_t;
+
+static int tr_mock_fb_noop(void *c, const int32_t *t, uint32_t n, float *l, float *h) {
+    (void)c; (void)t; (void)n; (void)l; (void)h;
+    return 0;
+}
+
+static int tr_mock_fb_top3(void *c, const int32_t *tokens, uint32_t n, int32_t *out_top3, float *out_regrets) {
+    tr_mock_t *tm = (tr_mock_t *)c;
+    for (uint32_t i = 0U; i < n; ++i) {
+        int32_t x = tokens[i];
+        int32_t y = (x + 1) & 7;
+        out_top3[i * 3U + 0U] = y;
+        out_top3[i * 3U + 1U] = (y + 1) & 7;
+        out_top3[i * 3U + 2U] = (y + 2) & 7;
+        if (out_regrets && i + 1U < n) out_regrets[i] = 0.0f;
+    }
+    tm->pos += n;
+    return 0;
+}
+
+static int tr_mock_mtp_top3(void *c, int32_t tok, uint32_t step_idx, uint32_t h_sel, int32_t out_top3[3]) {
+    (void)step_idx; (void)h_sel;
+    tr_mock_t *tm = (tr_mock_t *)c;
+    tm->mtp_calls++;
+    int32_t y = (tok + 1) & 7;
+    out_top3[0] = y; out_top3[1] = (y + 1) & 7; out_top3[2] = (y + 2) & 7;
+    return 0;
+}
+
+static int tr_mock_trunc(void *c, uint32_t new_pos) {
+    ((tr_mock_t *)c)->pos = new_pos;
+    return 0;
+}
+
+static void test_p6_5_token_recycling(void) {
+    tr_mock_t tm = { 0U, 0U };
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.ctx = &tm; be.vocab_size = 16U; be.h_dim = 0U;
+    be.forward_batch = tr_mock_fb_noop;
+    be.forward_batch_greedy_top3 = tr_mock_fb_top3;
+    be.mtp_step_greedy_top3 = tr_mock_mtp_top3;
+    be.state_truncate = tr_mock_trunc;
+
+    sc_spec_config_t cfg = sc_spec_default_config();
+    cfg.max_draft_k = 1U; cfg.pld_max_k = 3U; cfg.adaptive_k = false; cfg.enable_prompt_lookup = false;
+    sc_spec_ctx_t *spec = NULL;
+    CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p6-5 tr create");
+
+    /* Seed prompt with repeated transitions only at hits=1 initially; after 2 observations TR takes over */
+    const int32_t prompt[4] = { 0, 1, 2, 3 };
+    CHECK(sc_spec_reset(spec, prompt, 4U, 4U, NULL) == 0, "p6-5 tr reset");
+    tm.pos = 4U;
+
+    sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+    int32_t cur = 4;
+    int32_t emitted[40];
+    uint32_t n_emit = 0U;
+    while (n_emit < 32U) {
+        int32_t step_out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+        int n = sc_spec_step(spec, cur, &sp, step_out, &info);
+        CHECK(n >= 1, "p6-5 tr step");
+        for (int i = 0; i < n && n_emit < 32U; ++i) emitted[n_emit++] = step_out[i];
+        cur = step_out[n - 1];
+    }
+    sc_spec_stats_t st;
+    sc_spec_get_stats(spec, &st);
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        CHECK(emitted[i] == (int32_t)((5U + i) & 7U), "p6-5 tr lossless mismatch at %u: got %d", i, emitted[i]);
+    }
+    CHECK(st.tr_drafted > 0ULL && st.tr_accepted == st.tr_drafted && st.avg_tokens_per_step > 2.5,
+          "p6-5 expected TR hits & >2.5 tok/step (tr=%llu/%llu avg=%.2f mtp_calls=%u)",
+          (unsigned long long)st.tr_accepted, (unsigned long long)st.tr_drafted, st.avg_tokens_per_step, tm.mtp_calls);
+    sc_spec_free(spec);
+    printf("PASS: P6-5 Token Recycling L3 <2MB Top-3 adjacency (tr=%llu/%llu, avg=%.2f tok/step, mtp_calls=%u, lossless)\n",
+           (unsigned long long)st.tr_accepted, (unsigned long long)st.tr_drafted, st.avg_tokens_per_step, tm.mtp_calls);
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -1586,6 +1669,7 @@ int main(void) {
     test_pld_persistent_corpus();
     test_unified_pld_mtp_fallback();
     test_p4_4_asd_and_suffix_tree();
+    test_p6_5_token_recycling();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

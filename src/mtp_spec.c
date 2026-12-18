@@ -70,6 +70,28 @@ typedef struct {
 
 #define SC_SPARSE_PROB_MAX 256U
 
+#define SC_TR_UNI_CAP      65536U /* 65536 * 16 B = 1.00 MiB */
+#define SC_TR_UNI_MASK     (SC_TR_UNI_CAP - 1U)
+#define SC_TR_BI_CAP       32768U /* 32768 * 16 B = 0.50 MiB -> total 1.50 MiB (< 2 MB L3!) */
+#define SC_TR_BI_MASK      (SC_TR_BI_CAP - 1U)
+
+typedef struct {
+    int32_t key_p1;  /* tok + 1 (0 = empty) */
+    int32_t cand[3]; /* Top-3 target candidates (c0, c1, c2) */
+} sc_tr_uni_t;       /* 16 bytes */
+
+typedef struct {
+    uint64_t key;    /* splitmix64((prev, cur)) | 1 (0 = empty) */
+    int32_t  next;
+    uint8_t  hits;
+    uint8_t  pad[3];
+} sc_tr_bi_t;        /* 16 bytes */
+
+typedef struct {
+    sc_tr_uni_t uni[SC_TR_UNI_CAP];
+    sc_tr_bi_t  bi[SC_TR_BI_CAP];
+} sc_tok_recycle_t;  /* 1.50 MiB */
+
 typedef struct {
     uint32_t n;
     int32_t  id[SC_SPARSE_PROB_MAX];
@@ -96,6 +118,7 @@ struct sc_spec_ctx {
     uint32_t  pld_h4[SC_PLD_HT_SIZE];
     sc_pld_corpus_entry_t *pld_corpus; /* optional 65536-entry persistent cross-session table */
     sc_suffix_tree_t      *suffix_tree; /* optional SuffixDecoding CPU suffix tree */
+    sc_tok_recycle_t      *tok_recycle; /* P6-5: L3 <2 MB Top-3 adjacency table */
 
     /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
     float    *last_h;
@@ -123,6 +146,8 @@ struct sc_spec_ctx {
     uint64_t mtp_accepted;
     uint64_t pld_drafted;
     uint64_t pld_accepted;
+    uint64_t tr_drafted;
+    uint64_t tr_accepted;
     uint64_t asd_accepted;
 };
 
@@ -602,6 +627,74 @@ static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_
         return pld_corpus_lookup(ctx, max_k, out_draft, high_conf_only);
     }
     return 0U;
+}
+
+static inline uint32_t tr_hash1(int32_t tok) {
+    uint32_t x = (uint32_t)tok * 2654435761U;
+    x ^= x >> 16;
+    return x & SC_TR_UNI_MASK;
+}
+
+static inline uint64_t tr_key2(int32_t prev, int32_t cur) {
+    uint64_t k = ((uint64_t)(uint32_t)prev << 32) | (uint32_t)cur;
+    return splitmix64_mix(k) | 1ULL;
+}
+
+static void tr_update_uni(sc_tok_recycle_t *tr, int32_t tok, int32_t c0, int32_t c1, int32_t c2) {
+    if (!tr || tok < 0) return;
+    sc_tr_uni_t *e = &tr->uni[tr_hash1(tok)];
+    e->key_p1  = tok + 1;
+    e->cand[0] = c0;
+    e->cand[1] = c1;
+    e->cand[2] = c2;
+}
+
+static void tr_update_bi(sc_tok_recycle_t *tr, int32_t prev, int32_t cur, int32_t next) {
+    if (!tr || prev < 0 || cur < 0 || next < 0) return;
+    uint64_t hk = tr_key2(prev, cur);
+    sc_tr_bi_t *e = &tr->bi[(uint32_t)hk & SC_TR_BI_MASK];
+    if (e->key == hk) {
+        if (e->next == next) {
+            if (e->hits < 255U) e->hits++;
+        } else if (e->hits <= 1U) {
+            e->next = next;
+            e->hits = 1U;
+        } else {
+            e->hits--;
+        }
+    } else {
+        e->key  = hk;
+        e->next = next;
+        e->hits = 1U;
+    }
+}
+
+static uint32_t tr_lookup_chain(
+    const sc_tok_recycle_t *tr,
+    int32_t                 prev,
+    int32_t                 cur,
+    uint8_t                 min_hits,
+    uint32_t                max_k,
+    int32_t                *out_draft
+) {
+    if (!tr || prev < 0 || cur < 0 || max_k == 0U || !out_draft) return 0U;
+    uint32_t k = 0U;
+    while (k < max_k) {
+        uint64_t hk = tr_key2(prev, cur);
+        const sc_tr_bi_t *e = &tr->bi[(uint32_t)hk & SC_TR_BI_MASK];
+        if (e->key != hk || e->hits < min_hits || e->next < 0) break;
+        if (k == 0U && min_hits <= 2U) {
+            const sc_tr_uni_t *u = &tr->uni[tr_hash1(cur)];
+            if (u->key_p1 != cur + 1 ||
+                (u->cand[0] != e->next && u->cand[1] != e->next && u->cand[2] != e->next)) {
+                break;
+            }
+        }
+        out_draft[k++] = e->next;
+        prev = cur;
+        cur  = e->next;
+    }
+    return k;
 }
 
 /* ---- Exact greedy & stochastic sampling helpers ---- */
@@ -1100,6 +1193,13 @@ int sc_spec_create(
             return -2;
         }
     }
+    if (ctx->cfg.max_draft_k > 0U || ctx->cfg.enable_prompt_lookup) {
+        ctx->tok_recycle = (sc_tok_recycle_t *)calloc(1U, sizeof(sc_tok_recycle_t));
+        if (!ctx->tok_recycle) {
+            sc_spec_free(ctx);
+            return -2;
+        }
+    }
 
     *out_ctx = ctx;
     return 0;
@@ -1110,6 +1210,7 @@ void sc_spec_free(sc_spec_ctx_t *ctx) {
     free(ctx->hist);
     free(ctx->pld_corpus);
     st_free(ctx->suffix_tree);
+    free(ctx->tok_recycle);
     free(ctx->last_h);
     free(ctx->h_all);
     free(ctx->h_mtp[0]);
@@ -1133,6 +1234,8 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->mtp_accepted   = 0ULL;
     ctx->pld_drafted    = 0ULL;
     ctx->pld_accepted   = 0ULL;
+    ctx->tr_drafted     = 0ULL;
+    ctx->tr_accepted    = 0ULL;
     ctx->asd_accepted   = 0ULL;
     ctx->ema_accept     = 0.6f;
     ctx->pld_ema        = 0.7f;
@@ -1161,6 +1264,7 @@ int sc_spec_reset(
         memset(ctx->pld_h4, 0, sizeof(ctx->pld_h4));
     }
     if (ctx->suffix_tree) st_reset(ctx->suffix_tree);
+    if (ctx->tok_recycle) memset(ctx->tok_recycle, 0, sizeof(*ctx->tok_recycle));
     if (prompt_tokens && n_prompt > 0U) {
         if (hist_reserve(ctx, n_prompt) != 0) return -2;
         memcpy(ctx->hist, prompt_tokens, n_prompt * sizeof(int32_t));
@@ -1172,6 +1276,11 @@ int sc_spec_reset(
             }
         } else if (ctx->pld_corpus) {
             for (size_t i = 3U; i < n_prompt; ++i) pld_corpus_index_at(ctx, i);
+        }
+        if (ctx->tok_recycle && n_prompt >= 3U) {
+            for (size_t i = 2U; i < n_prompt; ++i) {
+                tr_update_bi(ctx->tok_recycle, prompt_tokens[i - 2U], prompt_tokens[i - 1U], prompt_tokens[i]);
+            }
         }
     }
     ctx->pos         = start_pos;
@@ -1197,6 +1306,8 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
     out_stats->mtp_accepted   = ctx->mtp_accepted;
     out_stats->pld_drafted    = ctx->pld_drafted;
     out_stats->pld_accepted   = ctx->pld_accepted;
+    out_stats->tr_drafted     = ctx->tr_drafted;
+    out_stats->tr_accepted    = ctx->tr_accepted;
     out_stats->asd_accepted   = ctx->asd_accepted;
     out_stats->current_k      = ctx->cur_k;
     out_stats->ema_accept_rate = ctx->ema_accept;
@@ -1204,6 +1315,8 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
         ? (double)ctx->mtp_accepted / (double)ctx->mtp_drafted : 0.0;
     out_stats->pld_accept_rate = ctx->pld_drafted
         ? (double)ctx->pld_accepted / (double)ctx->pld_drafted : 0.0;
+    out_stats->tr_accept_rate = ctx->tr_drafted
+        ? (double)ctx->tr_accepted / (double)ctx->tr_drafted : 0.0;
     out_stats->overall_accept_rate = ctx->total_drafted
         ? (double)ctx->total_accepted / (double)ctx->total_drafted : 0.0;
     out_stats->avg_tokens_per_step = ctx->total_steps
@@ -1361,16 +1474,22 @@ int sc_spec_step(
     /* Snapshot clean pre-step state before drafting/verifying whenever drafting is enabled */
     const uint32_t pld_k = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
     const bool use_gpu_greedy = greedy && !has_penalty &&
-                                (use_asd ? (ctx->be.forward_batch_greedy_regret != NULL)
-                                         : (ctx->be.forward_batch_greedy != NULL));
+                                ((ctx->be.forward_batch_greedy_top3 != NULL) ||
+                                 (use_asd ? (ctx->be.forward_batch_greedy_regret != NULL)
+                                          : (ctx->be.forward_batch_greedy != NULL)));
     const bool has_mtp = (ctx->cur_k > 0U) &&
-                         (use_gpu_greedy ? (ctx->be.mtp_step_greedy != NULL) : (ctx->be.mtp_step != NULL)) &&
+                         (use_gpu_greedy
+                              ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL)
+                              : (ctx->be.mtp_step != NULL)) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
     const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_mtp;
     if (may_draft && ctx->be.state_capture) {
         int crc = ctx->be.state_capture(ctx->be.ctx, ctx->be.snap);
         if (crc != 0) return crc;
     }
+
+    uint8_t draft_kind[SC_SPEC_MAX_K]; /* 0 = MTP, 1 = PLD, 2 = TR */
+    memset(draft_kind, 0, sizeof(draft_kind));
 
     /* 1. Phase 6 / P4-4 SuffixDecoding Tree or O(1) Prompt-Lookup N-gram draft */
     uint32_t k_pld = 0U;
@@ -1386,21 +1505,44 @@ int sc_spec_step(
             k_pld     = k_drafted;
             if (k_drafted > 0U) {
                 draft_source = SC_DRAFT_PLD;
+                for (uint32_t j = 0U; j < k_drafted; ++j) draft_kind[j] = 1U;
             }
+        }
+    }
+
+    /* 1b. P6-5 Token Recycling (0.0 ms L3 <2 MB Top-3 adjacency pre-MTP chain) */
+    const int32_t prev_ctx_tok = (ctx->hist_len >= 2U) ? ctx->hist[ctx->hist_len - 2U] : -1;
+    if (k_drafted == 0U && ctx->tok_recycle && prev_ctx_tok >= 0 && (pld_k > 0U || ctx->cur_k > 0U)) {
+        uint32_t tr_cap = pld_k > 0U ? pld_k : ctx->cur_k;
+        if (tr_cap > 3U) tr_cap = 3U;
+        uint32_t k_tr = tr_lookup_chain(ctx->tok_recycle, prev_ctx_tok, cur_tok, 2U, tr_cap, batch + 1U);
+        if (k_tr > 0U) {
+            for (uint32_t j = 0U; j < k_tr; ++j) draft_kind[j] = 2U;
+            k_drafted    = k_tr;
+            draft_source = SC_DRAFT_TR;
         }
     }
 
     /* 2. Phase 5 Iterative 1-layer MTP draft fallback / unified fill for remaining slots */
     if (has_mtp && k_drafted < ctx->cur_k) {
+        const uint32_t k_pre = k_drafted;
         const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
         for (uint32_t j = 0U; j < ctx->cur_k; ++j) {
             const int32_t d_in = batch[j];
             if (use_gpu_greedy) {
                 int32_t d_tok = 0;
-                int mrc = ctx->be.mtp_step_greedy(ctx->be.ctx, d_in, j, ctx->last_h_slot, &d_tok);
+                int mrc = 0;
+                if (ctx->be.mtp_step_greedy_top3) {
+                    int32_t mt3[3] = { -1, -1, -1 };
+                    mrc = ctx->be.mtp_step_greedy_top3(ctx->be.ctx, d_in, j, ctx->last_h_slot, mt3);
+                    d_tok = mt3[0];
+                } else {
+                    mrc = ctx->be.mtp_step_greedy(ctx->be.ctx, d_in, j, ctx->last_h_slot, &d_tok);
+                }
                 if (mrc != 0) break;
-                if (j >= k_pld) {
+                if (j >= k_pre) {
                     batch[1U + j] = d_tok;
+                    draft_kind[j] = 0U;
                     k_drafted++;
                 }
             } else {
@@ -1408,7 +1550,7 @@ int sc_spec_step(
                 int mrc = ctx->be.mtp_step(ctx->be.ctx, d_in, h_in, ctx->draft_logits, h_out);
                 if (mrc != 0) break;
 
-                if (j >= k_pld) {
+                if (j >= k_pre) {
                     int32_t d_tok = 0;
                     if (greedy) {
                         d_tok = has_penalty
@@ -1423,25 +1565,46 @@ int sc_spec_step(
                               : sample_from_probs(ctx, q_buf);
                     }
                     batch[1U + j] = d_tok;
+                    draft_kind[j] = 0U;
                     k_drafted++;
                 }
                 h_in = h_out;
             }
         }
-        if (k_pld == 0U && k_drafted > 0U) {
+        if (k_pre == 0U && k_drafted > 0U) {
             draft_source = SC_DRAFT_MTP;
         }
+    }
+
+    /* 2b. P6-5 Associative Token Recycling extension within M <= 4 (0.0 ms GPU cost!) */
+    if (ctx->tok_recycle && k_drafted > 0U && k_drafted < 3U && draft_source != SC_DRAFT_TR) {
+        uint32_t k_ext = tr_lookup_chain(ctx->tok_recycle, batch[k_drafted - 1U], batch[k_drafted],
+                                         2U, 3U - k_drafted, batch + 1U + k_drafted);
+        for (uint32_t j = 0U; j < k_ext; ++j) draft_kind[k_drafted + j] = 2U;
+        k_drafted += k_ext;
     }
 
     /* 3. Batched target verification: [cur_tok, draft_0, ..., draft_{k-1}] in ONE call */
     const uint32_t n_batch = 1U + k_drafted;
     int32_t greedy_ids[1U + SC_SPEC_MAX_K];
+    int32_t top3_ids[(1U + SC_SPEC_MAX_K) * 3U];
+    bool    has_top3 = false;
     float   step_regrets[1U + SC_SPEC_MAX_K];
     memset(step_regrets, 0, sizeof(step_regrets));
     if (use_gpu_greedy) {
-        int frc = use_asd
+        int frc = 0;
+        if (ctx->be.forward_batch_greedy_top3) {
+            frc = ctx->be.forward_batch_greedy_top3(ctx->be.ctx, batch, n_batch, top3_ids,
+                                                    use_asd ? step_regrets : NULL);
+            if (frc == 0) {
+                has_top3 = true;
+                for (uint32_t m = 0U; m < n_batch; ++m) greedy_ids[m] = top3_ids[m * 3U];
+            }
+        } else {
+            frc = use_asd
                 ? ctx->be.forward_batch_greedy_regret(ctx->be.ctx, batch, n_batch, greedy_ids, step_regrets)
                 : ctx->be.forward_batch_greedy(ctx->be.ctx, batch, n_batch, greedy_ids);
+        }
         if (frc != 0) return frc;
     } else {
         int frc = ctx->be.forward_batch(
@@ -1523,7 +1686,7 @@ int sc_spec_step(
             const double  p_d  = d_ok ? (double)(sp_t ? sparse_prob_of(&ctx->target_sp, d) : ctx->target_probs[d]) : 0.0;
             const double  u    = rng_uniform01(&ctx->rng);
 
-            if (i < k_pld) {
+            if (draft_kind[i] != 0U) {
                 /* Point-mass draft Q(d)=1: accept w.p. P(d); else ASD gate or residual P(x)/(1-P(d)) */
                 if (d_ok && u < p_d) {
                     out_tokens[accepted++] = d;
@@ -1673,6 +1836,19 @@ verify_done:
 
     ctx->pos = new_pos;
 
+    /* Populate L3 Token Recycling adjacency table from verified target Top-3 + accepted bigrams */
+    if (ctx->tok_recycle) {
+        for (uint32_t i = 0U; i <= accepted; ++i) {
+            if (has_top3) {
+                const int32_t *t3 = &top3_ids[i * 3U];
+                tr_update_uni(ctx->tok_recycle, batch[i], t3[0], t3[1], t3[2]);
+            }
+            int32_t prev = (i > 0U) ? batch[i - 1U] : prev_ctx_tok;
+            int32_t nxt  = (i < accepted) ? out_tokens[i] : next_tok;
+            if (prev >= 0) tr_update_bi(ctx->tok_recycle, prev, batch[i], nxt);
+        }
+    }
+
     /* Append accepted drafts to history (next_tok will be appended on the next step as cur_tok) */
     for (uint32_t i = 0U; i < accepted; ++i) {
         if (hist_push(ctx, out_tokens[i]) != 0) return -2;
@@ -1683,13 +1859,25 @@ verify_done:
     ctx->total_emitted  += (uint64_t)n_emitted;
     ctx->total_drafted  += (uint64_t)k_drafted;
     ctx->total_accepted += (uint64_t)accepted;
-    const uint32_t k_mtp   = (k_drafted > k_pld) ? (k_drafted - k_pld) : 0U;
-    const uint32_t acc_pld = (accepted < k_pld) ? accepted : k_pld;
-    const uint32_t acc_mtp = accepted - acc_pld;
+    uint32_t k_mtp = 0U, acc_pld = 0U, acc_mtp = 0U, k_tr = 0U, acc_tr = 0U;
+    for (uint32_t j = 0U; j < k_drafted; ++j) {
+        bool acc = (j < accepted);
+        if (draft_kind[j] == 1U) {
+            if (acc) acc_pld++;
+        } else if (draft_kind[j] == 2U) {
+            k_tr++;
+            if (acc) acc_tr++;
+        } else {
+            k_mtp++;
+            if (acc) acc_mtp++;
+        }
+    }
     ctx->pld_drafted  += (uint64_t)k_pld;
     ctx->pld_accepted += (uint64_t)acc_pld;
     ctx->mtp_drafted  += (uint64_t)k_mtp;
     ctx->mtp_accepted += (uint64_t)acc_mtp;
+    ctx->tr_drafted   += (uint64_t)k_tr;
+    ctx->tr_accepted  += (uint64_t)acc_tr;
 
     if (has_mtp && k_pld > 0U) {
         const float prate = (float)acc_pld / (float)k_pld;

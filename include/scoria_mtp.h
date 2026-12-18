@@ -12,7 +12,8 @@
 typedef enum {
     SC_DRAFT_NONE = 0,
     SC_DRAFT_MTP  = 1,
-    SC_DRAFT_PLD  = 2
+    SC_DRAFT_PLD  = 2,
+    SC_DRAFT_TR   = 3
 } sc_draft_source_t;
 
 /* Backend-agnostic vtable implemented by cpu_ref or vk_engine. */
@@ -64,6 +65,8 @@ typedef struct sc_spec_backend {
     int (*forward_batch_greedy)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_argmax_ids);
     int (*mtp_step_greedy)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t *out_argmax_id);
     int (*forward_batch_greedy_regret)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_argmax_ids, float *out_regrets);
+    int (*forward_batch_greedy_top3)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_top3_ids, float *out_regrets);
+    int (*mtp_step_greedy_top3)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t out_top3_ids[3]);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -105,11 +108,14 @@ typedef struct {
     uint64_t mtp_accepted;
     uint64_t pld_drafted;
     uint64_t pld_accepted;
+    uint64_t tr_drafted;
+    uint64_t tr_accepted;
     uint64_t asd_accepted;
     uint32_t current_k;
     float    ema_accept_rate;
     double   mtp_accept_rate;
     double   pld_accept_rate;
+    double   tr_accept_rate;
     double   overall_accept_rate;
     double   avg_tokens_per_step;
 } sc_spec_stats_t;

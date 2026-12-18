@@ -177,6 +177,14 @@ int sc_engine_forward_greedy_regret(
     float         *out_regrets /* [n_tokens - 1]: max(0, logit_top1 - logit_draft) */
 );
 
+int sc_engine_forward_greedy_top3_regret(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    int32_t       *out_top3_ids, /* [n_tokens * 3] */
+    float         *out_regrets   /* optional [n_tokens - 1] */
+);
+
 int sc_engine_mtp_step_greedy(
     sc_engine_t *eng,
     int32_t      token,

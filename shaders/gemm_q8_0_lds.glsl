@@ -92,6 +92,80 @@ void main() {
     uint blk_u    = lane * 9u;
     float sc      = pc.scale;
 
+    if (nb == 64u) {
+        uvec4 q0_0 = uvec4(0u), q1_0 = uvec4(0u), q0_1 = uvec4(0u), q1_1 = uvec4(0u);
+        float dw0 = 0.0, dw1 = 0.0;
+        if (has0) {
+            load_q8_blk(pc.w_bda, pc.pad, nb, r0, lane, q0_0, q1_0, dw0);
+            if (has1) load_q8_blk(pc.w_bda, pc.pad, nb, r1, lane, q0_1, q1_1, dw1);
+        }
+
+        for (uint m0 = 0u; m0 < pc.M; m0 += 8u) {
+            uint m_cnt = min(8u, pc.M - m0);
+            uint n_v4  = m_cnt * 144u;
+            for (uint i = tid; i < n_v4; i += 256u) {
+                uint tm     = i / 144u;
+                uint j4     = i - tm * 144u;
+                uint x4_idx = (((m0 + tm) * nb) * 9u) >> 2u;
+                uvec4 v     = X4.d[x4_idx + j4];
+                uint dst    = tm * 576u + (j4 << 2u);
+                s_x[dst + 0u] = v.x; s_x[dst + 1u] = v.y; s_x[dst + 2u] = v.z; s_x[dst + 3u] = v.w;
+            }
+            barrier();
+
+            if (has0) {
+                if (m_cnt == 8u) {
+                    vec4 a0_0 = vec4(0.0), a1_0 = vec4(0.0);
+                    vec4 a0_1 = vec4(0.0), a1_1 = vec4(0.0);
+                    #define Q8_LDS_STEP(tm, c0, c1) { \
+                        uint off = (tm) * 576u + blk_u; \
+                        float xd = unpackHalf2x16(s_x[off]).x; \
+                        int x0 = int(s_x[off + 1u]), x1 = int(s_x[off + 2u]), x2 = int(s_x[off + 3u]), x3 = int(s_x[off + 4u]); \
+                        int x4 = int(s_x[off + 5u]), x5 = int(s_x[off + 6u]), x6 = int(s_x[off + 7u]), x7 = int(s_x[off + 8u]); \
+                        c0 = dw0 * xd * float(dot_q8_lds(q0_0, q1_0, x0, x1, x2, x3, x4, x5, x6, x7)); \
+                        c1 = dw1 * xd * float(dot_q8_lds(q0_1, q1_1, x0, x1, x2, x3, x4, x5, x6, x7)); \
+                    }
+                    Q8_LDS_STEP(0u, a0_0.x, a0_1.x) Q8_LDS_STEP(1u, a0_0.y, a0_1.y)
+                    Q8_LDS_STEP(2u, a0_0.z, a0_1.z) Q8_LDS_STEP(3u, a0_0.w, a0_1.w)
+                    Q8_LDS_STEP(4u, a1_0.x, a1_1.x) Q8_LDS_STEP(5u, a1_0.y, a1_1.y)
+                    Q8_LDS_STEP(6u, a1_0.z, a1_1.z) Q8_LDS_STEP(7u, a1_0.w, a1_1.w)
+                    #undef Q8_LDS_STEP
+                    a0_0 = sg_add_v4(a0_0); a1_0 = sg_add_v4(a1_0);
+                    a0_1 = sg_add_v4(a0_1); a1_1 = sg_add_v4(a1_1);
+                    if (subgroupElect()) {
+                        store_row_t4(Y, m0 + 0u, pc.N, row0, a0_0, sc, pc.accum);
+                        store_row_t4(Y, m0 + 4u, pc.N, row0, a1_0, sc, pc.accum);
+                        if (has1) {
+                            store_row_t4(Y, m0 + 0u, pc.N, row0 + 1u, a0_1, sc, pc.accum);
+                            store_row_t4(Y, m0 + 4u, pc.N, row0 + 1u, a1_1, sc, pc.accum);
+                        }
+                    }
+                } else {
+                    for (uint tm = 0u; tm < m_cnt; ++tm) {
+                        uint off = tm * 576u + blk_u;
+                        float xd = unpackHalf2x16(s_x[off]).x;
+                        int x0 = int(s_x[off + 1u]), x1 = int(s_x[off + 2u]), x2 = int(s_x[off + 3u]), x3 = int(s_x[off + 4u]);
+                        int x4 = int(s_x[off + 5u]), x5 = int(s_x[off + 6u]), x6 = int(s_x[off + 7u]), x7 = int(s_x[off + 8u]);
+                        float s0 = subgroupAdd(dw0 * xd * float(dot_q8_lds(q0_0, q1_0, x0, x1, x2, x3, x4, x5, x6, x7)));
+                        float s1 = subgroupAdd(dw1 * xd * float(dot_q8_lds(q0_1, q1_1, x0, x1, x2, x3, x4, x5, x6, x7)));
+                        if (subgroupElect()) {
+                            uint yb = (m0 + tm) * pc.N;
+                            if (pc.accum != 0u) {
+                                Y.d[yb + row0] += s0 * sc;
+                                if (has1) Y.d[yb + row0 + 1u] += s1 * sc;
+                            } else {
+                                Y.d[yb + row0] = s0 * sc;
+                                if (has1) Y.d[yb + row0 + 1u] = s1 * sc;
+                            }
+                        }
+                    }
+                }
+            }
+            if (m0 + 8u < pc.M) barrier();
+        }
+        return;
+    }
+
     for (uint m0 = 0u; m0 < pc.M; m0 += 8u) {
         uint m_cnt = min(8u, pc.M - m0);
         uint n_v4  = m_cnt * 144u;

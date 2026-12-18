@@ -119,55 +119,111 @@ void main() {
         barrier();
 
         if (has0) {
-            for (uint tm = 0u; tm < m_cnt; ++tm) {
-                uint b = tm * tok_u2 + pair_u2;
-                uvec2 w0 = s_x2[b + 0u];
-                uvec2 w1 = s_x2[b + 1u];
-                uvec2 w2 = s_x2[b + 2u];
-                uvec2 w3 = s_x2[b + 3u];
-                uvec2 w4 = s_x2[b + 4u];
-                vec2 dl = unpackHalf2x16(w0.x);
-                int q0 = int(w0.y), q1 = int(w1.x), q2 = int(w1.y), q3 = int(w2.x);
-                int q4 = int(w2.y), q5 = int(w3.x), q6 = int(w3.y), q7 = int(w4.x);
+            for (uint tm0 = 0u; tm0 < m_cnt; tm0 += 4u) {
+                uint rem = m_cnt - tm0;
+                if (rem >= 4u) {
+                    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+                    #define Q4_LDS_STEP(k, c0, c1) { \
+                        uint b = (tm0 + (k)) * tok_u2 + pair_u2; \
+                        uvec2 w0 = s_x2[b + 0u], w1 = s_x2[b + 1u], w2 = s_x2[b + 2u], w3 = s_x2[b + 3u], w4 = s_x2[b + 4u]; \
+                        vec2 dl = unpackHalf2x16(w0.x); \
+                        int q0 = int(w0.y), q1 = int(w1.x), q2 = int(w1.y), q3 = int(w2.x); \
+                        int q4 = int(w2.y), q5 = int(w3.x), q6 = int(w3.y), q7 = int(w4.x); \
+                        int d0l = dotPacked4x8EXT(int(lo0_0.x), q0) + dotPacked4x8EXT(int(lo0_0.y), q1) \
+                                + dotPacked4x8EXT(int(lo0_0.z), q2) + dotPacked4x8EXT(int(lo0_0.w), q3) \
+                                + dotPacked4x8EXT(int(lo1_0.x), q4) + dotPacked4x8EXT(int(lo1_0.y), q5) \
+                                + dotPacked4x8EXT(int(lo1_0.z), q6) + dotPacked4x8EXT(int(lo1_0.w), q7); \
+                        int d1l = dotPacked4x8EXT(int(lo0_1.x), q0) + dotPacked4x8EXT(int(lo0_1.y), q1) \
+                                + dotPacked4x8EXT(int(lo0_1.z), q2) + dotPacked4x8EXT(int(lo0_1.w), q3) \
+                                + dotPacked4x8EXT(int(lo1_1.x), q4) + dotPacked4x8EXT(int(lo1_1.y), q5) \
+                                + dotPacked4x8EXT(int(lo1_1.z), q6) + dotPacked4x8EXT(int(lo1_1.w), q7); \
+                        float t0l = ds0_0 * dl.x * float(d0l) - ms0_0 * dl.y; \
+                        float t1l = ds0_1 * dl.x * float(d1l) - ms0_1 * dl.y; \
+                        uvec2 w5 = s_x2[b + 5u], w6 = s_x2[b + 6u], w7 = s_x2[b + 7u], w8 = s_x2[b + 8u]; \
+                        vec2 dh = unpackHalf2x16(w4.y); \
+                        q0 = int(w5.x); q1 = int(w5.y); q2 = int(w6.x); q3 = int(w6.y); \
+                        q4 = int(w7.x); q5 = int(w7.y); q6 = int(w8.x); q7 = int(w8.y); \
+                        int d0h = dotPacked4x8EXT(int(hi0_0.x), q0) + dotPacked4x8EXT(int(hi0_0.y), q1) \
+                                + dotPacked4x8EXT(int(hi0_0.z), q2) + dotPacked4x8EXT(int(hi0_0.w), q3) \
+                                + dotPacked4x8EXT(int(hi1_0.x), q4) + dotPacked4x8EXT(int(hi1_0.y), q5) \
+                                + dotPacked4x8EXT(int(hi1_0.z), q6) + dotPacked4x8EXT(int(hi1_0.w), q7); \
+                        int d1h = dotPacked4x8EXT(int(hi0_1.x), q0) + dotPacked4x8EXT(int(hi0_1.y), q1) \
+                                + dotPacked4x8EXT(int(hi0_1.z), q2) + dotPacked4x8EXT(int(hi0_1.w), q3) \
+                                + dotPacked4x8EXT(int(hi1_1.x), q4) + dotPacked4x8EXT(int(hi1_1.y), q5) \
+                                + dotPacked4x8EXT(int(hi1_1.z), q6) + dotPacked4x8EXT(int(hi1_1.w), q7); \
+                        c0 = t0l + (ds1_0 * dh.x * float(d0h) - ms1_0 * dh.y); \
+                        c1 = t1l + (ds1_1 * dh.x * float(d1h) - ms1_1 * dh.y); \
+                    }
+                    Q4_LDS_STEP(0u, acc0.x, acc1.x)
+                    Q4_LDS_STEP(1u, acc0.y, acc1.y)
+                    Q4_LDS_STEP(2u, acc0.z, acc1.z)
+                    Q4_LDS_STEP(3u, acc0.w, acc1.w)
+                    #undef Q4_LDS_STEP
+                    acc0 = vec4(subgroupAdd(acc0.x), subgroupAdd(acc0.y), subgroupAdd(acc0.z), subgroupAdd(acc0.w));
+                    acc1 = vec4(subgroupAdd(acc1.x), subgroupAdd(acc1.y), subgroupAdd(acc1.z), subgroupAdd(acc1.w));
+                    if (subgroupElect()) {
+                        uint ym = m0 + tm0;
+                        if (pc.accum != 0u) {
+                            Y.d[(ym + 0u) * pc.N + row0] += acc0.x * sc; Y.d[(ym + 1u) * pc.N + row0] += acc0.y * sc;
+                            Y.d[(ym + 2u) * pc.N + row0] += acc0.z * sc; Y.d[(ym + 3u) * pc.N + row0] += acc0.w * sc;
+                            if (has1) {
+                                Y.d[(ym + 0u) * pc.N + row0 + 1u] += acc1.x * sc; Y.d[(ym + 1u) * pc.N + row0 + 1u] += acc1.y * sc;
+                                Y.d[(ym + 2u) * pc.N + row0 + 1u] += acc1.z * sc; Y.d[(ym + 3u) * pc.N + row0 + 1u] += acc1.w * sc;
+                            }
+                        } else {
+                            Y.d[(ym + 0u) * pc.N + row0] = acc0.x * sc; Y.d[(ym + 1u) * pc.N + row0] = acc0.y * sc;
+                            Y.d[(ym + 2u) * pc.N + row0] = acc0.z * sc; Y.d[(ym + 3u) * pc.N + row0] = acc0.w * sc;
+                            if (has1) {
+                                Y.d[(ym + 0u) * pc.N + row0 + 1u] = acc1.x * sc; Y.d[(ym + 1u) * pc.N + row0 + 1u] = acc1.y * sc;
+                                Y.d[(ym + 2u) * pc.N + row0 + 1u] = acc1.z * sc; Y.d[(ym + 3u) * pc.N + row0 + 1u] = acc1.w * sc;
+                            }
+                        }
+                    }
+                } else {
+                    for (uint tm = tm0; tm < m_cnt; ++tm) {
+                        uint b = tm * tok_u2 + pair_u2;
+                        uvec2 w0 = s_x2[b + 0u], w1 = s_x2[b + 1u], w2 = s_x2[b + 2u], w3 = s_x2[b + 3u], w4 = s_x2[b + 4u];
+                        vec2 dl = unpackHalf2x16(w0.x);
+                        int q0 = int(w0.y), q1 = int(w1.x), q2 = int(w1.y), q3 = int(w2.x);
+                        int q4 = int(w2.y), q5 = int(w3.x), q6 = int(w3.y), q7 = int(w4.x);
 
-                int d0l = dotPacked4x8EXT(int(lo0_0.x), q0) + dotPacked4x8EXT(int(lo0_0.y), q1)
-                        + dotPacked4x8EXT(int(lo0_0.z), q2) + dotPacked4x8EXT(int(lo0_0.w), q3)
-                        + dotPacked4x8EXT(int(lo1_0.x), q4) + dotPacked4x8EXT(int(lo1_0.y), q5)
-                        + dotPacked4x8EXT(int(lo1_0.z), q6) + dotPacked4x8EXT(int(lo1_0.w), q7);
-                int d1l = dotPacked4x8EXT(int(lo0_1.x), q0) + dotPacked4x8EXT(int(lo0_1.y), q1)
-                        + dotPacked4x8EXT(int(lo0_1.z), q2) + dotPacked4x8EXT(int(lo0_1.w), q3)
-                        + dotPacked4x8EXT(int(lo1_1.x), q4) + dotPacked4x8EXT(int(lo1_1.y), q5)
-                        + dotPacked4x8EXT(int(lo1_1.z), q6) + dotPacked4x8EXT(int(lo1_1.w), q7);
-                float t0l = ds0_0 * dl.x * float(d0l) - ms0_0 * dl.y;
-                float t1l = ds0_1 * dl.x * float(d1l) - ms0_1 * dl.y;
+                        int d0l = dotPacked4x8EXT(int(lo0_0.x), q0) + dotPacked4x8EXT(int(lo0_0.y), q1)
+                                + dotPacked4x8EXT(int(lo0_0.z), q2) + dotPacked4x8EXT(int(lo0_0.w), q3)
+                                + dotPacked4x8EXT(int(lo1_0.x), q4) + dotPacked4x8EXT(int(lo1_0.y), q5)
+                                + dotPacked4x8EXT(int(lo1_0.z), q6) + dotPacked4x8EXT(int(lo1_0.w), q7);
+                        int d1l = dotPacked4x8EXT(int(lo0_1.x), q0) + dotPacked4x8EXT(int(lo0_1.y), q1)
+                                + dotPacked4x8EXT(int(lo0_1.z), q2) + dotPacked4x8EXT(int(lo0_1.w), q3)
+                                + dotPacked4x8EXT(int(lo1_1.x), q4) + dotPacked4x8EXT(int(lo1_1.y), q5)
+                                + dotPacked4x8EXT(int(lo1_1.z), q6) + dotPacked4x8EXT(int(lo1_1.w), q7);
+                        float t0l = ds0_0 * dl.x * float(d0l) - ms0_0 * dl.y;
+                        float t1l = ds0_1 * dl.x * float(d1l) - ms0_1 * dl.y;
 
-                uvec2 w5 = s_x2[b + 5u];
-                uvec2 w6 = s_x2[b + 6u];
-                uvec2 w7 = s_x2[b + 7u];
-                uvec2 w8 = s_x2[b + 8u];
-                vec2 dh = unpackHalf2x16(w4.y);
-                q0 = int(w5.x); q1 = int(w5.y); q2 = int(w6.x); q3 = int(w6.y);
-                q4 = int(w7.x); q5 = int(w7.y); q6 = int(w8.x); q7 = int(w8.y);
+                        uvec2 w5 = s_x2[b + 5u], w6 = s_x2[b + 6u], w7 = s_x2[b + 7u], w8 = s_x2[b + 8u];
+                        vec2 dh = unpackHalf2x16(w4.y);
+                        q0 = int(w5.x); q1 = int(w5.y); q2 = int(w6.x); q3 = int(w6.y);
+                        q4 = int(w7.x); q5 = int(w7.y); q6 = int(w8.x); q7 = int(w8.y);
 
-                int d0h = dotPacked4x8EXT(int(hi0_0.x), q0) + dotPacked4x8EXT(int(hi0_0.y), q1)
-                        + dotPacked4x8EXT(int(hi0_0.z), q2) + dotPacked4x8EXT(int(hi0_0.w), q3)
-                        + dotPacked4x8EXT(int(hi1_0.x), q4) + dotPacked4x8EXT(int(hi1_0.y), q5)
-                        + dotPacked4x8EXT(int(hi1_0.z), q6) + dotPacked4x8EXT(int(hi1_0.w), q7);
-                int d1h = dotPacked4x8EXT(int(hi0_1.x), q0) + dotPacked4x8EXT(int(hi0_1.y), q1)
-                        + dotPacked4x8EXT(int(hi0_1.z), q2) + dotPacked4x8EXT(int(hi0_1.w), q3)
-                        + dotPacked4x8EXT(int(hi1_1.x), q4) + dotPacked4x8EXT(int(hi1_1.y), q5)
-                        + dotPacked4x8EXT(int(hi1_1.z), q6) + dotPacked4x8EXT(int(hi1_1.w), q7);
+                        int d0h = dotPacked4x8EXT(int(hi0_0.x), q0) + dotPacked4x8EXT(int(hi0_0.y), q1)
+                                + dotPacked4x8EXT(int(hi0_0.z), q2) + dotPacked4x8EXT(int(hi0_0.w), q3)
+                                + dotPacked4x8EXT(int(hi1_0.x), q4) + dotPacked4x8EXT(int(hi1_0.y), q5)
+                                + dotPacked4x8EXT(int(hi1_0.z), q6) + dotPacked4x8EXT(int(hi1_0.w), q7);
+                        int d1h = dotPacked4x8EXT(int(hi0_1.x), q0) + dotPacked4x8EXT(int(hi0_1.y), q1)
+                                + dotPacked4x8EXT(int(hi0_1.z), q2) + dotPacked4x8EXT(int(hi0_1.w), q3)
+                                + dotPacked4x8EXT(int(hi1_1.x), q4) + dotPacked4x8EXT(int(hi1_1.y), q5)
+                                + dotPacked4x8EXT(int(hi1_1.z), q6) + dotPacked4x8EXT(int(hi1_1.w), q7);
 
-                float sum0 = subgroupAdd(t0l + (ds1_0 * dh.x * float(d0h) - ms1_0 * dh.y));
-                float sum1 = subgroupAdd(t1l + (ds1_1 * dh.x * float(d1h) - ms1_1 * dh.y));
-                if (subgroupElect()) {
-                    uint yb = (m0 + tm) * pc.N;
-                    if (pc.accum != 0u) {
-                        Y.d[yb + row0] += sum0 * sc;
-                        if (has1) Y.d[yb + row0 + 1u] += sum1 * sc;
-                    } else {
-                        Y.d[yb + row0] = sum0 * sc;
-                        if (has1) Y.d[yb + row0 + 1u] = sum1 * sc;
+                        float sum0 = subgroupAdd(t0l + (ds1_0 * dh.x * float(d0h) - ms1_0 * dh.y));
+                        float sum1 = subgroupAdd(t1l + (ds1_1 * dh.x * float(d1h) - ms1_1 * dh.y));
+                        if (subgroupElect()) {
+                            uint yb = (m0 + tm) * pc.N;
+                            if (pc.accum != 0u) {
+                                Y.d[yb + row0] += sum0 * sc;
+                                if (has1) Y.d[yb + row0 + 1u] += sum1 * sc;
+                            } else {
+                                Y.d[yb + row0] = sum0 * sc;
+                                if (has1) Y.d[yb + row0 + 1u] = sum1 * sc;
+                            }
+                        }
                     }
                 }
             }

@@ -78,8 +78,16 @@ static int vk_fb_greedy_regret(void *ctx, const int32_t *toks, uint32_t n, int32
     return sc_engine_forward_greedy_regret((sc_engine_t *)ctx, toks, n, out_ids, out_regrets);
 }
 
+static int vk_fb_greedy_top3(void *ctx, const int32_t *toks, uint32_t n, int32_t *out_top3, float *out_regrets) {
+    return sc_engine_forward_greedy_top3_regret((sc_engine_t *)ctx, toks, n, out_top3, out_regrets);
+}
+
 static int vk_mtp_greedy(void *ctx, int32_t tok, uint32_t step_idx, uint32_t h_sel, int32_t *out_id) {
     return sc_engine_mtp_step_greedy((sc_engine_t *)ctx, tok, step_idx, h_sel, out_id);
+}
+
+static int vk_mtp_greedy_top3(void *ctx, int32_t tok, uint32_t step_idx, uint32_t h_sel, int32_t out_top3[3]) {
+    return sc_engine_mtp_step_greedy_top3((sc_engine_t *)ctx, tok, step_idx, h_sel, out_top3);
 }
 
 static int vk_trunc(void *ctx, uint32_t new_pos) {
@@ -1984,7 +1992,9 @@ int main(int argc, char **argv) {
         .state_truncate       = vk_trunc,
         .forward_batch_greedy        = vk_fb_greedy,
         .mtp_step_greedy             = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy : NULL,
-        .forward_batch_greedy_regret = vk_fb_greedy_regret
+        .forward_batch_greedy_regret = vk_fb_greedy_regret,
+        .forward_batch_greedy_top3   = vk_fb_greedy_top3,
+        .mtp_step_greedy_top3        = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy_top3 : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");
@@ -2329,12 +2339,14 @@ int main(int argc, char **argv) {
             sc_spec_stats_t ss;
             sc_spec_get_stats(app.spec, &ss);
             fprintf(stderr,
-                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu) | ASD=%llu\n",
+                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu) | TR accept=%.1f%% (%llu/%llu) | ASD=%llu\n",
                     (unsigned long long)ss.total_steps, (unsigned long long)ss.total_emitted,
                     ss.avg_tokens_per_step, ss.mtp_accept_rate * 100.0,
                     (unsigned long long)ss.mtp_accepted, (unsigned long long)ss.mtp_drafted,
                     ss.pld_accept_rate * 100.0,
                     (unsigned long long)ss.pld_accepted, (unsigned long long)ss.pld_drafted,
+                    ss.tr_accept_rate * 100.0,
+                    (unsigned long long)ss.tr_accepted, (unsigned long long)ss.tr_drafted,
                     (unsigned long long)ss.asd_accepted);
         }
     }

@@ -36,6 +36,24 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer ExpDescBuf {
     ExpDesc d[];
 };
 
+struct PfGemmDescQuant {
+    uint64_t gate_bda;
+    uint64_t up_bda;
+    uint64_t down_bda;
+    uint64_t x_q8_bda;
+    uint64_t inter_bda;
+    uint64_t inter_q8_bda;
+    uint64_t out_bda;
+    uint     M;
+    uint     tok_pack[4];
+    float    rw[16];
+    uint     pad;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer PfGemmDescQuantBuf {
+    PfGemmDescQuant d[];
+};
+
 layout(push_constant) uniform Push {
     uint64_t exp_bda;    /* mode 0: F32 [max_u, M, D]; mode 1: g F32; mode 2: ExpDescBuf */
     uint64_t shexp_bda;  /* mode 0: F32 [M, D]; mode 1: u F32 */
@@ -123,12 +141,24 @@ void main() {
     uint nb   = pc.D >> 5u;
     uint blk  = gl_WorkGroupID.x * 4u + sg;
 
-    if (pc.mode == 2u) {
-        ExpDesc ed = ExpDescBuf(pc.exp_bda).d[gl_WorkGroupID.z];
-        if (blk >= nb || m >= ed.M) return;
+    if (pc.mode == 2u || pc.mode == 6u) {
+        uint64_t src_bda, dst_bda;
+        uint ed_M;
+        if (pc.mode == 2u) {
+            ExpDesc ed = ExpDescBuf(pc.exp_bda).d[gl_WorkGroupID.z];
+            src_bda = ed.inter_bda;
+            dst_bda = ed.inter_q8_bda;
+            ed_M    = ed.M;
+        } else {
+            PfGemmDescQuant gd = PfGemmDescQuantBuf(pc.exp_bda).d[gl_WorkGroupID.z];
+            src_bda = gd.inter_bda;
+            dst_bda = gd.inter_q8_bda;
+            ed_M    = gd.M;
+        }
+        if (blk >= nb || m >= ed_M) return;
 
-        F32Buf       SRC = F32Buf(ed.inter_bda);
-        BlockQ8_1Buf DST = BlockQ8_1Buf(ed.inter_q8_bda);
+        F32Buf       SRC = F32Buf(src_bda);
+        BlockQ8_1Buf DST = BlockQ8_1Buf(dst_bda);
         float v    = SRC.d[m * pc.D + blk * 32u + lane];
         float amax = subgroupMax(abs(v));
         float d    = amax / 127.0;

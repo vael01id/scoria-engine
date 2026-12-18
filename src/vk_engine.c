@@ -29,7 +29,7 @@
 
 #define SC_MAX_BATCH_GPU        4U
 #define SC_SPEC_MAX_VERIFY_M    12U
-#define SC_PF_SUB               64U
+#define SC_PF_SUB               128U
 #define SC_PF_GEMM_RPT          2U
 #define SC_PREFILL_MAX_P        512U
 #define SC_MAX_RES_SLABS        6U
@@ -1705,54 +1705,64 @@ static void cmd_matvec_rows(
             return;
         }
         if ((mat->type == SC_TYPE_Q4_K || mat->type == SC_TYPE_Q8_0) && M <= SC_PF_SUB) {
-            /* Q4_K processes 2 subblocks/lane (n_pairs = K/64): Wave32 has 100% active lanes at K=2048
-             * (2x compute vs Wave64 with 32 dead lanes) and stays bit-exact with W64; K>=4096 uses W64. */
-            bool w64 = (eng->vk.max_subgroup_size >= 64U) &&
-                       ((mat->type == SC_TYPE_Q4_K) ? (mat->ne0 >= 4096U) : (mat->ne0 >= 2048U));
-            bool m64 = (M > 16U);
-            const sc_vk_pipeline_t *pg;
-            if (m64) {
-                pg = (mat->type == SC_TYPE_Q4_K)
-                    ? (mat->is_q4k_soa
-                        ? (w64 ? &eng->p_gemm_q4_k_soa_m64_w64 : &eng->p_gemm_q4_k_soa_m64)
-                        : (w64 ? &eng->p_gemm_q4_k_m64_w64     : &eng->p_gemm_q4_k_m64))
-                    : (w64 ? &eng->p_gemm_q8_0_m64_w64 : &eng->p_gemm_q8_0_m64);
-            } else {
-                pg = (mat->type == SC_TYPE_Q4_K)
-                    ? (mat->is_q4k_soa
-                        ? (w64 ? &eng->p_gemm_q4_k_soa_w64 : &eng->p_gemm_q4_k_soa)
-                        : (w64 ? &eng->p_gemm_q4_k_w64     : &eng->p_gemm_q4_k))
-                    : (w64 ? &eng->p_gemm_q8_0_w64 : &eng->p_gemm_q8_0);
+            const uint64_t x_stride = (uint64_t)(mat->ne0 >> 5U) * 36ULL;
+            const uint64_t y_stride = (uint64_t)row_count * 4ULL;
+            for (uint32_t m0 = 0U; m0 < M; m0 += 64U) {
+                uint32_t sm = M - m0;
+                if (sm > 64U) sm = 64U;
+                bool w64 = (eng->vk.max_subgroup_size >= 64U) &&
+                           ((mat->type == SC_TYPE_Q4_K) ? (mat->ne0 >= 4096U) : (mat->ne0 >= 2048U));
+                bool m64 = (sm > 16U);
+                const sc_vk_pipeline_t *pg;
+                if (m64) {
+                    pg = (mat->type == SC_TYPE_Q4_K)
+                        ? (mat->is_q4k_soa
+                            ? (w64 ? &eng->p_gemm_q4_k_soa_m64_w64 : &eng->p_gemm_q4_k_soa_m64)
+                            : (w64 ? &eng->p_gemm_q4_k_m64_w64     : &eng->p_gemm_q4_k_m64))
+                        : (w64 ? &eng->p_gemm_q8_0_m64_w64 : &eng->p_gemm_q8_0_m64);
+                } else {
+                    pg = (mat->type == SC_TYPE_Q4_K)
+                        ? (mat->is_q4k_soa
+                            ? (w64 ? &eng->p_gemm_q4_k_soa_w64 : &eng->p_gemm_q4_k_soa)
+                            : (w64 ? &eng->p_gemm_q4_k_w64     : &eng->p_gemm_q4_k))
+                        : (w64 ? &eng->p_gemm_q8_0_w64 : &eng->p_gemm_q8_0);
+                }
+                pc_matvec_t pc = {
+                    .w_bda = w_bda,
+                    .x_bda = x_use + (uint64_t)m0 * x_stride,
+                    .y_bda = y_f32 + (uint64_t)m0 * y_stride,
+                    .N     = row_count,
+                    .K     = mat->ne0,
+                    .M     = sm,
+                    .accum = accum,
+                    .scale = scale,
+                    .pad   = pad
+                };
+                uint32_t rows_per_wg = m64 ? SC_PF_GEMM_RPT : (128U / (pg->subgroup_size ? pg->subgroup_size : 32U));
+                uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
+                sc_vk_cmd_dispatch(cmd, pg, &pc, gx, 1U, 1U);
             }
-            pc_matvec_t pc = {
-                .w_bda = w_bda,
-                .x_bda = x_use,
-                .y_bda = y_f32,
-                .N     = row_count,
-                .K     = mat->ne0,
-                .M     = M,
-                .accum = accum,
-                .scale = scale,
-                .pad   = pad
-            };
-            uint32_t rows_per_wg = m64 ? SC_PF_GEMM_RPT : (128U / (pg->subgroup_size ? pg->subgroup_size : 32U));
-            uint32_t gx = (row_count + rows_per_wg - 1U) / rows_per_wg;
-            sc_vk_cmd_dispatch(cmd, pg, &pc, gx, 1U, 1U);
             return;
         }
         if (mat->type == SC_TYPE_F32 && M <= SC_PF_SUB) {
-            pc_matvec_t pc = {
-                .w_bda = w_bda,
-                .x_bda = x_use,
-                .y_bda = y_f32,
-                .N     = row_count,
-                .K     = mat->ne0,
-                .M     = M,
-                .accum = accum,
-                .scale = scale,
-                .pad   = pad
-            };
-            sc_vk_cmd_dispatch(cmd, &eng->p_gemm_f32_m64, &pc, row_count, 1U, 1U);
+            const uint64_t x_stride = (uint64_t)mat->ne0 * 4ULL;
+            const uint64_t y_stride = (uint64_t)row_count * 4ULL;
+            for (uint32_t m0 = 0U; m0 < M; m0 += 64U) {
+                uint32_t sm = M - m0;
+                if (sm > 64U) sm = 64U;
+                pc_matvec_t pc = {
+                    .w_bda = w_bda,
+                    .x_bda = x_use + (uint64_t)m0 * x_stride,
+                    .y_bda = y_f32 + (uint64_t)m0 * y_stride,
+                    .N     = row_count,
+                    .K     = mat->ne0,
+                    .M     = sm,
+                    .accum = accum,
+                    .scale = scale,
+                    .pad   = pad
+                };
+                sc_vk_cmd_dispatch(cmd, &eng->p_gemm_f32_m64, &pc, row_count, 1U, 1U);
+            }
             return;
         }
         const uint64_t x_stride = mat_needs_q8_1(mat->type)
@@ -3379,8 +3389,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     }
     eng->live_state_slot = eng->ckpt_cap;
 
-    /* 4. Allocate Compute Scratch slab (heap[0], 72 MiB for P=512 + SC_PF_SUB=64 Phase A + P6-3 indirect) */
-    uint64_t scratch_sz = 72ULL * 1024ULL * 1024ULL;
+    /* 4. Allocate Compute Scratch slab (heap[0], 88 MiB for P=512 + SC_PF_SUB=128 Phase A + P6-3 indirect) */
+    uint64_t scratch_sz = 88ULL * 1024ULL * 1024ULL;
     if (!sc_vk_slab_alloc(&eng->vk, scratch_sz, SC_VK_MEM_DEVICE_LOCAL, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &eng->scratch_slab)) {
         set_err(err_buf, err_cap, "scratch_slab alloc failed");
         return -4;
@@ -7108,6 +7118,16 @@ int sc_engine_forward_greedy_regret(
     return forward_greedy_impl(eng, tokens, n_tokens, out_argmax_ids, false, out_regrets);
 }
 
+int sc_engine_forward_greedy_top3_regret(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    int32_t       *out_top3_ids,
+    float         *out_regrets
+) {
+    return forward_greedy_impl(eng, tokens, n_tokens, out_top3_ids, true, out_regrets);
+}
+
 /* ---- Fast Expert-Grouped Batched Prefill (P = 5..64, Sorted High-QD IoRing + 4-Tok Load-Once MoE) ---- */
 
 typedef struct {
@@ -7209,7 +7229,7 @@ static void cmd_dispatch_pf_gemm_descs(
     const uint32_t F = eng->hp.moe_ff_dim;
     const uint64_t inter_stride    = 16ULL * (F > 512U ? F : 512U) * 4ULL;
     const uint64_t inter_q8_stride = 16ULL * ((F > 512U ? F : 512U) / 32ULL) * 36ULL;
-    const uint32_t max_conc        = 8U; /* 8 * 32 KiB = 256 KiB <= 264 KiB in bda_moe_inter */
+    const uint32_t max_conc        = (SC_MAX_ACTIVE_EXPS * SC_MAX_BATCH_GPU) / 16U; /* 10 * 32 KiB = 320 KiB <= slot 40 sh_inter */
 
     const sc_vk_pipeline_t *p0 = &eng->p_moe_gemm_pf[exp_class][0];
     const sc_vk_pipeline_t *p1 = &eng->p_moe_gemm_pf[exp_class][1];
@@ -7224,7 +7244,9 @@ static void cmd_dispatch_pf_gemm_descs(
         uint32_t cnt = n_descs - off;
         if (cnt > max_conc) cnt = max_conc;
         if (off > 0U) sc_vk_cmd_barrier_compute(cmd);
+        uint32_t max_m = 1U;
         for (uint32_t k = 0U; k < cnt; ++k) {
+            if (descs[off + k].M > max_m) max_m = descs[off + k].M;
             descs[off + k].inter_bda    = eng->bda_moe_inter    + (uint64_t)k * inter_stride;
             descs[off + k].inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)k * inter_q8_stride;
         }
@@ -7238,9 +7260,11 @@ static void cmd_dispatch_pf_gemm_descs(
         sc_vk_cmd_dispatch(cmd, p0, &pc, gx0, cnt, 1U);
         sc_vk_cmd_barrier_compute(cmd);
 
-        for (uint32_t k = 0U; k < cnt; ++k) {
-            cmd_quant_q8_1(eng, cmd, descs[off + k].inter_bda, descs[off + k].inter_q8_bda, F, descs[off + k].M);
-        }
+        pc_moe_reduce_t pm5 = {
+            .exp_bda = chunk_bda, .shexp_bda = 0ULL, .map_bda = 0ULL, .res_hc_bda = 0ULL, .inj_bda = 0ULL,
+            .D = F, .hc = eng->hp.hc_count, .M = max_m, .top_k = 0U, .mode = 6U
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm5, ((F >> 5U) + 3U) / 4U, max_m, cnt);
         sc_vk_cmd_barrier_compute(cmd);
 
         sc_vk_cmd_dispatch(cmd, p1, &pc, gx1, cnt, 1U);
@@ -7687,7 +7711,7 @@ static int forward_prefill_chunk_gpu(
                 const uint32_t n_hkv = hp->n_heads_kv;
                 const uint32_t hdim  = hp->key_length;
                 const uint32_t kpool = (uint32_t)hp->compress_ratios[il];
-                const uint64_t qoff0 = 573440ULL + (uint64_t)sb * 4096ULL;
+                const uint64_t qoff0 = 573440ULL + (uint64_t)sb * 8192ULL;
                 uint8_t       *qptr0 = eng->bar_pf_ctrl_ptr + qoff0;
                 VkDeviceAddress qbda0 = eng->bar_pf_ctrl_bda + qoff0;
 
