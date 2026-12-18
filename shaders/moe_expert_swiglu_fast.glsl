@@ -53,13 +53,6 @@ layout(push_constant) uniform Push {
     float    rw3;
 } pc;
 
-uint sc_iq4_b(uint n) {
-    uint w = ((n & 8u) != 0u)
-           ? (((n & 4u) != 0u) ? 0x71594535u : 0x26190D01u)
-           : (((n & 4u) != 0u) ? 0xF6EADDCFu : 0xBFAD9881u);
-    return bitfieldExtract(w, int((n & 3u) << 3u), 8);
-}
-
 void dot_q4k_m4(
     uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
     BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
@@ -145,19 +138,14 @@ void dot_q2k_m4(
     float ms1   = dd.y * float((sc16 >> 12u) & 0xFu);
 
     uint qbase = base32 + 4u + n2 * 8u;
-    uint q0 = (W32.d[qbase + 0u] >> nsh) & 0x03030303u;
-    uint q1 = (W32.d[qbase + 1u] >> nsh) & 0x03030303u;
-    uint q2 = (W32.d[qbase + 2u] >> nsh) & 0x03030303u;
-    uint q3 = (W32.d[qbase + 3u] >> nsh) & 0x03030303u;
-    uint q4 = (W32.d[qbase + 4u] >> nsh) & 0x03030303u;
-    uint q5 = (W32.d[qbase + 5u] >> nsh) & 0x03030303u;
-    uint q6 = (W32.d[qbase + 6u] >> nsh) & 0x03030303u;
-    uint q7 = (W32.d[qbase + 7u] >> nsh) & 0x03030303u;
+    U32Vec4A4Buf Q4 = U32Vec4A4Buf(w_bda + uint64_t(qbase) * 4ul);
+    uvec4 v0 = (Q4.d[0] >> nsh) & uvec4(0x03030303u);
+    uvec4 v1 = (Q4.d[1] >> nsh) & uvec4(0x03030303u);
 
-    a0 += dot_q2k_sub_x(q0, q1, q2, q3, q4, q5, q6, q7, ds0, ds1, ms0, ms1, x0);
-    if (MAX_M > 1u && M > 1u) a1 += dot_q2k_sub_x(q0, q1, q2, q3, q4, q5, q6, q7, ds0, ds1, ms0, ms1, x1);
-    if (MAX_M > 2u && M > 2u) a2 += dot_q2k_sub_x(q0, q1, q2, q3, q4, q5, q6, q7, ds0, ds1, ms0, ms1, x2);
-    if (MAX_M > 3u && M > 3u) a3 += dot_q2k_sub_x(q0, q1, q2, q3, q4, q5, q6, q7, ds0, ds1, ms0, ms1, x3);
+    a0 += dot_q2k_sub_x(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, ds0, ds1, ms0, ms1, x0);
+    if (MAX_M > 1u && M > 1u) a1 += dot_q2k_sub_x(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, ds0, ds1, ms0, ms1, x1);
+    if (MAX_M > 2u && M > 2u) a2 += dot_q2k_sub_x(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, ds0, ds1, ms0, ms1, x2);
+    if (MAX_M > 3u && M > 3u) a3 += dot_q2k_sub_x(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, ds0, ds1, ms0, ms1, x3);
 }
 
 void dot_gate_up_m4(

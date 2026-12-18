@@ -362,6 +362,25 @@ typedef struct {
 } pc_deltanet_t;
 
 typedef struct {
+    uint64_t qkv_in_bda;
+    uint64_t qkv_out_bda;
+    uint64_t state_bda;
+    uint64_t w_conv_or_z;
+    uint64_t ba_bda;
+    uint64_t ssm_dt_bda;
+    uint64_t ssm_a_bda;
+    uint64_t ssm_norm_bda;
+    uint32_t M;
+    uint32_t mode;
+    float    eps;
+    uint32_t n_k_heads;
+    uint64_t ckpt_bda;
+    uint64_t ckpt_stride;
+    uint32_t n_save;
+    uint32_t out_q8;
+} pc_deltanet_ckpt_t;
+
+typedef struct {
     uint64_t a_bda;
     uint64_t b_bda;
     uint64_t c_bda;
@@ -1517,12 +1536,490 @@ static void test_moe_router_and_rmsnorm_rope(harness_t *h) {
     sc_vk_pipeline_destroy(&h->ctx, &p_rr);
 }
 
+static void gen_q2_k(sc_block_q2_k_t *dst, uint32_t n_blocks, float scale) {
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        dst[b].d    = f32_to_fp16(scale);
+        dst[b].dmin = f32_to_fp16(scale * 0.5f);
+        for (int i = 0; i < 16; ++i) {
+            uint8_t sc = (uint8_t)(1u + (rand_u32() % 15u));
+            uint8_t mn = (uint8_t)(rand_u32() % 8u);
+            dst[b].scales[i] = (uint8_t)((sc & 0xFu) | ((mn & 0xFu) << 4u));
+        }
+        for (int i = 0; i < 64; ++i) dst[b].qs[i] = (uint8_t)(rand_u32() & 0xFFu);
+    }
+}
+
+static void ref_dequant_q2_k(const sc_block_q2_k_t *src, float *out, uint32_t K) {
+    uint32_t nb = K / 256u;
+    for (uint32_t b = 0; b < nb; ++b) {
+        float d    = fp16_to_f32(src[b].d);
+        float dmin = fp16_to_f32(src[b].dmin);
+        const uint8_t *q = src[b].qs;
+        int is = 0;
+        for (int n = 0; n < 256; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = src[b].scales[is++];
+                float dl = d * (float)(sc & 0xFu);
+                float ml = dmin * (float)(sc >> 4u);
+                for (int l = 0; l < 16; ++l) {
+                    out[b * 256u + (uint32_t)(n + j * 32 + l)] = dl * (float)((q[l] >> shift) & 3u) - ml;
+                }
+                sc = src[b].scales[is++];
+                dl = d * (float)(sc & 0xFu);
+                ml = dmin * (float)(sc >> 4u);
+                for (int l = 0; l < 16; ++l) {
+                    out[b * 256u + (uint32_t)(n + j * 32 + 16 + l)] = dl * (float)((q[16 + l] >> shift) & 3u) - ml;
+                }
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+}
+
+static void test_p6_fast_kernels(harness_t *h) {
+    printf("\n[8] P6-1 fast kernels: moe_swiglu_fast (ClassA/Q2_K), qsa_attn Split-K, deltanet_ckpt\n");
+    sc_vk_pipeline_t p_q81;
+    if (!load_pipe(h, "quantize_q8_1.spv", sizeof(pc_quant_q8_1_t), 32, NULL, &p_q81)) {
+        h->n_fail++;
+        return;
+    }
+
+    /* 8a. moe_expert_swiglu_fast EXP_CLASS 0 (IQ4_XS+Q4_K) and EXP_CLASS 4 (Q2_K) */
+    const uint32_t HID = 2048u, FF = 512u;
+    float *wg_f = (float *)malloc((size_t)FF * HID * sizeof(float));
+    float *wu_f = (float *)malloc((size_t)FF * HID * sizeof(float));
+    float *wd_f = (float *)malloc((size_t)HID * FF * sizeof(float));
+    float *inter_ref = (float *)malloc(4u * FF * sizeof(float));
+    float *out_ref   = (float *)malloc(4u * HID * sizeof(float));
+    const uint32_t ecs[2] = { 0u, 4u };
+    const char *ec_names[2] = { "ClassA(IQ4_XS+Q4_K)", "ClassQ2K(Q2_K*3)" };
+    const uint32_t ms[2] = { 1u, 4u };
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t ec = ecs[ci];
+        sc_vk_pipeline_t p0, p1;
+        uint32_t sv0[3] = { ec, 0u, 4u };
+        uint32_t sv1[3] = { ec, 1u, 4u };
+        VkSpecializationMapEntry se[3] = {
+            { 0, 0, sizeof(uint32_t) },
+            { 1, sizeof(uint32_t), sizeof(uint32_t) },
+            { 2, 2u * sizeof(uint32_t), sizeof(uint32_t) }
+        };
+        VkSpecializationInfo si0 = { 3, se, sizeof(sv0), sv0 };
+        VkSpecializationInfo si1 = { 3, se, sizeof(sv1), sv1 };
+        if (!load_pipe(h, "moe_expert_swiglu_fast.spv", sizeof(pc_moe_swiglu_t), 32, &si0, &p0) ||
+            !load_pipe(h, "moe_expert_swiglu_fast.spv", sizeof(pc_moe_swiglu_t), 32, &si1, &p1)) {
+            h->n_fail++; continue;
+        }
+        for (int mi = 0; mi < 2; ++mi) {
+            uint32_t M = ms[mi];
+            sc_vk_slab_reset_bump(&h->arena);
+            VkDeviceAddress x_bda, xq_bda, inter_bda, inter_q_bda, out_bda, g_bda, u_bda, d_bda;
+            float *x_ptr, *out_ptr;
+            void *g_ptr, *u_ptr, *d_ptr;
+            sc_vk_slab_suballoc(&h->arena, M * HID * 4u, 64, NULL, &x_bda, (void **)&x_ptr);
+            sc_vk_slab_suballoc(&h->arena, M * (HID / 32u) * sizeof(sc_block_q8_1_t), 64, NULL, &xq_bda, NULL);
+            sc_vk_slab_suballoc(&h->arena, M * FF * 4u, 64, NULL, &inter_bda, NULL);
+            sc_vk_slab_suballoc(&h->arena, M * (FF / 32u) * sizeof(sc_block_q8_1_t), 64, NULL, &inter_q_bda, NULL);
+            sc_vk_slab_suballoc(&h->arena, M * HID * 4u, 64, NULL, &out_bda, (void **)&out_ptr);
+            for (uint32_t i = 0; i < M * HID; ++i) x_ptr[i] = rand_f32(-0.8f, 0.8f);
+            if (ec == 0u) {
+                sc_vk_slab_suballoc(&h->arena, (uint64_t)FF * (HID / 256u) * sizeof(sc_block_iq4_xs_t), 64, NULL, &g_bda, &g_ptr);
+                sc_vk_slab_suballoc(&h->arena, (uint64_t)FF * (HID / 256u) * sizeof(sc_block_iq4_xs_t), 64, NULL, &u_bda, &u_ptr);
+                sc_vk_slab_suballoc(&h->arena, (uint64_t)HID * (FF / 256u) * sizeof(sc_block_q4_k_t), 64, NULL, &d_bda, &d_ptr);
+                gen_iq4_xs((sc_block_iq4_xs_t *)g_ptr, FF * (HID / 256u), 0.000015f);
+                gen_iq4_xs((sc_block_iq4_xs_t *)u_ptr, FF * (HID / 256u), 0.000015f);
+                gen_q4_k((sc_block_q4_k_t *)d_ptr, HID * (FF / 256u), 0.00006f);
+                for (uint32_t r = 0; r < FF; ++r) {
+                    ref_dequant_iq4_xs((sc_block_iq4_xs_t *)g_ptr + r * (HID / 256u), wg_f + r * HID, HID);
+                    ref_dequant_iq4_xs((sc_block_iq4_xs_t *)u_ptr + r * (HID / 256u), wu_f + r * HID, HID);
+                }
+                for (uint32_t r = 0; r < HID; ++r) ref_dequant_q4_k((sc_block_q4_k_t *)d_ptr + r * (FF / 256u), wd_f + r * FF, FF);
+            } else {
+                sc_vk_slab_suballoc(&h->arena, (uint64_t)FF * (HID / 256u) * sizeof(sc_block_q2_k_t), 64, NULL, &g_bda, &g_ptr);
+                sc_vk_slab_suballoc(&h->arena, (uint64_t)FF * (HID / 256u) * sizeof(sc_block_q2_k_t), 64, NULL, &u_bda, &u_ptr);
+                sc_vk_slab_suballoc(&h->arena, (uint64_t)HID * (FF / 256u) * sizeof(sc_block_q2_k_t), 64, NULL, &d_bda, &d_ptr);
+                gen_q2_k((sc_block_q2_k_t *)g_ptr, FF * (HID / 256u), 0.0006f);
+                gen_q2_k((sc_block_q2_k_t *)u_ptr, FF * (HID / 256u), 0.0006f);
+                gen_q2_k((sc_block_q2_k_t *)d_ptr, HID * (FF / 256u), 0.0006f);
+                for (uint32_t r = 0; r < FF; ++r) {
+                    ref_dequant_q2_k((sc_block_q2_k_t *)g_ptr + r * (HID / 256u), wg_f + r * HID, HID);
+                    ref_dequant_q2_k((sc_block_q2_k_t *)u_ptr + r * (HID / 256u), wu_f + r * HID, HID);
+                }
+                for (uint32_t r = 0; r < HID; ++r) ref_dequant_q2_k((sc_block_q2_k_t *)d_ptr + r * (FF / 256u), wd_f + r * FF, FF);
+            }
+            float rw[4] = { 0.35f, 0.25f, 0.20f, 0.20f };
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t r = 0; r < FF; ++r) {
+                    double ag = 0.0, au = 0.0;
+                    for (uint32_t k = 0; k < HID; ++k) {
+                        ag += (double)wg_f[r * HID + k] * (double)x_ptr[m * HID + k];
+                        au += (double)wu_f[r * HID + k] * (double)x_ptr[m * HID + k];
+                    }
+                    inter_ref[m * FF + r] = ref_silu((float)ag) * (float)au;
+                }
+                for (uint32_t r = 0; r < HID; ++r) {
+                    double ad = 0.0;
+                    for (uint32_t k = 0; k < FF; ++k) ad += (double)wd_f[r * FF + k] * (double)inter_ref[m * FF + k];
+                    out_ref[m * HID + r] = (float)ad * rw[m];
+                }
+            }
+            pc_quant_q8_1_t qpc0 = { x_bda, xq_bda, HID, M };
+            pc_quant_q8_1_t qpc1 = { inter_bda, inter_q_bda, FF, M };
+            pc_moe_swiglu_t pc0  = { g_bda, u_bda, d_bda, xq_bda, inter_bda, HID, FF, M, 0u, { rw[0], rw[1], rw[2], rw[3] } };
+            pc_moe_swiglu_t pc1  = { g_bda, u_bda, d_bda, inter_q_bda, out_bda, HID, FF, M, 0u, { rw[0], rw[1], rw[2], rw[3] } };
+            uint32_t rpw0 = 64u / (p0.subgroup_size ? p0.subgroup_size : 32u);
+            uint32_t sg1  = p1.subgroup_size ? p1.subgroup_size : 32u;
+            uint32_t rpw1 = ((FF >> 5u) <= 16u && sg1 == 32u) ? (128u / sg1) : (64u / sg1);
+            bool ok = dispatch_one(h, &p_q81, &qpc0, HID / 32u, M, 1u)
+                   && dispatch_one(h, &p0,    &pc0,  (FF + rpw0 - 1u) / rpw0, 1u, 1u)
+                   && dispatch_one(h, &p_q81, &qpc1, FF / 32u,  M, 1u)
+                   && dispatch_one(h, &p1,    &pc1,  (HID + rpw1 - 1u) / rpw1, 1u, 1u);
+            float err = max_abs_diff(out_ptr, out_ref, M * HID);
+            char label[96];
+            snprintf(label, sizeof(label), "moe_fast %s (M=%u)", ec_names[ci], M);
+            record_case(h, label, ok && err < 5e-3f, err, 5e-3f);
+        }
+        sc_vk_pipeline_destroy(&h->ctx, &p0);
+        sc_vk_pipeline_destroy(&h->ctx, &p1);
+    }
+    free(wg_f); free(wu_f); free(wd_f); free(inter_ref); free(out_ref);
+
+    /* 8b. qsa_attn Split-K (QSA_MODE=1 + QSA_MODE=2) vs QSA_MODE=0 reference (Q8_0 & F16, M=1 & M=4) */
+    {
+        sc_vk_pipeline_t p_m0[2], p_m1[2], p_m2;
+        uint32_t qv2[2] = { 0u, 2u };
+        VkSpecializationMapEntry qe[2] = { { 0, 0, sizeof(uint32_t) }, { 1, sizeof(uint32_t), sizeof(uint32_t) } };
+        VkSpecializationInfo si2 = { 2, qe, sizeof(qv2), qv2 };
+        bool okp = load_pipe(h, "qsa_attn.spv", sizeof(pc_qsa_attn_t), 32, &si2, &p_m2);
+        for (uint32_t km = 0; km < 2u; ++km) {
+            uint32_t v0[2] = { km, 0u }, v1[2] = { km, 1u };
+            VkSpecializationInfo s0 = { 2, qe, sizeof(v0), v0 };
+            VkSpecializationInfo s1 = { 2, qe, sizeof(v1), v1 };
+            okp = okp && load_pipe(h, "qsa_attn.spv", sizeof(pc_qsa_attn_t), 32, &s0, &p_m0[km])
+                      && load_pipe(h, "qsa_attn.spv", sizeof(pc_qsa_attn_t), 32, &s1, &p_m1[km]);
+        }
+        if (okp) {
+            const uint32_t N_CELLS = 256u, HQ = 16u, HKV = 2u, D = 256u, NSPLIT = 8u;
+            for (uint32_t km = 0; km < 2u; ++km) {
+                for (int mi = 0; mi < 2; ++mi) {
+                    uint32_t M = ms[mi];
+                    sc_vk_slab_reset_bump(&h->arena);
+                    VkDeviceAddress qg_bda, k_bda, v_bda, sp_bda, o0_bda, o1_bda;
+                    float *qg_p, *o0_p, *o1_p;
+                    void *k_p, *v_p;
+                    sc_vk_slab_suballoc(&h->arena, M * HQ * 512u * 4u, 64, NULL, &qg_bda, (void **)&qg_p);
+                    uint64_t kv_sz = (km == 0u) ? ((uint64_t)N_CELLS * HKV * D * 2u)
+                                                : ((uint64_t)N_CELLS * HKV * (D / 32u) * sizeof(sc_block_q8_0_t));
+                    sc_vk_slab_suballoc(&h->arena, kv_sz, 64, NULL, &k_bda, &k_p);
+                    sc_vk_slab_suballoc(&h->arena, kv_sz, 64, NULL, &v_bda, &v_p);
+                    sc_vk_slab_suballoc(&h->arena, 2u * 1024u * 1024u, 64, NULL, &sp_bda, NULL);
+                    sc_vk_slab_suballoc(&h->arena, M * HQ * D * 4u, 64, NULL, &o0_bda, (void **)&o0_p);
+                    sc_vk_slab_suballoc(&h->arena, M * HQ * D * 4u, 64, NULL, &o1_bda, (void **)&o1_p);
+                    for (uint32_t i = 0; i < M * HQ * 512u; ++i) qg_p[i] = rand_f32(-0.5f, 0.5f);
+                    if (km == 0u) {
+                        uint16_t *kf = (uint16_t *)k_p, *vf = (uint16_t *)v_p;
+                        for (uint32_t i = 0; i < N_CELLS * HKV * D; ++i) {
+                            kf[i] = f32_to_fp16(rand_f32(-0.5f, 0.5f));
+                            vf[i] = f32_to_fp16(rand_f32(-0.5f, 0.5f));
+                        }
+                    } else {
+                        gen_q8_0((sc_block_q8_0_t *)k_p, N_CELLS * HKV * (D / 32u), 0.004f);
+                        gen_q8_0((sc_block_q8_0_t *)v_p, N_CELLS * HKV * (D / 32u), 0.004f);
+                    }
+                    pc_qsa_attn_t pa0 = { qg_bda, qg_bda + 256u * 4u, k_bda, v_bda, 0, 0, o0_bda,
+                                          HQ, HKV, 2051u, N_CELLS, 512u, 512u, 1.0f / 16.0f };
+                    pc_qsa_attn_t pa1 = { qg_bda, qg_bda + 256u * 4u, k_bda, v_bda, 0, 0, sp_bda,
+                                          HQ, HKV, 2051u, N_CELLS, 512u, 512u, 1.0f / 16.0f };
+                    pc_qsa_attn_t pa2 = { qg_bda, qg_bda + 256u * 4u, sp_bda, v_bda, 0, 0, o1_bda,
+                                          HQ, HKV, 2051u, NSPLIT, 512u, 512u, 1.0f / 16.0f };
+                    bool ok = dispatch_one(h, &p_m0[km], &pa0, HQ, M, 1u)
+                           && dispatch_one(h, &p_m1[km], &pa1, HKV, M, NSPLIT)
+                           && dispatch_one(h, &p_m2,     &pa2, HQ, M, 1u);
+                    float err = max_abs_diff(o0_p, o1_p, M * HQ * D);
+                    char label[96];
+                    snprintf(label, sizeof(label), "qsa_attn Split-K vs M0 %s (M=%u)", km ? "Q8_0" : "F16", M);
+                    record_case(h, label, ok && err < 1e-5f, err, 1e-5f);
+                }
+            }
+            for (uint32_t km = 0; km < 2u; ++km) {
+                sc_vk_pipeline_destroy(&h->ctx, &p_m0[km]);
+                sc_vk_pipeline_destroy(&h->ctx, &p_m1[km]);
+            }
+            sc_vk_pipeline_destroy(&h->ctx, &p_m2);
+        } else {
+            h->n_fail++;
+        }
+    }
+
+    /* 8c. deltanet_ckpt mode 0+1 (F32 & Q8_1) vs deltanet_step reference */
+    {
+        sc_vk_pipeline_t p_step, p_ckpt;
+        if (load_pipe(h, "deltanet_step.spv", sizeof(pc_deltanet_t),      32, NULL, &p_step) &&
+            load_pipe(h, "deltanet_ckpt.spv", sizeof(pc_deltanet_ckpt_t), 32, NULL, &p_ckpt)) {
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t M = ms[mi];
+                sc_vk_slab_reset_bump(&h->arena);
+                VkDeviceAddress in_bda, qin_s_bda, zin_s_bda, q0_bda, q1_bda, cs0_bda, cs1_bda, s0_bda, s1_bda, cw_bda, ba_bda, dt_bda, a_bda, nm_bda, o0_bda, o1_bda, oq_bda;
+                float *in_p, *qin_s, *zin_s, *cs0_p, *cs1_p, *s0_p, *s1_p, *cw_p, *ba_p, *dt_p, *a_p, *nm_p, *o0_p, *o1_p;
+                sc_block_q8_1_t *oq_p;
+                sc_vk_slab_suballoc(&h->arena, M * 12288u * 4u, 64, NULL, &in_bda,    (void **)&in_p);
+                sc_vk_slab_suballoc(&h->arena, M * 8192u * 4u,  64, NULL, &qin_s_bda, (void **)&qin_s);
+                sc_vk_slab_suballoc(&h->arena, M * 4096u * 4u,  64, NULL, &zin_s_bda, (void **)&zin_s);
+                sc_vk_slab_suballoc(&h->arena, M * 8192u * 4u,  64, NULL, &q0_bda, NULL);
+                sc_vk_slab_suballoc(&h->arena, M * 8192u * 4u,  64, NULL, &q1_bda, NULL);
+                sc_vk_slab_suballoc(&h->arena, 3u * 8192u * 4u, 64, NULL, &cs0_bda, (void **)&cs0_p);
+                sc_vk_slab_suballoc(&h->arena, 3u * 8192u * 4u, 64, NULL, &cs1_bda, (void **)&cs1_p);
+                sc_vk_slab_suballoc(&h->arena, 32u * 128u * 128u * 4u, 64, NULL, &s0_bda, (void **)&s0_p);
+                sc_vk_slab_suballoc(&h->arena, 32u * 128u * 128u * 4u, 64, NULL, &s1_bda, (void **)&s1_p);
+                sc_vk_slab_suballoc(&h->arena, 8192u * 4u * 4u, 64, NULL, &cw_bda, (void **)&cw_p);
+                sc_vk_slab_suballoc(&h->arena, M * 64u * 4u,    64, NULL, &ba_bda, (void **)&ba_p);
+                sc_vk_slab_suballoc(&h->arena, 32u * 4u,        64, NULL, &dt_bda, (void **)&dt_p);
+                sc_vk_slab_suballoc(&h->arena, 32u * 4u,        64, NULL, &a_bda,  (void **)&a_p);
+                sc_vk_slab_suballoc(&h->arena, 128u * 4u,       64, NULL, &nm_bda, (void **)&nm_p);
+                sc_vk_slab_suballoc(&h->arena, M * 4096u * 4u,  64, NULL, &o0_bda, (void **)&o0_p);
+                sc_vk_slab_suballoc(&h->arena, M * 4096u * 4u,  64, NULL, &o1_bda, (void **)&o1_p);
+                sc_vk_slab_suballoc(&h->arena, M * 128u * sizeof(sc_block_q8_1_t), 64, NULL, &oq_bda, (void **)&oq_p);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t c = 0; c < 8192u; ++c) in_p[m * 12288u + c]         = qin_s[m * 8192u + c] = rand_f32(-0.5f, 0.5f);
+                    for (uint32_t c = 0; c < 4096u; ++c) in_p[m * 12288u + 8192u + c] = zin_s[m * 4096u + c] = rand_f32(-0.5f, 0.5f);
+                }
+                for (uint32_t i = 0; i < 3u * 8192u; ++i) cs0_p[i] = cs1_p[i] = rand_f32(-0.3f, 0.3f);
+                for (uint32_t i = 0; i < 32u * 128u * 128u; ++i) s0_p[i] = s1_p[i] = rand_f32(-0.1f, 0.1f);
+                for (uint32_t i = 0; i < 8192u * 4u; ++i) cw_p[i] = rand_f32(-0.4f, 0.4f);
+                for (uint32_t i = 0; i < M * 64u; ++i)    ba_p[i] = rand_f32(-1.0f, 1.0f);
+                for (uint32_t i = 0; i < 32u; ++i) { dt_p[i] = rand_f32(-0.5f, 0.5f); a_p[i] = rand_f32(-1.0f, -0.05f); }
+                for (uint32_t i = 0; i < 128u; ++i) nm_p[i] = rand_f32(0.5f, 1.5f);
+                /* Save initial states for Q8_1 test */
+                float *cs_bak = (float *)malloc(3u * 8192u * 4u);
+                float *s_bak  = (float *)malloc(32u * 128u * 128u * 4u);
+                memcpy(cs_bak, cs0_p, 3u * 8192u * 4u);
+                memcpy(s_bak,  s0_p,  32u * 128u * 128u * 4u);
+
+                pc_deltanet_t ps0 = { qin_s_bda, q0_bda, cs0_bda, cw_bda,    ba_bda, dt_bda, a_bda, nm_bda, M, 0u, 1e-6f, 16u };
+                pc_deltanet_t ps1 = { q0_bda,    o0_bda, s0_bda,  zin_s_bda, ba_bda, dt_bda, a_bda, nm_bda, M, 1u, 1e-6f, 16u };
+                pc_deltanet_ckpt_t pc0 = { in_bda, q1_bda, cs1_bda, cw_bda, ba_bda, dt_bda, a_bda, nm_bda, M, 0u, 1e-6f, 16u, 0, 0, 0, 0 };
+                pc_deltanet_ckpt_t pc1 = { q1_bda, o1_bda, s1_bda,  in_bda, ba_bda, dt_bda, a_bda, nm_bda, M, 1u, 1e-6f, 16u, 0, 0, 0, 0 };
+                bool ok = dispatch_one(h, &p_step, &ps0, 64u, 1u, 1u)
+                       && dispatch_one(h, &p_step, &ps1, 32u, 1u, 1u)
+                       && dispatch_one(h, &p_ckpt, &pc0, 32u, 1u, 1u)
+                       && dispatch_one(h, &p_ckpt, &pc1, 32u, 1u, 1u);
+                float e_out = max_abs_diff(o0_p, o1_p, M * 4096u);
+                float e_st  = max_abs_diff(s0_p, s1_p, 32u * 128u * 128u);
+                float emax  = fmaxf(e_out, e_st);
+                char label[96];
+                snprintf(label, sizeof(label), "deltanet_ckpt F32 vs ref (M=%u)", M);
+                record_case(h, label, ok && emax < 1e-5f, emax, 1e-5f);
+
+                /* Q8_1 inline quantization check */
+                memcpy(cs1_p, cs_bak, 3u * 8192u * 4u);
+                memcpy(s1_p,  s_bak,  32u * 128u * 128u * 4u);
+                pc1.qkv_out_bda = oq_bda;
+                pc1.out_q8      = 1u;
+                ok = dispatch_one(h, &p_ckpt, &pc0, 32u, 1u, 1u)
+                  && dispatch_one(h, &p_ckpt, &pc1, 32u, 1u, 1u);
+                float q_err = 0.0f;
+                for (uint32_t b = 0; b < M * 128u; ++b) {
+                    float d = fp16_to_f32(oq_p[b].d);
+                    for (uint32_t k = 0; k < 32u; ++k) {
+                        float v = d * (float)oq_p[b].qs[k];
+                        float diff = fabsf(v - o0_p[b * 32u + k]);
+                        if (diff > q_err) q_err = diff;
+                    }
+                }
+                snprintf(label, sizeof(label), "deltanet_ckpt inline Q8_1 (M=%u)", M);
+                record_case(h, label, ok && q_err < 1.5e-2f, q_err, 1.5e-2f);
+                free(cs_bak); free(s_bak);
+            }
+            sc_vk_pipeline_destroy(&h->ctx, &p_step);
+            sc_vk_pipeline_destroy(&h->ctx, &p_ckpt);
+        } else {
+            h->n_fail++;
+        }
+    }
+    sc_vk_pipeline_destroy(&h->ctx, &p_q81);
+}
+
+static double bench_dispatch_ms(
+    harness_t              *h,
+    VkQueryPool             qp,
+    const sc_vk_pipeline_t *p,
+    const void             *pc,
+    uint32_t                gx,
+    uint32_t                gy,
+    uint32_t                gz,
+    uint32_t                iters
+) {
+    /* 5 warmup dispatches */
+    for (uint32_t w = 0; w < 5u; ++w) {
+        if (!dispatch_one(h, p, pc, gx, gy, gz)) return -1.0;
+    }
+    vkResetCommandBuffer(h->cmd, 0);
+    if (!sc_vk_cmd_begin_one_time(h->cmd)) return -1.0;
+    vkCmdResetQueryPool(h->cmd, qp, 0u, 2u);
+    vkCmdWriteTimestamp2(h->cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qp, 0u);
+    for (uint32_t i = 0; i < iters; ++i) {
+        sc_vk_cmd_dispatch(h->cmd, p, pc, gx, gy, gz);
+        if (i + 1u < iters) sc_vk_cmd_barrier_compute(h->cmd);
+    }
+    vkCmdWriteTimestamp2(h->cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 1u);
+    vkEndCommandBuffer(h->cmd);
+    if (!sc_vk_submit_sync(&h->ctx, false, h->cmd)) return -1.0;
+    uint64_t ts[2] = { 0, 0 };
+    if (vkGetQueryPoolResults(h->ctx.device, qp, 0u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) return -1.0;
+    return ((double)(ts[1] - ts[0]) * (double)h->ctx.timestamp_period_ns) / (1e6 * (double)iters);
+}
+
+static void run_p6_bench(harness_t *h) {
+    printf("\n=== P6-1 Isolated Kernel Micro-Benchmark (DEVICE_LOCAL VRAM) ===\n");
+    sc_vk_slab_t vram;
+    if (!sc_vk_slab_alloc(&h->ctx, 64ULL * 1024ULL * 1024ULL, SC_VK_MEM_DEVICE_LOCAL, 0, &vram)) {
+        fprintf(stderr, "FAIL: bench VRAM alloc\n");
+        return;
+    }
+    VkQueryPoolCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2u
+    };
+    VkQueryPool qp = VK_NULL_HANDLE;
+    if (vkCreateQueryPool(h->ctx.device, &qci, NULL, &qp) != VK_SUCCESS) {
+        sc_vk_slab_free(&h->ctx, &vram);
+        return;
+    }
+
+    const uint32_t ms[2] = { 1u, 4u };
+    /* 1. matvec_iq4_xs (N=2048, K=2048) */
+    {
+        sc_vk_pipeline_t p;
+        if (load_pipe(h, "matvec_iq4_xs.spv", sizeof(pc_matvec_t), 32, NULL, &p)) {
+            sc_vk_slab_reset_bump(&vram);
+            VkDeviceAddress w_bda, x_bda, y_bda;
+            uint64_t w_sz = 2048ULL * (2048ULL / 256ULL) * sizeof(sc_block_iq4_xs_t);
+            sc_vk_slab_suballoc(&vram, w_sz, 256, NULL, &w_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 4ULL * 64ULL * sizeof(sc_block_q8_1_t), 256, NULL, &x_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 4ULL * 2048ULL * 4ULL, 256, NULL, &y_bda, NULL);
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t M = ms[mi];
+                pc_matvec_t pc = { w_bda, x_bda, y_bda, 2048u, 2048u, M, 0u, 1.0f, 0u };
+                uint32_t rpw = 128u / (p.subgroup_size ? p.subgroup_size : 32u);
+                double dt = bench_dispatch_ms(h, qp, &p, &pc, (2048u + rpw - 1u) / rpw, 1u, 1u, 40u);
+                printf("  matvec_iq4_xs   (2048x2048, M=%u): %.4f ms (%.2f GB/s)\n",
+                       M, dt, ((double)w_sz / 1e9) / (dt / 1e3));
+            }
+            sc_vk_pipeline_destroy(&h->ctx, &p);
+        }
+    }
+    /* 2. moe_expert_swiglu_fast (EXP_CLASS 0 & 4, Stage 0 & 1, 8 experts batched? No, direct 1-exp * 8 via ExpDesc or 1-exp) */
+    {
+        const uint32_t ecs[2] = { 0u, 4u };
+        const char *enm[2] = { "Class0_IQ4XS_Q4K", "Class4_Q2K" };
+        for (int ci = 0; ci < 2; ++ci) {
+            uint32_t ec = ecs[ci];
+            for (uint32_t stg = 0u; stg < 2u; ++stg) {
+                sc_vk_pipeline_t p;
+                uint32_t sv[3] = { ec, stg, 4u };
+                VkSpecializationMapEntry se[3] = { {0,0,4}, {1,4,4}, {2,8,4} };
+                VkSpecializationInfo si = { 3, se, sizeof(sv), sv };
+                if (!load_pipe(h, "moe_expert_swiglu_fast.spv", sizeof(pc_moe_swiglu_t), 32, &si, &p)) continue;
+                sc_vk_slab_reset_bump(&vram);
+                VkDeviceAddress g_bda, u_bda, d_bda, x_bda, o_bda;
+                uint64_t gu_sz = (ec == 0u) ? (512ULL * 8ULL * sizeof(sc_block_iq4_xs_t)) : (512ULL * 8ULL * sizeof(sc_block_q2_k_t));
+                uint64_t dn_sz = (ec == 0u) ? (2048ULL * 2ULL * sizeof(sc_block_q4_k_t))  : (2048ULL * 2ULL * sizeof(sc_block_q2_k_t));
+                sc_vk_slab_suballoc(&vram, gu_sz, 256, NULL, &g_bda, NULL);
+                sc_vk_slab_suballoc(&vram, gu_sz, 256, NULL, &u_bda, NULL);
+                sc_vk_slab_suballoc(&vram, dn_sz, 256, NULL, &d_bda, NULL);
+                sc_vk_slab_suballoc(&vram, 4ULL * 64ULL * sizeof(sc_block_q8_1_t), 256, NULL, &x_bda, NULL);
+                sc_vk_slab_suballoc(&vram, 4ULL * 2048ULL * 4ULL, 256, NULL, &o_bda, NULL);
+                uint32_t sg = p.subgroup_size ? p.subgroup_size : 32u;
+                uint32_t gx = (stg == 0u) ? (512u / (64u / sg)) : (2048u / ((sg == 32u) ? 4u : (64u / sg)));
+                uint64_t bytes = (stg == 0u) ? (2ULL * gu_sz) : dn_sz;
+                for (int mi = 0; mi < 2; ++mi) {
+                    uint32_t M = ms[mi];
+                    pc_moe_swiglu_t pc = { g_bda, u_bda, d_bda, x_bda, o_bda, 2048u, 512u, M, 0u, {0.25f,0.25f,0.25f,0.25f} };
+                    double dt = bench_dispatch_ms(h, qp, &p, &pc, gx, 1u, 1u, 60u);
+                    printf("  moe_fast %-16s stg=%u (M=%u): %.4f ms (%.2f GB/s)\n",
+                           enm[ci], stg, M, dt, ((double)bytes / 1e9) / (dt / 1e3));
+                }
+                sc_vk_pipeline_destroy(&h->ctx, &p);
+            }
+        }
+    }
+    /* 3. qsa_attn Q8_0 (QSA_MODE=0 N=64, QSA_MODE=1 N=512 & N=2048 Split-K 24) */
+    {
+        sc_vk_pipeline_t pm0, pm1;
+        uint32_t v0[2] = { 1u, 0u }, v1[2] = { 1u, 1u };
+        VkSpecializationMapEntry qe[2] = { {0,0,4}, {1,4,4} };
+        VkSpecializationInfo s0 = { 2, qe, sizeof(v0), v0 };
+        VkSpecializationInfo s1 = { 2, qe, sizeof(v1), v1 };
+        if (load_pipe(h, "qsa_attn.spv", sizeof(pc_qsa_attn_t), 32, &s0, &pm0) &&
+            load_pipe(h, "qsa_attn.spv", sizeof(pc_qsa_attn_t), 32, &s1, &pm1)) {
+            sc_vk_slab_reset_bump(&vram);
+            VkDeviceAddress qg_bda, k_bda, v_bda, sp_bda, o_bda;
+            uint64_t kv_sz = 2048ULL * 2ULL * 8ULL * sizeof(sc_block_q8_0_t);
+            sc_vk_slab_suballoc(&vram, 4ULL * 16ULL * 512ULL * 4ULL, 256, NULL, &qg_bda, NULL);
+            sc_vk_slab_suballoc(&vram, kv_sz, 256, NULL, &k_bda, NULL);
+            sc_vk_slab_suballoc(&vram, kv_sz, 256, NULL, &v_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 4ULL * 1024ULL * 1024ULL, 256, NULL, &sp_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 4ULL * 16ULL * 256ULL * 4ULL, 256, NULL, &o_bda, NULL);
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t M = ms[mi];
+                pc_qsa_attn_t p0 = { qg_bda, qg_bda + 1024u, k_bda, v_bda, 0, 0, o_bda, 16u, 2u, 2051u, 64u, 512u, 512u, 0.0625f };
+                double dt0 = bench_dispatch_ms(h, qp, &pm0, &p0, 16u, M, 1u, 60u);
+                printf("  qsa_attn Q8_0 M0 (N=64,   M=%u): %.4f ms\n", M, dt0);
+                pc_qsa_attn_t p1 = { qg_bda, qg_bda + 1024u, k_bda, v_bda, 0, 0, sp_bda, 16u, 2u, 2051u, 512u, 512u, 512u, 0.0625f };
+                double dt1 = bench_dispatch_ms(h, qp, &pm1, &p1, 2u, M, 24u, 40u);
+                double bw1 = (2.0 * (double)(512ULL * 2ULL * 8ULL * sizeof(sc_block_q8_0_t)) * M / 1e9) / (dt1 / 1e3);
+                printf("  qsa_attn Q8_0 M1 (N=512,  M=%u): %.4f ms (%.2f GB/s)\n", M, dt1, bw1);
+                p1.dense_len = 2048u;
+                double dt2 = bench_dispatch_ms(h, qp, &pm1, &p1, 2u, M, 24u, 30u);
+                double bw2 = (2.0 * (double)kv_sz * M / 1e9) / (dt2 / 1e3);
+                printf("  qsa_attn Q8_0 M1 (N=2048, M=%u): %.4f ms (%.2f GB/s)\n", M, dt2, bw2);
+            }
+            sc_vk_pipeline_destroy(&h->ctx, &pm0);
+            sc_vk_pipeline_destroy(&h->ctx, &pm1);
+        }
+    }
+    /* 4. deltanet_ckpt mode=1 (out_q8=1, M=1 & M=4) */
+    {
+        sc_vk_pipeline_t p;
+        if (load_pipe(h, "deltanet_ckpt.spv", sizeof(pc_deltanet_ckpt_t), 32, NULL, &p)) {
+            sc_vk_slab_reset_bump(&vram);
+            VkDeviceAddress qkv_bda, out_bda, st_bda, z_bda, ba_bda, dt_bda, a_bda, nm_bda;
+            uint64_t st_sz = 32ULL * 128ULL * 128ULL * 4ULL;
+            sc_vk_slab_suballoc(&vram, 4ULL * 8192ULL * 4ULL, 256, NULL, &qkv_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 4ULL * 128ULL * sizeof(sc_block_q8_1_t), 256, NULL, &out_bda, NULL);
+            sc_vk_slab_suballoc(&vram, st_sz, 256, NULL, &st_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 4ULL * 12288ULL * 4ULL, 256, NULL, &z_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 4ULL * 64ULL * 4ULL, 256, NULL, &ba_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 32ULL * 4ULL, 256, NULL, &dt_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 32ULL * 4ULL, 256, NULL, &a_bda, NULL);
+            sc_vk_slab_suballoc(&vram, 128ULL * 4ULL, 256, NULL, &nm_bda, NULL);
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t M = ms[mi];
+                pc_deltanet_ckpt_t pc = { qkv_bda, out_bda, st_bda, z_bda, ba_bda, dt_bda, a_bda, nm_bda, M, 1u, 1e-6f, 16u, 0, 0, 0, 1u };
+                double dt = bench_dispatch_ms(h, qp, &p, &pc, 32u, 1u, 1u, 40u);
+                printf("  deltanet_ckpt m1 (Q8_1,   M=%u): %.4f ms (%.2f GB/s)\n",
+                       M, dt, (2.0 * (double)st_sz / 1e9) / (dt / 1e3));
+            }
+            sc_vk_pipeline_destroy(&h->ctx, &p);
+        }
+    }
+
+    vkDestroyQueryPool(h->ctx.device, qp, NULL);
+    sc_vk_slab_free(&h->ctx, &vram);
+}
+
 int main(int argc, char **argv) {
     bool validate = true; /* always validate by default */
+    bool do_bench = false;
     const char *spv_dir = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--validate") == 0) validate = true;
         else if (strcmp(argv[i], "--no-validate") == 0) validate = false;
+        else if (strcmp(argv[i], "--bench") == 0) do_bench = true;
         else if (strcmp(argv[i], "--spv-dir") == 0 && i + 1 < argc) spv_dir = argv[++i];
     }
 
@@ -1560,6 +2057,8 @@ int main(int argc, char **argv) {
     test_qsa_indexer_and_attn(&h);
     test_ple_engram(&h);
     test_moe_router_and_rmsnorm_rope(&h);
+    test_p6_fast_kernels(&h);
+    if (do_bench) run_p6_bench(&h);
 
     sc_vk_cmd_free_one(&h.ctx, false, h.cmd);
     sc_vk_slab_free(&h.ctx, &h.arena);

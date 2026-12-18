@@ -41,13 +41,6 @@ layout(push_constant) uniform Push {
     uint     ff_dim;
 } pc;
 
-uint sc_iq4_b(uint n) {
-    uint w = ((n & 8u) != 0u)
-           ? (((n & 4u) != 0u) ? 0x71594535u : 0x26190D01u)
-           : (((n & 4u) != 0u) ? 0xF6EADDCFu : 0xBFAD9881u);
-    return bitfieldExtract(w, int((n & 3u) << 3u), 8);
-}
-
 uint unpack_tok(uint tp0, uint tp1, uint tp2, uint tp3, uint m) {
     uint w = (m < 8u) ? ((m < 4u) ? tp0 : tp1) : ((m < 12u) ? tp2 : tp3);
     return (w >> ((m & 3u) << 3u)) & 0xFFu;

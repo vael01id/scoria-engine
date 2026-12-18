@@ -110,25 +110,29 @@ void main() {
 
     float dt_bias = DT.d[h];
     float a_val   = A.d[h];
-    float norm_w  = (tid < 128u) ? NORM.d[tid] : 0.0;
+    uint  half_id = tid >> 7u;      /* 0 or 1 */
+    uint  local_t = tid & 127u;     /* 0..127 */
+    uint  sg_base = half_id * 4u;   /* 0 or 4 */
+    uint  sub_sg  = sg_id & 3u;     /* 0..3 */
+    float norm_w  = NORM.d[local_t];
     uint  h_base  = h * 128u * 32u;
 
-    for (uint m = 0u; m < pc.M; ++m) {
-        uint qkv_base = m * CONV_CH;
-        if (tid < 32u) {
-            uint q_off = qkv_base + kh * 128u + tid * 4u;
-            uint k_off = qkv_base + K_OFF + kh * 128u + tid * 4u;
-            s_q[m][tid] = vec4(QKV.d[q_off], QKV.d[q_off + 1u], QKV.d[q_off + 2u], QKV.d[q_off + 3u]);
-            s_k[m][tid] = vec4(QKV.d[k_off], QKV.d[k_off + 1u], QKV.d[k_off + 2u], QKV.d[k_off + 3u]);
-        }
-        if (tid < 128u) {
-            s_v[m][tid] = QKV.d[qkv_base + V_OFF + h * 128u + tid];
-        }
-        if (tid == 0u) {
-            float alpha = BA.d[m * 64u + 32u + h];
-            s_beta[m]   = sc_sigmoid(BA.d[m * 64u + h]);
-            s_decay[m]  = exp(sc_softplus(alpha + dt_bias) * a_val);
-        }
+    /* Parallel 256T header load: sg 0..3 load s_q[0..M-1], sg 4..7 load s_k[0..M-1] via vec4 */
+    F32Vec4Buf QKV4 = F32Vec4Buf(pc.qkv_in_bda);
+    if (sg_id < pc.M) {
+        s_q[sg_id][lane] = QKV4.d[((sg_id * CONV_CH + kh * 128u) >> 2u) + lane];
+    } else if (sg_id >= 4u && (sg_id - 4u) < pc.M) {
+        uint mm = sg_id - 4u;
+        s_k[mm][lane] = QKV4.d[((mm * CONV_CH + K_OFF + kh * 128u) >> 2u) + lane];
+    }
+    for (uint mb = 0u; mb < pc.M; mb += 2u) {
+        uint mm = mb + half_id;
+        if (mm < pc.M) s_v[mm][local_t] = QKV.d[mm * CONV_CH + V_OFF + h * 128u + local_t];
+    }
+    if (tid < pc.M) {
+        float alpha = BA.d[tid * 64u + 32u + h];
+        s_beta[tid]  = sc_sigmoid(BA.d[tid * 64u + h]);
+        s_decay[tid] = exp(sc_softplus(alpha + dt_bias) * a_val);
     }
     barrier();
 
@@ -152,18 +156,21 @@ void main() {
     }
     barrier();
 
-    for (uint m = 0u; m < pc.M; ++m) {
-        uint  sb    = m & 1u;
-        float out_j = (tid < 128u) ? s_out[m][tid] : 0.0;
+    /* P6-1 256T Dual-Token Tail: process 2 tokens in parallel (sg 0..3 = mb, sg 4..7 = mb+1) -> 0% idle! */
+    for (uint mb = 0u; mb < pc.M; mb += 2u) {
+        uint  m     = mb + half_id;
+        uint  sb    = (mb >> 1u) & 1u;
+        float out_j = (m < pc.M) ? s_out[m][local_t] : 0.0;
         float sg_ss = subgroupAdd(out_j * out_j);
         if (subgroupElect()) s_sg[sb][sg_id] = sg_ss;
         barrier();
 
-        if (tid < 128u) {
-            float ss      = s_sg[sb][0] + s_sg[sb][1] + s_sg[sb][2] + s_sg[sb][3];
+        if (m < pc.M) {
+            float ss      = s_sg[sb][sg_base] + s_sg[sb][sg_base + 1u]
+                          + s_sg[sb][sg_base + 2u] + s_sg[sb][sg_base + 3u];
             float inv_rms = inversesqrt(ss / 128.0 + pc.eps);
-            uint  o_idx   = m * 4096u + h * 128u + tid;
-            uint  z_idx   = m * IN_STRIDE + CONV_CH + h * 128u + tid;
+            uint  o_idx   = m * 4096u + h * 128u + local_t;
+            uint  z_idx   = m * IN_STRIDE + CONV_CH + h * 128u + local_t;
             float val     = out_j * inv_rms * norm_w * sc_sigmoid(Z.d[z_idx]);
 
             if (pc.out_q8 != 0u) {
@@ -179,7 +186,7 @@ void main() {
                 int   q3    = subgroupShuffle(q, qi + 3u);
 
                 BlockQ8_1Buf Q8 = BlockQ8_1Buf(pc.qkv_out_bda);
-                uint out_blk = m * 128u + h * 4u + sg_id;
+                uint out_blk = m * 128u + h * 4u + sub_sg;
                 if (lane < 8u) Q8.b[out_blk].qs[lane] = sc_pack_i8x4(q0, q1, q2, q3);
                 if (lane == 0u) {
                     Q8.b[out_blk].d = sc_to_f16_rte(d);

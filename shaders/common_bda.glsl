@@ -30,6 +30,14 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U32Vec2Buf {
     uvec2 d[];
 };
 
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U32Vec4A8Buf {
+    uvec4 d[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Vec4A4Buf {
+    uvec4 d[];
+};
+
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16Buf {
     float16_t d[];
 };
@@ -121,6 +129,14 @@ const int KVALUES_IQ4NL[16] = int[16](
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113
 );
+
+/* 32-bit VALU register IQ4NL lookup (zero LUT array / LDS pressure) */
+uint sc_iq4_b(uint n) {
+    uint w = ((n & 8u) != 0u)
+           ? (((n & 4u) != 0u) ? 0x71594535u : 0x26190D01u)
+           : (((n & 4u) != 0u) ? 0xF6EADDCFu : 0xBFAD9881u);
+    return bitfieldExtract(w, int((n & 3u) << 3u), 8);
+}
 
 uint sc_pack_i8x4(int a, int b, int c, int d) {
     return (uint(a) & 0xFFu)
