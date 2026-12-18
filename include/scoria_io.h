@@ -64,6 +64,9 @@ typedef struct sc_io sc_io_t;
 #define SC_SCPACK_MAGIC        0x4B504353U /* "SCPK" */
 #define SC_SCPACK_VERSION      1U
 #define SC_SCPACK_VERSION_Q2K  2U          /* P4-5 HOBBIT 2-bit Q2_K shadow pack */
+#define SC_SCPACK_VERSION_KBVQ 3U          /* P6-4 KBVQ-MoE 2.50-bpw 9-bit codebook VQ shadow pack */
+#define SC_SCPACK_KBVQ_CB_OFF  126976ULL   /* 124 KiB, 4KB-aligned codebook offset inside header pad */
+#define SC_KBVQ_CB_ENTRIES     1024U       /* 2 codebooks x 512 x uint32_t (4096 B) */
 #define SC_SCPACK_DATA_OFF     131072ULL   /* 128 KiB, 4KB-aligned start of expert payloads */
 
 typedef struct {
@@ -77,6 +80,9 @@ typedef struct {
     uint64_t offset_table[SC_N_LAYERS][SC_N_EXPERTS]; /* 4096B-aligned file_off; UINT64_MAX = absent */
     uint32_t total_len[SC_N_LAYERS][SC_N_EXPERTS];    /* exact logical gate+up+down bytes */
 } sc_scpack_hdr_t;
+
+_Static_assert(sizeof(sc_scpack_hdr_t) <= SC_SCPACK_KBVQ_CB_OFF, "scpack hdr overlaps KBVQ cb");
+_Static_assert(SC_SCPACK_KBVQ_CB_OFF + (uint64_t)SC_KBVQ_CB_ENTRIES * 4ULL <= SC_SCPACK_DATA_OFF, "KBVQ cb overlaps data");
 
 int sc_io_open(
     sc_io_t           **out_io,

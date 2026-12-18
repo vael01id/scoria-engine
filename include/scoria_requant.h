@@ -82,6 +82,25 @@ int sc_requant_to_q2_k_mt(
     uint32_t    n_threads
 );
 
+/*
+ * P6-4 KBVQ-MoE antipodal 2-codebook (2x512) K-Means trainer and multi-threaded 2.50-bpw quantizer.
+ * samples: n_subblocks_32 * 32 floats; out_cb1024: 2 x 512 packed int8x4 entries.
+ */
+int sc_kbvq_train_codebook(
+    const float *samples,
+    size_t       n_subblocks_32,
+    uint32_t     out_cb1024[1024]
+);
+
+int sc_requant_to_kbvq_mt(
+    uint32_t        src_type,
+    const void     *src_data,
+    const uint32_t  cb1024[1024],
+    void           *dst_kbvq,
+    uint64_t        n_elems,
+    uint32_t        n_threads
+);
+
 /* AVX2/F16C-accelerated BF16 -> IEEE 754 F16 conversion (exact RTE). */
 void sc_bf16_to_f16_buf(const uint16_t *src_bf16, uint16_t *dst_f16, size_t n);
 

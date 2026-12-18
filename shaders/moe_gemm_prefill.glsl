@@ -11,11 +11,14 @@
  *   EXP_CLASS = 2: Class C (L40)            gate=Q8_0,   up=Q8_0,   down=Q8_0
  *   EXP_CLASS = 3: Class C-Q4K              gate=Q4_K,   up=Q4_K,   down=Q4_K
  *   EXP_CLASS = 4: HOBBIT Q2_K shadow       gate=Q2_K,   up=Q2_K,   down=Q2_K
+ *   EXP_CLASS = 5: KBVQ-MoE 2.25-bpw VQ     gate=KBVQ,   up=KBVQ,   down=KBVQ
  */
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint EXP_CLASS = 0u;
 layout(constant_id = 1) const uint STAGE     = 0u;
+
+shared uint s_cb[1024];
 
 struct PfGemmDesc {
     uint64_t gate_bda;
@@ -37,6 +40,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer PfGemmDescBu
 
 layout(push_constant) uniform Push {
     uint64_t desc_bda;
+    uint64_t cb_bda;
     uint     hidden;
     uint     ff_dim;
 } pc;
@@ -121,6 +125,45 @@ void dot_q2k_m16(
     }
 }
 
+void dot_kbvq_m16(
+    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
+    BlockQ8_1Buf X, bool use_pack, uint tp0, uint tp1, uint tp2, uint tp3,
+    inout float acc[16]
+) {
+    U32Vec2Buf W2 = U32Vec2Buf(w_bda);
+    uint blk     = row * n_blk + (sb >> 3u);
+    uint ib      = sb & 7u;
+    uint b10     = blk * 10u;
+    uvec2 hdr    = W2.d[b10];
+    uint64_t h64 = uint64_t(hdr.x) | (uint64_t(hdr.y) << 32u);
+    float d      = unpackHalf2x16(hdr.x).x;
+    uint field   = uint((h64 >> (16u + ib * 6u)) & 0x3Ful);
+    float dl     = d * float(field & 31u);
+    uint cb_base = (field >> 5u) << 9u;
+
+    uvec2 qh     = W2.d[b10 + 1u];
+    uint qhb     = (((ib < 4u) ? qh.x : qh.y) >> ((ib & 3u) * 8u)) & 0xFFu;
+    uvec2 q2     = W2.d[b10 + 2u + ib];
+    uint w0 = s_cb[cb_base + ((q2.x & 0xFFu)          | ((qhb & 1u)   << 8u))];
+    uint w1 = s_cb[cb_base + (((q2.x >> 8u)  & 0xFFu) | ((qhb & 2u)   << 7u))];
+    uint w2 = s_cb[cb_base + (((q2.x >> 16u) & 0xFFu) | ((qhb & 4u)   << 6u))];
+    uint w3 = s_cb[cb_base + ((q2.x >> 24u)           | ((qhb & 8u)   << 5u))];
+    uint w4 = s_cb[cb_base + ((q2.y & 0xFFu)          | ((qhb & 16u)  << 4u))];
+    uint w5 = s_cb[cb_base + (((q2.y >> 8u)  & 0xFFu) | ((qhb & 32u)  << 3u))];
+    uint w6 = s_cb[cb_base + (((q2.y >> 16u) & 0xFFu) | ((qhb & 64u)  << 2u))];
+    uint w7 = s_cb[cb_base + ((q2.y >> 24u)           | ((qhb & 128u) << 1u))];
+
+    for (uint m = 0u; m < M; ++m) {
+        uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
+        BlockQ8_1 xm = X.b[tm * n_sb + sb];
+        int dm = dotPacked4x8EXT(int(w0), int(xm.qs[0])) + dotPacked4x8EXT(int(w1), int(xm.qs[1]))
+               + dotPacked4x8EXT(int(w2), int(xm.qs[2])) + dotPacked4x8EXT(int(w3), int(xm.qs[3]))
+               + dotPacked4x8EXT(int(w4), int(xm.qs[4])) + dotPacked4x8EXT(int(w5), int(xm.qs[5]))
+               + dotPacked4x8EXT(int(w6), int(xm.qs[6])) + dotPacked4x8EXT(int(w7), int(xm.qs[7]));
+        acc[m] += dl * float(xm.d) * float(dm);
+    }
+}
+
 void dot_gate_up_m16(
     uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
     BlockQ8_1Buf X, bool use_pack, uint tp0, uint tp1, uint tp2, uint tp3,
@@ -193,6 +236,8 @@ void dot_gate_up_m16(
         dot_q4k_m16(w_bda, row, sb, n_blk, n_sb, M, X, use_pack, tp0, tp1, tp2, tp3, acc);
     } else if (EXP_CLASS == 4u) {
         dot_q2k_m16(w_bda, row, sb, n_blk, n_sb, M, X, use_pack, tp0, tp1, tp2, tp3, acc);
+    } else if (EXP_CLASS == 5u) {
+        dot_kbvq_m16(w_bda, row, sb, n_blk, n_sb, M, X, use_pack, tp0, tp1, tp2, tp3, acc);
     } else {
         uint nb32 = n_blk << 3u;
         BlockQ8_0 w = BlockQ8_0Buf(w_bda).b[row * nb32 + sb];
@@ -227,6 +272,14 @@ void main() {
     uint sg_id  = gl_SubgroupID;
     uint num_sg = gl_NumSubgroups;
     uint sg_sz  = gl_SubgroupSize;
+
+    if (EXP_CLASS == 5u) {
+        U32Buf CB = U32Buf(pc.cb_bda);
+        for (uint i = gl_LocalInvocationID.x; i < 1024u; i += 64u) {
+            s_cb[i] = CB.d[i];
+        }
+        barrier();
+    }
 
     PfGemmDesc ed = PfGemmDescBuf(pc.desc_bda).d[gl_WorkGroupID.y];
     uint M = min(ed.M, 16u);

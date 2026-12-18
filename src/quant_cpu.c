@@ -342,6 +342,34 @@ void sc_dequant_row_iq4_xs(const sc_block_iq4_xs_t *src, float *dst, size_t n) {
     }
 }
 
+void sc_dequant_row_kbvq(const sc_block_kbvq_t *src, const uint32_t *cb1024, float *dst, size_t n) {
+    const size_t nb = n / 256U;
+    float *y = dst;
+    for (size_t i = 0; i < nb; ++i) {
+        uint64_t h64 = 0ULL;
+        memcpy(&h64, &src[i].d, sizeof(h64));
+        const float d = sc_fp16_to_fp32(src[i].d);
+        for (uint32_t ib = 0U; ib < 8U; ++ib) {
+            const uint32_t field   = (uint32_t)((h64 >> (16U + ib * 6U)) & 0x3FULL);
+            const float    dl      = d * (float)(field & 31U);
+            const uint32_t cb_base = (field >> 5U) << 9U;
+            const uint8_t *idxs    = src[i].idx + (size_t)ib * 8U;
+            const uint8_t  qhb     = src[i].qh[ib];
+            for (uint32_t j = 0U; j < 8U; ++j) {
+                uint32_t idx9 = (uint32_t)idxs[j] | (((uint32_t)(qhb >> j) & 1U) << 8U);
+                uint32_t w4   = cb1024[cb_base + idx9];
+                int8_t c[4];
+                memcpy(c, &w4, 4U);
+                y[0] = dl * (float)c[0];
+                y[1] = dl * (float)c[1];
+                y[2] = dl * (float)c[2];
+                y[3] = dl * (float)c[3];
+                y += 4;
+            }
+        }
+    }
+}
+
 bool sc_dequant_row(uint32_t ggml_type, const void *src, float *dst, size_t n) {
     switch (ggml_type) {
         case SC_TYPE_F32:    sc_dequant_row_f32((const float *)src, dst, n); return true;
@@ -829,6 +857,71 @@ float sc_vec_dot_iq4_xs_f32(const sc_block_iq4_xs_t *w, const float *x, size_t n
             }
             sum += dl * b;
             qs += 16;
+            xb += 32;
+        }
+    }
+    return sum;
+#endif
+}
+
+float sc_vec_dot_kbvq_f32(const sc_block_kbvq_t *w, const uint32_t *cb1024, const float *x, size_t n) {
+    const size_t nb = n / 256U;
+#if SC_USE_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    for (size_t i = 0; i < nb; ++i) {
+        uint64_t h64 = 0ULL;
+        memcpy(&h64, &w[i].d, sizeof(h64));
+        const float  d  = sc_fp16_to_fp32(w[i].d);
+        const float *xb = x + i * 256U;
+        for (uint32_t ib = 0U; ib < 8U; ++ib) {
+            const uint32_t field   = (uint32_t)((h64 >> (16U + ib * 6U)) & 0x3FULL);
+            const float    dl      = d * (float)(field & 31U);
+            const uint32_t cb_base = (field >> 5U) << 9U;
+            const uint8_t *idxs    = w[i].idx + (size_t)ib * 8U;
+            const uint8_t  qhb     = w[i].qh[ib];
+
+            uint32_t lo[4], hi[4];
+            for (uint32_t j = 0U; j < 4U; ++j) {
+                uint32_t i_lo = (uint32_t)idxs[j]      | (((uint32_t)(qhb >> j)        & 1U) << 8U);
+                uint32_t i_hi = (uint32_t)idxs[4U + j] | (((uint32_t)(qhb >> (4U + j)) & 1U) << 8U);
+                lo[j] = cb1024[cb_base + i_lo];
+                hi[j] = cb1024[cb_base + i_hi];
+            }
+            __m128i v_lo = _mm_loadu_si128((const __m128i *)lo);
+            __m128i v_hi = _mm_loadu_si128((const __m128i *)hi);
+
+            __m256 b = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v_lo)),                    _mm256_loadu_ps(xb + 0));
+            b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v_lo, 8))),     _mm256_loadu_ps(xb + 8),  b);
+            b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v_hi)),                         _mm256_loadu_ps(xb + 16), b);
+            b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v_hi, 8))),     _mm256_loadu_ps(xb + 24), b);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(dl), b, acc);
+            xb += 32;
+        }
+    }
+    return hsum256_ps(acc);
+#else
+    float sum = 0.0f;
+    for (size_t i = 0; i < nb; ++i) {
+        uint64_t h64 = 0ULL;
+        memcpy(&h64, &w[i].d, sizeof(h64));
+        const float  d  = sc_fp16_to_fp32(w[i].d);
+        const float *xb = x + i * 256U;
+        for (uint32_t ib = 0U; ib < 8U; ++ib) {
+            const uint32_t field   = (uint32_t)((h64 >> (16U + ib * 6U)) & 0x3FULL);
+            const float    dl      = d * (float)(field & 31U);
+            const uint32_t cb_base = (field >> 5U) << 9U;
+            const uint8_t *idxs    = w[i].idx + (size_t)ib * 8U;
+            const uint8_t  qhb     = w[i].qh[ib];
+            float b = 0.0f;
+            for (uint32_t j = 0U; j < 8U; ++j) {
+                uint32_t idx9 = (uint32_t)idxs[j] | (((uint32_t)(qhb >> j) & 1U) << 8U);
+                uint32_t w4   = cb1024[cb_base + idx9];
+                int8_t c[4];
+                memcpy(c, &w4, 4U);
+                b += (float)c[0] * xb[j * 4U + 0U] + (float)c[1] * xb[j * 4U + 1U]
+                   + (float)c[2] * xb[j * 4U + 2U] + (float)c[3] * xb[j * 4U + 3U];
+            }
+            sum += dl * b;
             xb += 32;
         }
     }

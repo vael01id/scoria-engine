@@ -10,12 +10,15 @@
  *   EXP_CLASS = 2: Class C (L40 MTP)        gate=Q8_0,   up=Q8_0,   down=Q8_0
  *   EXP_CLASS = 3: Class C-Q4K (L40 MTP)    gate=Q4_K,   up=Q4_K,   down=Q4_K
  *   EXP_CLASS = 4: HOBBIT Q2_K shadow       gate=Q2_K,   up=Q2_K,   down=Q2_K
+ *   EXP_CLASS = 5: KBVQ-MoE 2.25-bpw VQ     gate=KBVQ,   up=KBVQ,   down=KBVQ
  */
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint EXP_CLASS = 0u;
 layout(constant_id = 1) const uint STAGE     = 0u;
 layout(constant_id = 2) const uint MAX_M     = 4u;
+
+shared uint s_cb[1024];
 
 struct ExpDesc {
     uint64_t gate_bda;
@@ -148,6 +151,51 @@ void dot_q2k_m4(
     if (MAX_M > 3u && M > 3u) a3 += dot_q2k_sub_x(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, ds0, ds1, ms0, ms1, x3);
 }
 
+int dot_kbvq_sub_x(
+    uint w0, uint w1, uint w2, uint w3,
+    uint w4, uint w5, uint w6, uint w7,
+    BlockQ8_1 x
+) {
+    return dotPacked4x8EXT(int(w0), int(x.qs[0])) + dotPacked4x8EXT(int(w1), int(x.qs[1]))
+         + dotPacked4x8EXT(int(w2), int(x.qs[2])) + dotPacked4x8EXT(int(w3), int(x.qs[3]))
+         + dotPacked4x8EXT(int(w4), int(x.qs[4])) + dotPacked4x8EXT(int(w5), int(x.qs[5]))
+         + dotPacked4x8EXT(int(w6), int(x.qs[6])) + dotPacked4x8EXT(int(w7), int(x.qs[7]));
+}
+
+void dot_kbvq_m4(
+    uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
+    BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
+    inout float a0, inout float a1, inout float a2, inout float a3
+) {
+    U32Vec2Buf W2 = U32Vec2Buf(w_bda);
+    uint blk     = row * n_blk + (sb >> 3u);
+    uint ib      = sb & 7u;
+    uint b10     = blk * 10u;
+    uvec2 hdr    = W2.d[b10];
+    uint64_t h64 = uint64_t(hdr.x) | (uint64_t(hdr.y) << 32u);
+    float d      = unpackHalf2x16(hdr.x).x;
+    uint field   = uint((h64 >> (16u + ib * 6u)) & 0x3Ful);
+    float dl     = d * float(field & 31u);
+    uint cb_base = (field >> 5u) << 9u;
+
+    uvec2 qh     = W2.d[b10 + 1u];
+    uint qhb     = (((ib < 4u) ? qh.x : qh.y) >> ((ib & 3u) * 8u)) & 0xFFu;
+    uvec2 q2     = W2.d[b10 + 2u + ib];
+    uint w0 = s_cb[cb_base + ((q2.x & 0xFFu)          | ((qhb & 1u)   << 8u))];
+    uint w1 = s_cb[cb_base + (((q2.x >> 8u)  & 0xFFu) | ((qhb & 2u)   << 7u))];
+    uint w2 = s_cb[cb_base + (((q2.x >> 16u) & 0xFFu) | ((qhb & 4u)   << 6u))];
+    uint w3 = s_cb[cb_base + ((q2.x >> 24u)           | ((qhb & 8u)   << 5u))];
+    uint w4 = s_cb[cb_base + ((q2.y & 0xFFu)          | ((qhb & 16u)  << 4u))];
+    uint w5 = s_cb[cb_base + (((q2.y >> 8u)  & 0xFFu) | ((qhb & 32u)  << 3u))];
+    uint w6 = s_cb[cb_base + (((q2.y >> 16u) & 0xFFu) | ((qhb & 64u)  << 2u))];
+    uint w7 = s_cb[cb_base + ((q2.y >> 24u)           | ((qhb & 128u) << 1u))];
+
+    a0 += dl * float(x0.d) * float(dot_kbvq_sub_x(w0, w1, w2, w3, w4, w5, w6, w7, x0));
+    if (MAX_M > 1u && M > 1u) a1 += dl * float(x1.d) * float(dot_kbvq_sub_x(w0, w1, w2, w3, w4, w5, w6, w7, x1));
+    if (MAX_M > 2u && M > 2u) a2 += dl * float(x2.d) * float(dot_kbvq_sub_x(w0, w1, w2, w3, w4, w5, w6, w7, x2));
+    if (MAX_M > 3u && M > 3u) a3 += dl * float(x3.d) * float(dot_kbvq_sub_x(w0, w1, w2, w3, w4, w5, w6, w7, x3));
+}
+
 void dot_gate_up_m4(
     uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
     BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
@@ -239,6 +287,8 @@ void dot_gate_up_m4(
         dot_q4k_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
     } else if (EXP_CLASS == 4u) {
         dot_q2k_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
+    } else if (EXP_CLASS == 5u) {
+        dot_kbvq_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
     } else {
         uint nb32 = n_blk << 3u;
         BlockQ8_0 w = BlockQ8_0Buf(w_bda).b[row * nb32 + sb];
@@ -275,6 +325,15 @@ void main() {
     uint sg_id  = gl_SubgroupID;
     uint num_sg = gl_NumSubgroups;
     uint sg_sz  = gl_SubgroupSize;
+
+    if (EXP_CLASS == 5u) {
+        uint64_t cb_bda = (pc.accum == 2u) ? pc.up_bda : ((STAGE == 0u) ? pc.down_bda : pc.gate_bda);
+        U32Buf CB = U32Buf(cb_bda);
+        for (uint i = gl_LocalInvocationID.x; i < 1024u; i += 64u) {
+            s_cb[i] = CB.d[i];
+        }
+        barrier();
+    }
 
     uint64_t gate_bda, up_bda, down_bda, x_q8_bda, out_bda;
     uint M, accum, tpack;

@@ -79,7 +79,8 @@ typedef enum {
     SC_TYPE_Q6_K   = 14,
     SC_TYPE_IQ4_XS = 23,
     SC_TYPE_BF16   = 30,
-    SC_TYPE_COUNT  = 31
+    SC_TYPE_KBVQ   = 31,
+    SC_TYPE_COUNT  = 32
 } sc_ggml_type_t;
 
 /* Packed quantization block layouts for the 5 quantized active types */
@@ -132,6 +133,15 @@ _Static_assert(sizeof(sc_block_q4_k_t)   == 144, "Q4_K block size");
 _Static_assert(sizeof(sc_block_q5_k_t)   == 176, "Q5_K block size");
 _Static_assert(sizeof(sc_block_iq4_xs_t) == 136, "IQ4_XS block size");
 
+/* P6-4 KBVQ-MoE 2.50-bpw Vector Quantization block (80 B / 256 weights = 10 x 8B aligned) */
+typedef struct {
+    uint16_t d;       /* FP16 superblock scale */
+    uint8_t  sc[6];   /* 48 bits = 8 x 6-bit per-32-weight subblock: [4:0] scale (0..31), [5] cb_id (0..1) */
+    uint8_t  qh[8];   /* 64 high bits: qh[ib] bit j = bit 8 of 9-bit index idx[ib*8 + j] */
+    uint8_t  idx[64]; /* 64 low 8-bit VQ indices -> 9-bit int8x4 in cb[cb_id][idx9] */
+} sc_block_kbvq_t;
+_Static_assert(sizeof(sc_block_kbvq_t) == 80, "sc_block_kbvq_t must be 80 bytes");
+
 typedef struct {
     uint32_t    block_size;
     uint32_t    type_size;
@@ -148,6 +158,7 @@ static inline sc_type_traits_t sc_ggml_type_traits(uint32_t type) {
         case SC_TYPE_Q5_K:   return (sc_type_traits_t){ 256U, 176U, "Q5_K"   };
         case SC_TYPE_IQ4_XS: return (sc_type_traits_t){ 256U, 136U, "IQ4_XS" };
         case SC_TYPE_BF16:   return (sc_type_traits_t){ 1U,   2U,   "BF16"   };
+        case SC_TYPE_KBVQ:   return (sc_type_traits_t){ 256U, 80U,  "KBVQ"   };
         default:             return (sc_type_traits_t){ 0U,   0U,   "UNKNOWN"};
     }
 }

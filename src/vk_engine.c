@@ -342,6 +342,7 @@ typedef struct {
 
 typedef struct {
     uint64_t desc_bda;
+    uint64_t cb_bda;
     uint32_t hidden;
     uint32_t ff_dim;
 } pc_moe_gemm_pf_t;
@@ -392,7 +393,7 @@ typedef struct {
 _Static_assert(sizeof(sc_moe_sched_cfg_t)    == 192, "sc_moe_sched_cfg_t");
 _Static_assert(sizeof(pc_moe_sched_t)        == 32,  "pc_moe_sched_t");
 _Static_assert(sizeof(sc_pf_gemm_desc_t)     == 144, "sc_pf_gemm_desc_t");
-_Static_assert(sizeof(pc_moe_gemm_pf_t)      == 16,  "pc_moe_gemm_pf_t");
+_Static_assert(sizeof(pc_moe_gemm_pf_t)      == 24,  "pc_moe_gemm_pf_t");
 _Static_assert(sizeof(pc_requant_q4k_t)      == 64, "pc_requant_q4k_t");
 _Static_assert(sizeof(pc_argmax_t)           == 72, "pc_argmax_t");
 _Static_assert(sizeof(pc_lm_argmax_t)        == 80, "pc_lm_argmax_t");
@@ -579,11 +580,14 @@ struct sc_engine {
     uint32_t           stripe_shard_base;
     uint64_t           stripe_off[2][SC_N_LAYERS][SC_N_EXPERTS];
 
-    /* P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload (separate dual-NVMe .scpack stripes) */
+    /* P4-5b / P6-4 opt-in HOBBIT Q2_K / KBVQ-MoE 2-bit shadow miss offload */
     bool               has_hobbit;
+    bool               has_kbvq;
     uint32_t           hobbit_shard_base;
     uint64_t           hobbit_off[2][SC_N_LAYERS][SC_N_EXPERTS];
     uint8_t            in_cache_q2k[SC_N_LAYERS][SC_N_EXPERTS];
+    uint32_t           kbvq_cb[SC_KBVQ_CB_ENTRIES];
+    VkDeviceAddress    kbvq_cb_bda;
     uint64_t           hobbit_q2k_loads;
     uint64_t           hobbit_saved_bytes;
 
@@ -618,8 +622,8 @@ struct sc_engine {
     sc_vk_pipeline_t   p_qsa_combine;        /* QSA_MODE=2 Split-K Combine */
     sc_vk_pipeline_t   p_router;
     sc_vk_pipeline_t   p_moe_sched;
-    sc_vk_pipeline_t   p_moe_swiglu[5][2][3]; /* [EXP_CLASS 0..4][STAGE 0..1][MAX_M 1,2,4] */
-    sc_vk_pipeline_t   p_moe_gemm_pf[5][2];   /* [EXP_CLASS 0..4][STAGE 0..1] M=5..16 prefill */
+    sc_vk_pipeline_t   p_moe_swiglu[6][2][3]; /* [EXP_CLASS 0..5][STAGE 0..1][MAX_M 1,2,4] */
+    sc_vk_pipeline_t   p_moe_gemm_pf[6][2];   /* [EXP_CLASS 0..5][STAGE 0..1] M=5..16 prefill */
     sc_vk_pipeline_t   p_moe_reduce;
     sc_vk_pipeline_t   p_kv_store;
     sc_vk_pipeline_t   p_argmax;
@@ -2070,11 +2074,12 @@ static VkDeviceAddress staging_slot_bda(const sc_engine_t *eng, uint32_t slot) {
     return eng->staging_slab.bda + (uint64_t)slot * SC_STAGING_SLOT_BYTES;
 }
 
-static inline uint32_t q2k_proj_len(const sc_slice_loc_t *loc) {
+static inline uint32_t shadow_proj_len(const sc_engine_t *eng, const sc_slice_loc_t *loc) {
     sc_type_traits_t tr = sc_ggml_type_traits(loc->ggml_type);
     if (tr.type_size == 0U) return 0U;
     uint64_t n_elems = ((uint64_t)loc->logical_len / (uint64_t)tr.type_size) * (uint64_t)tr.block_size;
-    return (uint32_t)((n_elems / 256ULL) * 84ULL);
+    uint64_t blk_sz  = (eng && eng->has_kbvq) ? 80ULL : 84ULL;
+    return (uint32_t)((n_elems / 256ULL) * blk_sz);
 }
 
 static inline int eng_submit_expert_io(
@@ -2091,9 +2096,9 @@ static inline int eng_submit_expert_io(
         uint32_t parity = eid & 1U;
         uint64_t foff   = eng->hobbit_off[parity][layer][eid];
         if (foff != UINT64_MAX) {
-            uint32_t qg = q2k_proj_len(&loc[SC_EXP_GATE]);
-            uint32_t qu = q2k_proj_len(&loc[SC_EXP_UP]);
-            uint32_t qd = q2k_proj_len(&loc[SC_EXP_DOWN]);
+            uint32_t qg = shadow_proj_len(eng, &loc[SC_EXP_GATE]);
+            uint32_t qu = shadow_proj_len(eng, &loc[SC_EXP_UP]);
+            uint32_t qd = shadow_proj_len(eng, &loc[SC_EXP_DOWN]);
             loc[SC_EXP_GATE].logical_len = qg;
             loc[SC_EXP_UP].logical_len   = qu;
             loc[SC_EXP_DOWN].logical_len = qd;
@@ -3235,7 +3240,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         LOAD_PIPE(eng->p_qsa_combine, "qsa_attn.spv", sizeof(pc_qsa_attn_t), 32U, &si);
     }
 
-    for (uint32_t ec = 0; ec < 5U; ++ec) {
+    for (uint32_t ec = 0; ec < 6U; ++ec) {
         for (uint32_t stg = 0; stg < 2U; ++stg) {
             {
                 uint32_t gvals[2] = { ec, stg };
@@ -3494,6 +3499,12 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         uint64_t ap_sz = (uint64_t)eng->n_trunk * SC_N_EXPERTS * sizeof(float);
         if (sc_vk_slab_suballoc(&eng->bar_slab, ap_sz, 64, NULL, &eng->bar_ace_proxy_bda, &p_tmp)) {
             memcpy(p_tmp, eng->ace_proxies, (size_t)ap_sz);
+        }
+    }
+    if (eng->has_kbvq) {
+        uint64_t cb_sz = sizeof(eng->kbvq_cb);
+        if (sc_vk_slab_suballoc(&eng->bar_slab, cb_sz, 64, NULL, &eng->kbvq_cb_bda, &p_tmp)) {
+            memcpy(p_tmp, eng->kbvq_cb, (size_t)cb_sz);
         }
     }
 
@@ -3815,6 +3826,8 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.ace_thresh         = 0.0f;
     c.ace_min_k          = 5U;
     c.ace_proxy_path     = NULL;
+    c.mtp_ace_thresh     = 0.0f;
+    c.mtp_min_k          = 5U;
     return c;
 }
 
@@ -4244,18 +4257,19 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
 }
 
 static bool load_scpack_stripes(
-    const sc_engine_t *eng,
-    const char        *even_path,
-    const char        *odd_path,
-    uint32_t           want_version,
-    bool               is_q2k,
-    uint64_t           out_off[2][SC_N_LAYERS][SC_N_EXPERTS],
-    char              *err_buf,
-    size_t             err_cap
+    sc_engine_t *eng,
+    const char  *even_path,
+    const char  *odd_path,
+    uint32_t     want_version,
+    bool         is_shadow,
+    uint64_t     out_off[2][SC_N_LAYERS][SC_N_EXPERTS],
+    char        *err_buf,
+    size_t       err_cap
 ) {
     const char *stripe_paths[2] = { even_path, odd_path };
     sc_scpack_hdr_t *shdr = (sc_scpack_hdr_t *)malloc(sizeof(sc_scpack_hdr_t));
     if (!shdr) { set_err(err_buf, err_cap, "OOM reading scpack header"); return false; }
+    uint32_t detected_ver = want_version;
     for (uint32_t p = 0U; p < 2U; ++p) {
         FILE *sf = fopen(stripe_paths[p], "rb");
         if (!sf || fread(shdr, sizeof(*shdr), 1U, sf) != 1U) {
@@ -4264,11 +4278,41 @@ static bool load_scpack_stripes(
             set_err(err_buf, err_cap, "failed to read .scpack header");
             return false;
         }
+        bool ver_ok = (shdr->magic == SC_SCPACK_MAGIC && shdr->stripe_parity == p &&
+                       shdr->n_layers >= eng->n_trunk && shdr->n_experts == eng->hp.n_experts);
+        if (ver_ok) {
+            if (!is_shadow) {
+                ver_ok = (shdr->version == want_version);
+            } else if (shdr->version == SC_SCPACK_VERSION_Q2K &&
+                       shdr->reserved[0] == (uint64_t)SC_TYPE_Q2_K) {
+                if (p == 0U) detected_ver = SC_SCPACK_VERSION_Q2K;
+                else ver_ok = (detected_ver == SC_SCPACK_VERSION_Q2K);
+            } else if (shdr->version == SC_SCPACK_VERSION_KBVQ &&
+                       shdr->reserved[0] == (uint64_t)SC_TYPE_KBVQ &&
+                       shdr->reserved[1] == SC_SCPACK_KBVQ_CB_OFF) {
+                if (p == 0U) {
+                    detected_ver  = SC_SCPACK_VERSION_KBVQ;
+                    eng->has_kbvq = true;
+                } else {
+                    ver_ok = (detected_ver == SC_SCPACK_VERSION_KBVQ);
+                }
+            } else {
+                ver_ok = false;
+            }
+        }
+        if (ver_ok && is_shadow && detected_ver == SC_SCPACK_VERSION_KBVQ) {
+            uint32_t cb_tmp[SC_KBVQ_CB_ENTRIES];
+            if (_fseeki64(sf, (int64_t)SC_SCPACK_KBVQ_CB_OFF, SEEK_SET) != 0 ||
+                fread(cb_tmp, sizeof(uint32_t), SC_KBVQ_CB_ENTRIES, sf) != SC_KBVQ_CB_ENTRIES) {
+                ver_ok = false;
+            } else if (p == 0U) {
+                memcpy(eng->kbvq_cb, cb_tmp, sizeof(cb_tmp));
+            } else if (memcmp(eng->kbvq_cb, cb_tmp, sizeof(cb_tmp)) != 0) {
+                ver_ok = false;
+            }
+        }
         fclose(sf);
-        if (shdr->magic != SC_SCPACK_MAGIC || shdr->version != want_version ||
-            shdr->stripe_parity != p || shdr->n_layers < eng->n_trunk ||
-            shdr->n_experts != eng->hp.n_experts ||
-            (is_q2k && shdr->reserved[0] != (uint64_t)SC_TYPE_Q2_K)) {
+        if (!ver_ok) {
             free(shdr);
             set_err(err_buf, err_cap, "invalid or mismatched .scpack header");
             return false;
@@ -4283,7 +4327,7 @@ static bool load_scpack_stripes(
                     uint32_t want = 0U;
                     for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
                         const sc_slice_loc_t *loc = &eng->gguf->expert_loc[il][eid][pr];
-                        want += is_q2k ? q2k_proj_len(loc) : loc->logical_len;
+                        want += is_shadow ? shadow_proj_len(eng, loc) : loc->logical_len;
                     }
                     if ((off & (SC_SECTOR_SIZE - 1ULL)) != 0ULL || shdr->total_len[il][eid] != want) {
                         free(shdr);
@@ -4317,10 +4361,11 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
         const uint32_t exp_class = is_mtp_q4k ? 3U : exp_class_for_types(
             eng->gguf->expert_loc[il][0][SC_EXP_GATE].ggml_type,
             eng->gguf->expert_loc[il][0][SC_EXP_DOWN].ggml_type);
+        const uint32_t shadow_ec = eng->has_kbvq ? 5U : 4U;
         const sc_vk_pipeline_t *p0  = &eng->p_moe_swiglu[exp_class][0][0];
         const sc_vk_pipeline_t *p1  = &eng->p_moe_swiglu[exp_class][1][0];
-        const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[4][0][0];
-        const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[4][1][0];
+        const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[shadow_ec][0][0];
+        const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[shadow_ec][1][0];
         uint32_t sg0   = p0->subgroup_size  ? p0->subgroup_size  : 32U;
         uint32_t sg1   = p1->subgroup_size  ? p1->subgroup_size  : 32U;
         uint32_t qsg0  = pq0->subgroup_size ? pq0->subgroup_size : 32U;
@@ -4359,15 +4404,18 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
         c->top_k              = hp->n_experts_used;
         c->gate_len           = is_mtp_q4k ? 589824U : gloc->logical_len;
         c->up_len             = is_mtp_q4k ? 589824U : uloc->logical_len;
-        c->q2k_gate_len       = is_mtp_q4k ? 0U : q2k_proj_len(gloc);
-        c->q2k_up_len         = is_mtp_q4k ? 0U : q2k_proj_len(uloc);
+        c->q2k_gate_len       = is_mtp_q4k ? 0U : shadow_proj_len(eng, gloc);
+        c->q2k_up_len         = is_mtp_q4k ? 0U : shadow_proj_len(eng, uloc);
         c->gx0_norm           = (F + rpw0 - 1U) / rpw0;
         c->gx1_norm           = (D + rpw1 - 1U) / rpw1;
         c->gx0_q2k            = (F + qrpw0 - 1U) / qrpw0;
         c->gx1_q2k            = (D + qrpw1 - 1U) / qrpw1;
         c->gx_q8              = ((F >> 5U) + 3U) / 4U;
-        c->ace_min_k          = eng->cfg.ace_min_k;
-        c->ace_thresh         = (il < eng->n_trunk) ? eng->cfg.ace_thresh : 0.0f;
+        const bool is_mtp_layer = (il >= eng->n_trunk && il == hp->n_layers - 1U);
+        c->ace_min_k          = (il < eng->n_trunk) ? eng->cfg.ace_min_k
+                              : (is_mtp_layer ? (eng->cfg.mtp_min_k ? eng->cfg.mtp_min_k : 1U) : 1U);
+        c->ace_thresh         = (il < eng->n_trunk) ? eng->cfg.ace_thresh
+                              : (is_mtp_layer ? eng->cfg.mtp_ace_thresh : 0.0f);
     }
 
     /* Pre-record immutable secondary command buffers for Phase A + Wave A Indirect (M = 1..4) */
@@ -4467,10 +4515,11 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
             /* 3. cb_wave_a_ind: shexp + vkCmdDispatchIndirect for all GPU-cached T1A/T1B hits */
             VkCommandBuffer c2 = cbs[2];
             if (!sc_vk_cmd_begin_secondary_reuse(c2)) { all_ok = false; break; }
+            const uint32_t shadow_ec = eng->has_kbvq ? 5U : 4U;
             const sc_vk_pipeline_t *p0  = &eng->p_moe_swiglu[exp_class][0][ms];
             const sc_vk_pipeline_t *p1  = &eng->p_moe_swiglu[exp_class][1][ms];
-            const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[4][0][ms];
-            const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[4][1][ms];
+            const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[shadow_ec][0][ms];
+            const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[shadow_ec][1][ms];
 
             /* Pass 1: shexp Stage 0 + indirect Stage 0 (normal + Q2_K) */
             if (do_shexp) {
@@ -4497,6 +4546,7 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
             };
             pc_moe_swiglu_t pc_q2k = pc_norm;
             pc_q2k.gate_bda = eng->bda_moe_ind_desc_q2k;
+            pc_q2k.up_bda   = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL;
             sc_vk_cmd_dispatch_indirect(c2, p0,  &pc_norm, eng->scratch_slab.buffer, eng->off_moe_ind_cmd + 0ULL);
             sc_vk_cmd_dispatch_indirect(c2, pq0, &pc_q2k,  eng->scratch_slab.buffer, eng->off_moe_ind_cmd + 12ULL);
             sc_vk_cmd_barrier_compute(c2);
@@ -4725,7 +4775,7 @@ int sc_engine_create(
         eng->has_expert_stripe   = true;
     }
     if ((cfg->hobbit_even_path != NULL) != (cfg->hobbit_odd_path != NULL)) {
-        set_err(err_buf, err_cap, "both even and odd --hobbit-q2k paths are required");
+        set_err(err_buf, err_cap, "both even and odd --hobbit-q2k / --kbvq paths are required");
         sc_engine_destroy(eng);
         return -12;
     }
@@ -4748,8 +4798,10 @@ int sc_engine_create(
         fprintf(stderr, "[scoria] dual-NVMe expert striping ON (1-SQE contiguous even/odd)\n");
     }
     if (eng->has_hobbit) {
-        fprintf(stderr, "[scoria] HOBBIT Q2_K miss offload ON (full_thresh=%.2f, 2-bit shadow stripes)\n",
-                eng->cfg.hobbit_full_thresh);
+        fprintf(stderr, "[scoria] %s miss offload ON (full_thresh=%.2f, %s shadow stripes)\n",
+                eng->has_kbvq ? "KBVQ-MoE" : "HOBBIT Q2_K",
+                eng->cfg.hobbit_full_thresh,
+                eng->has_kbvq ? "2.50-bpw 9b VQ" : "2-bit Q2_K");
     }
     void    *reg_addrs[SC_STAGING_SLOTS];
     uint32_t reg_lens[SC_STAGING_SLOTS];
@@ -4889,7 +4941,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_kv_store);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_argmax);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_requant_q4k);
-    for (uint32_t c = 0; c < 5U; ++c)
+    for (uint32_t c = 0; c < 6U; ++c)
         for (uint32_t s = 0; s < 2U; ++s) {
             sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_gemm_pf[c][s]);
             for (uint32_t ms = 0; ms < 3U; ++ms)
@@ -5085,12 +5137,14 @@ static void cmd_dispatch_expert_batch(
         sc_vk_cmd_dispatch(cmd, p0, &pc0, gx0, n_norm, 1U);
     }
     if (n_q2k > 0U) {
-        const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[4][0][ms];
+        const uint32_t shadow_ec = eng->has_kbvq ? 5U : 4U;
+        const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[shadow_ec][0][ms];
         uint32_t qsg0  = pq0->subgroup_size ? pq0->subgroup_size : 32U;
         uint32_t qrpw0 = 64U / qsg0;
         pc_moe_swiglu_t pc0 = {
             .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
-            .up_bda = 0ULL, .down_bda = 0ULL, .x_q8_bda = 0ULL, .out_bda = 0ULL,
+            .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
+            .x_q8_bda = 0ULL, .out_bda = 0ULL,
             .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
             .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
         };
@@ -5148,12 +5202,14 @@ static void cmd_dispatch_expert_batch(
         sc_vk_cmd_dispatch(cmd, p1, &pc1, gx1, n_norm, 1U);
     }
     if (n_q2k > 0U) {
-        const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[4][1][ms];
+        const uint32_t shadow_ec = eng->has_kbvq ? 5U : 4U;
+        const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[shadow_ec][1][ms];
         uint32_t qsg1  = pq1->subgroup_size ? pq1->subgroup_size : 32U;
         uint32_t qrpw1 = ((F >> 5U) <= 16U && qsg1 == 32U) ? (128U / qsg1) : (64U / qsg1);
         pc_moe_swiglu_t pc1 = {
             .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
-            .up_bda = 0ULL, .down_bda = 0ULL, .x_q8_bda = 0ULL, .out_bda = 0ULL,
+            .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
+            .x_q8_bda = 0ULL, .out_bda = 0ULL,
             .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
             .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
         };
@@ -5600,15 +5656,28 @@ static void apply_ace_skip_token(
     const uint32_t *top_ids,
     float          *top_w
 ) {
-    if (eng->cfg.ace_thresh <= 0.0f || il >= eng->n_trunk || top_k == 0U) return;
-    uint32_t min_k = eng->cfg.ace_min_k;
+    const bool is_mtp_layer = (il >= eng->n_trunk && il == eng->hp.n_layers - 1U);
+    float thresh;
+    uint32_t min_k;
+    if (il < eng->n_trunk) {
+        thresh = eng->cfg.ace_thresh;
+        min_k  = eng->cfg.ace_min_k;
+    } else if (is_mtp_layer) {
+        thresh = eng->cfg.mtp_ace_thresh;
+        min_k  = eng->cfg.mtp_min_k;
+    } else {
+        return;
+    }
+    if (thresh <= 0.0f || top_k == 0U) return;
     if (min_k < 1U) min_k = 1U;
     if (min_k > top_k) min_k = top_k;
 
     const uint32_t n_exp = layer_n_experts(eng, il);
-    const float *prox = eng->ace_proxies ? (eng->ace_proxies + (size_t)il * SC_N_EXPERTS) : NULL;
+    /* Per-layer L2 proxies exist only for trunk layers; MTP falls back to 1.0f. */
+    const float *prox = (il < eng->n_trunk && eng->ace_proxies)
+                      ? (eng->ace_proxies + (size_t)il * SC_N_EXPERTS) : NULL;
     float p0 = (prox && top_ids[0] < n_exp) ? prox[top_ids[0]] : 1.0f;
-    float cutoff = eng->cfg.ace_thresh * (top_w[0] * p0);
+    float cutoff = thresh * (top_w[0] * p0);
 
     bool pruned_any = false;
     uint32_t kept = 0U;
@@ -6190,8 +6259,9 @@ static int run_gpu_layer(
     }
     if (io_prev_top0_exp) *io_prev_top0_exp = top_ids[0][0];
 
-    /* P5-2 Opt-in ACE Token-Adaptive Expert Skipping + Phase 6 Cache-Aware Tail Pruning */
-    if (eng->cfg.ace_thresh > 0.0f && il < eng->n_trunk) {
+    /* P5-2 / P6-4 Opt-in ACE Token-Adaptive Expert Skipping + Phase 6 Cache-Aware Tail Pruning */
+    if ((eng->cfg.ace_thresh > 0.0f && il < eng->n_trunk) ||
+        (eng->cfg.mtp_ace_thresh > 0.0f && il >= eng->n_trunk && il == hp->n_layers - 1U)) {
         for (uint32_t m = 0; m < M; ++m) {
             apply_ace_skip_token(eng, il, top_k, top_ids[m], top_w[m]);
         }
@@ -6299,7 +6369,7 @@ static int run_gpu_layer(
                 for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = 589824U;
             } else if (eng->in_cache_q2k[cl][a->eid] != 0U) {
                 a->is_q2k = true;
-                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = q2k_proj_len(&a->loc[p]);
+                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = shadow_proj_len(eng, &a->loc[p]);
             }
             if (a->cslot.tier == SC_TIER_1A || a->cslot.tier == SC_TIER_1B) {
                 sc_cache_pin(eng->cache, cl, a->eid);
@@ -7159,7 +7229,12 @@ static void cmd_dispatch_pf_gemm_descs(
             descs[off + k].inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)k * inter_q8_stride;
         }
         VkDeviceAddress chunk_bda = descs_bda + (uint64_t)off * sizeof(sc_pf_gemm_desc_t);
-        pc_moe_gemm_pf_t pc = { .desc_bda = chunk_bda, .hidden = H, .ff_dim = F };
+        pc_moe_gemm_pf_t pc = {
+            .desc_bda = chunk_bda,
+            .cb_bda   = (exp_class == 5U) ? eng->kbvq_cb_bda : 0ULL,
+            .hidden   = H,
+            .ff_dim   = F
+        };
         sc_vk_cmd_dispatch(cmd, p0, &pc, gx0, cnt, 1U);
         sc_vk_cmd_barrier_compute(cmd);
 
@@ -7209,7 +7284,7 @@ static void cmd_dispatch_pf_descs(
 
         VkDeviceAddress chunk_bda = descs_bda + (uint64_t)off * sizeof(sc_moe_desc_t);
         pc_moe_swiglu_t pc0 = {
-            .gate_bda = chunk_bda, .up_bda = 0ULL, .down_bda = 0ULL,
+            .gate_bda = chunk_bda, .up_bda = (exp_class == 5U) ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
             .x_q8_bda = 0ULL, .out_bda = 0ULL,
             .hidden = H, .ff_dim = F, .M = max_m, .accum = 2U,
             .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
@@ -7242,9 +7317,10 @@ static void dispatch_pf_descs_classes(
     const uint32_t     m16_off[2],
     const uint32_t     m16_cnt[2]
 ) {
+    const uint32_t shadow_ec = eng->has_kbvq ? 5U : 4U;
     bool prev = false;
     for (int q2p = 0; q2p < 2; ++q2p) {
-        uint32_t cls = (q2p == 1) ? 4U : exp_class;
+        uint32_t cls = (q2p == 1) ? shadow_ec : exp_class;
         if (m4_cnt[q2p] > 0U) {
             if (prev) sc_vk_cmd_barrier_compute(cmd);
             cmd_dispatch_pf_descs(eng, cmd, cls, descs_base + m4_off[q2p],
@@ -7895,7 +7971,7 @@ static int forward_prefill_chunk_gpu(
             if (sc_cache_lookup(eng->cache, cl, e->eid, &e->cslot)) {
                 if (eng->in_cache_q2k[cl][e->eid] != 0U) {
                     e->is_q2k = true;
-                    for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) e->loc[p].logical_len = q2k_proj_len(&e->loc[p]);
+                    for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) e->loc[p].logical_len = shadow_proj_len(eng, &e->loc[p]);
                 }
                 if (e->cslot.tier == SC_TIER_1A || e->cslot.tier == SC_TIER_1B) {
                     sc_cache_pin(eng->cache, cl, e->eid);
@@ -7920,7 +7996,7 @@ static int forward_prefill_chunk_gpu(
                         uint32_t orig_len = 0U, q2_tot = 0U;
                         for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
                             orig_len += e->loc[p].logical_len;
-                            q2_tot   += q2k_proj_len(&e->loc[p]);
+                            q2_tot   += shadow_proj_len(eng, &e->loc[p]);
                         }
                         eng->hobbit_q2k_loads++;
                         if (orig_len > q2_tot) eng->hobbit_saved_bytes += (uint64_t)(orig_len - q2_tot);
@@ -8905,7 +8981,8 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
                 t.ace_avg_k, eng->cfg.ace_thresh, eng->cfg.ace_min_k ? eng->cfg.ace_min_k : 1U);
     }
     if (t.hobbit_q2k_loads > 0ULL) {
-        fprintf(fp, "  hobbit_q2k: loads=%llu | io_saved=%.1f MB\n",
+        fprintf(fp, "  %s: loads=%llu | io_saved=%.1f MB\n",
+                eng->has_kbvq ? "kbvq_moe" : "hobbit_q2k",
                 (unsigned long long)t.hobbit_q2k_loads, t.hobbit_saved_mb);
     }
     if (eng->cfg.enable_profile) {

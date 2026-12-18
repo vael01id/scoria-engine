@@ -32,6 +32,7 @@ void sc_dequant_row_q2_k(const sc_block_q2_k_t *src, float *dst, size_t n);
 void sc_dequant_row_q4_k(const sc_block_q4_k_t *src, float *dst, size_t n);
 void sc_dequant_row_q5_k(const sc_block_q5_k_t *src, float *dst, size_t n);
 void sc_dequant_row_iq4_xs(const sc_block_iq4_xs_t *src, float *dst, size_t n);
+void sc_dequant_row_kbvq(const sc_block_kbvq_t *src, const uint32_t *cb1024, float *dst, size_t n);
 bool sc_dequant_row(uint32_t ggml_type, const void *src, float *dst, size_t n);
 
 /* AVX2/FMA3/F16C-accelerated dot product: dot(dequant(w), x) */
@@ -44,6 +45,7 @@ float sc_vec_dot_q2_k_f32(const sc_block_q2_k_t *w, const float *x, size_t n);
 float sc_vec_dot_q4_k_f32(const sc_block_q4_k_t *w, const float *x, size_t n);
 float sc_vec_dot_q5_k_f32(const sc_block_q5_k_t *w, const float *x, size_t n);
 float sc_vec_dot_iq4_xs_f32(const sc_block_iq4_xs_t *w, const float *x, size_t n);
+float sc_vec_dot_kbvq_f32(const sc_block_kbvq_t *w, const uint32_t *cb1024, const float *x, size_t n);
 float sc_vec_dot(uint32_t ggml_type, const void *w, const float *x, size_t n);
 
 #endif /* SCORIA_QUANT_H */

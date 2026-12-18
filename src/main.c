@@ -1751,11 +1751,14 @@ static void print_usage(void) {
         "  --pld-cache <path>       Persistent 3/4-gram suffix cache (~2 MB) for --prompt-lookup\n"
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
+        "  --kbvq <e> <o>           P6-4 opt-in KBVQ-MoE 2.50-bpw codebook VQ shadow miss stripes\n"
         "  --hobbit-thresh <f>      P4-5b optional router-weight threshold keeping high-w misses full-prec\n"
         "  --reap-calib <path>      P4-6a opt-in REAP activation*router-gate calibration collector (.reap)\n"
         "  --ace-thresh <f>         P5-2 opt-in ACE token-adaptive expert skip threshold (0.0 = OFF)\n"
         "  --ace-min-k <n>          P5-2 minimum kept experts per token (default 5)\n"
         "  --ace-proxy <path>       P5-2 optional .reap file for per-expert L2 activation proxies\n"
+        "  --mtp-ace-thresh <f>     P6-4 lossless MTP draft-only ACE threshold (0.0 = OFF)\n"
+        "  --mtp-min-k <n>          P6-4 minimum kept experts per MTP draft token (default 5)\n"
     );
 }
 
@@ -1885,7 +1888,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--expert-stripe") == 0 && i + 2 < argc) {
             ecfg.expert_stripe_even_path = argv[++i];
             ecfg.expert_stripe_odd_path  = argv[++i];
-        } else if (strcmp(argv[i], "--hobbit-q2k") == 0 && i + 2 < argc) {
+        } else if ((strcmp(argv[i], "--hobbit-q2k") == 0 || strcmp(argv[i], "--kbvq") == 0) && i + 2 < argc) {
             ecfg.hobbit_even_path = argv[++i];
             ecfg.hobbit_odd_path  = argv[++i];
         } else if (strcmp(argv[i], "--hobbit-thresh") == 0 && i + 1 < argc) {
@@ -1898,6 +1901,10 @@ int main(int argc, char **argv) {
             ecfg.ace_min_k = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--ace-proxy") == 0 && i + 1 < argc) {
             ecfg.ace_proxy_path = argv[++i];
+        } else if (strcmp(argv[i], "--mtp-ace-thresh") == 0 && i + 1 < argc) {
+            ecfg.mtp_ace_thresh = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--mtp-min-k") == 0 && i + 1 < argc) {
+            ecfg.mtp_min_k = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();

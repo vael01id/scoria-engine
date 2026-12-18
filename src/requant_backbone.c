@@ -21,6 +21,8 @@
 #include <unistd.h>
 #endif
 
+#include <stddef.h>
+
 #define SC_REQ_MAX_THREADS 32U
 
 /* ---- Tensor classifier for --backbone-hybrid-q4 ---- */
@@ -848,17 +850,40 @@ static void requant_range_q2_k(
 /* ---- Multi-threaded dispatch via Win32 _beginthreadex ---- */
 
 typedef struct {
+    float cb_x[2][512];
+    float cb_y[2][512];
+    float cb_z[2][512];
+    float cb_w[2][512];
+    float cb_n2[2][512];
+    float cb_rms[2];
+    bool  is_antipodal;
+} kbvq_tables_t;
+
+typedef struct {
     const sc_block_q8_0_t *src;
     void                  *dst;
     void                  *dst_hdr;
+    const kbvq_tables_t   *kbvq_tbl;
     sc_ggml_type_t         dst_type;
     uint32_t               src_type;
     uint64_t               sb_begin;
     uint64_t               sb_end;
 } req_worker_arg_t;
 
+static void requant_range_kbvq(
+    uint32_t              src_type,
+    const uint8_t        *src,
+    const kbvq_tables_t  *tbl,
+    sc_block_kbvq_t      *dst,
+    uint64_t              sb_begin,
+    uint64_t              sb_end
+);
+
 static void req_run_chunk(const req_worker_arg_t *a) {
-    if (a->dst_type == SC_TYPE_Q2_K) {
+    if (a->dst_type == SC_TYPE_KBVQ) {
+        requant_range_kbvq(a->src_type, (const uint8_t *)a->src, a->kbvq_tbl,
+                           (sc_block_kbvq_t *)a->dst, a->sb_begin, a->sb_end);
+    } else if (a->dst_type == SC_TYPE_Q2_K) {
         requant_range_q2_k(a->src_type, (const uint8_t *)a->src, (sc_block_q2_k_t *)a->dst,
                            a->sb_begin, a->sb_end);
     } else if (a->dst_type == SC_TYPE_Q4_K) {
@@ -971,6 +996,7 @@ static int requant_q8_0_to_qk_dispatch(
         args[t].src      = (const sc_block_q8_0_t *)src_q8_0;
         args[t].dst      = dst_qk;
         args[t].dst_hdr  = dst_hdr;
+        args[t].kbvq_tbl = NULL;
         args[t].dst_type = dst_type;
         args[t].src_type = SC_TYPE_Q8_0;
         args[t].sb_begin = (total_sb * (uint64_t)t) / (uint64_t)nt;
@@ -1004,7 +1030,505 @@ int sc_requant_to_q2_k_mt(
         args[t].src      = (const sc_block_q8_0_t *)src_data;
         args[t].dst      = dst_q2_k;
         args[t].dst_hdr  = NULL;
+        args[t].kbvq_tbl = NULL;
         args[t].dst_type = SC_TYPE_Q2_K;
+        args[t].src_type = src_type;
+        args[t].sb_begin = (total_sb * (uint64_t)t) / (uint64_t)nt;
+        args[t].sb_end   = (total_sb * (uint64_t)(t + 1U)) / (uint64_t)nt;
+    }
+    return req_launch_workers(args, nt);
+}
+
+/* ---- P6-4 KBVQ-MoE Antipodal 2-Codebook K-Means Trainer & AVX2 Quantizer ---- */
+
+static inline uint32_t kbvq_pack_i8x4(int q0, int q1, int q2, int q3) {
+    return ((uint32_t)(uint8_t)(int8_t)q0)
+         | (((uint32_t)(uint8_t)(int8_t)q1) << 8)
+         | (((uint32_t)(uint8_t)(int8_t)q2) << 16)
+         | (((uint32_t)(uint8_t)(int8_t)q3) << 24);
+}
+
+static inline uint64_t kbvq_xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static inline uint16_t kbvq_best_entry(
+    const float *vx4,
+    float        s,
+    const float *cb_x,
+    const float *cb_y,
+    const float *cb_z,
+    const float *cb_w,
+    const float *cb_n2,
+    bool         antipodal
+) {
+    const uint32_t n_search = antipodal ? 256U : 512U;
+#if SC_REQ_AVX2
+    const __m256 vx = _mm256_set1_ps(vx4[0]);
+    const __m256 vy = _mm256_set1_ps(vx4[1]);
+    const __m256 vz = _mm256_set1_ps(vx4[2]);
+    const __m256 vw = _mm256_set1_ps(vx4[3]);
+    const __m256 hs = _mm256_set1_ps(0.5f * s);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 sign_bit = _mm256_set1_ps(-0.0f);
+    const __m256i eight = _mm256_set1_epi32(8);
+
+    __m256  best_sc  = _mm256_set1_ps(-1e30f);
+    __m256i best_idx = _mm256_setzero_si256();
+    __m256i best_neg = _mm256_setzero_si256();
+    __m256i cur_idx  = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+
+    for (uint32_t k = 0U; k < n_search; k += 8U) {
+        __m256 dot = _mm256_mul_ps(vx, _mm256_loadu_ps(cb_x + k));
+        dot = _mm256_fmadd_ps(vy, _mm256_loadu_ps(cb_y + k), dot);
+        dot = _mm256_fmadd_ps(vz, _mm256_loadu_ps(cb_z + k), dot);
+        dot = _mm256_fmadd_ps(vw, _mm256_loadu_ps(cb_w + k), dot);
+
+        __m256 n2 = _mm256_loadu_ps(cb_n2 + k);
+        __m256 sc, neg_m;
+        if (antipodal) {
+            neg_m = _mm256_cmp_ps(dot, zero, _CMP_LT_OQ);
+            __m256 adot = _mm256_andnot_ps(sign_bit, dot);
+            sc = _mm256_fnmadd_ps(hs, n2, adot);
+        } else {
+            neg_m = zero;
+            sc = _mm256_fnmadd_ps(hs, n2, dot);
+        }
+        __m256 gt = _mm256_cmp_ps(sc, best_sc, _CMP_GT_OQ);
+        best_sc  = _mm256_blendv_ps(best_sc, sc, gt);
+        best_idx = _mm256_blendv_epi8(best_idx, cur_idx, _mm256_castps_si256(gt));
+        best_neg = _mm256_blendv_epi8(best_neg, _mm256_castps_si256(neg_m), _mm256_castps_si256(gt));
+        cur_idx  = _mm256_add_epi32(cur_idx, eight);
+    }
+
+    float sc8[8];
+    int32_t idx8[8], neg8[8];
+    _mm256_storeu_ps(sc8, best_sc);
+    _mm256_storeu_si256((__m256i *)idx8, best_idx);
+    _mm256_storeu_si256((__m256i *)neg8, best_neg);
+
+    uint32_t best_lane = 0U;
+    float    max_sc    = sc8[0];
+    for (uint32_t l = 1U; l < 8U; ++l) {
+        if (sc8[l] > max_sc) {
+            max_sc = sc8[l];
+            best_lane = l;
+        }
+    }
+    int32_t idx = idx8[best_lane] + (neg8[best_lane] ? 256 : 0);
+    return (uint16_t)idx;
+#else
+    float    best_sc  = -1e30f;
+    uint32_t best_idx = 0U;
+    const float hs = 0.5f * s;
+    for (uint32_t k = 0U; k < n_search; ++k) {
+        float dot = vx4[0] * cb_x[k] + vx4[1] * cb_y[k] + vx4[2] * cb_z[k] + vx4[3] * cb_w[k];
+        if (antipodal) {
+            float sc = fabsf(dot) - hs * cb_n2[k];
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_idx = (dot < 0.0f) ? (k + 256U) : k;
+            }
+        } else {
+            float sc = dot - hs * cb_n2[k];
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_idx = k;
+            }
+        }
+    }
+    return (uint16_t)best_idx;
+#endif
+}
+
+static void kbvq_build_tables(const uint32_t cb1024[1024], kbvq_tables_t *tbl) {
+    memset(tbl, 0, sizeof(*tbl));
+    tbl->is_antipodal = true;
+    for (uint32_t c = 0U; c < 2U; ++c) {
+        double sum_n2 = 0.0;
+        for (uint32_t i = 0U; i < 512U; ++i) {
+            int8_t q[4];
+            uint32_t w4 = cb1024[c * 512U + i];
+            memcpy(q, &w4, 4U);
+            float fx = (float)q[0], fy = (float)q[1], fz = (float)q[2], fw = (float)q[3];
+            float n2 = fx * fx + fy * fy + fz * fz + fw * fw;
+            tbl->cb_x[c][i]  = fx;
+            tbl->cb_y[c][i]  = fy;
+            tbl->cb_z[c][i]  = fz;
+            tbl->cb_w[c][i]  = fw;
+            tbl->cb_n2[c][i] = n2;
+            sum_n2 += (double)n2;
+        }
+        tbl->cb_rms[c] = (float)sqrt(sum_n2 / (512.0 * 4.0));
+        if (tbl->cb_rms[c] < 1e-6f) tbl->cb_rms[c] = 1.0f;
+        for (uint32_t i = 0U; i < 256U; ++i) {
+            if (tbl->cb_x[c][i] != -tbl->cb_x[c][i + 256U] ||
+                tbl->cb_y[c][i] != -tbl->cb_y[c][i + 256U] ||
+                tbl->cb_z[c][i] != -tbl->cb_z[c][i + 256U] ||
+                tbl->cb_w[c][i] != -tbl->cb_w[c][i + 256U]) {
+                tbl->is_antipodal = false;
+            }
+        }
+    }
+}
+
+int sc_kbvq_train_codebook(
+    const float *samples,
+    size_t       n_subblocks_32,
+    uint32_t     out_cb1024[1024]
+) {
+    if (!samples || !out_cb1024 || n_subblocks_32 == 0U) return -1;
+
+    float *norm_v = (float *)malloc(n_subblocks_32 * 32U * sizeof(float));
+    float *kurt   = (float *)malloc(n_subblocks_32 * sizeof(float));
+    if (!norm_v || !kurt) {
+        free(norm_v);
+        free(kurt);
+        return -2;
+    }
+
+    size_t nv = 0U;
+    double sum_k = 0.0;
+    for (size_t sb = 0U; sb < n_subblocks_32; ++sb) {
+        const float *x = samples + sb * 32U;
+        double sum2 = 0.0;
+        float  amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float v = x[j];
+            if (!isfinite(v)) { sum2 = 0.0; break; }
+            sum2 += (double)v * (double)v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        if (sum2 <= 1e-20) continue;
+        const float rms = (float)sqrt(sum2 / 32.0);
+        const float inv = 1.0f / rms;
+        float *dst = norm_v + nv * 32U;
+        for (int j = 0; j < 32; ++j) dst[j] = x[j] * inv;
+        float k = amax * inv;
+        kurt[nv] = k;
+        sum_k += (double)k;
+        nv++;
+    }
+
+    if (nv < 256U) {
+        free(norm_v);
+        free(kurt);
+        uint64_t rng = 0x53434B4256513236ULL;
+        for (uint32_t c = 0U; c < 2U; ++c) {
+            for (uint32_t i = 0U; i < 256U; ++i) {
+                int q[4];
+                for (int d = 0; d < 4; ++d) {
+                    q[d] = (int)(kbvq_xorshift64(&rng) % 255ULL) - 127;
+                }
+                out_cb1024[c * 512U + i]        = kbvq_pack_i8x4(q[0], q[1], q[2], q[3]);
+                out_cb1024[c * 512U + i + 256U] = kbvq_pack_i8x4(-q[0], -q[1], -q[2], -q[3]);
+            }
+        }
+        return 0;
+    }
+
+    const float mean_k = (float)(sum_k / (double)nv);
+    size_t *pool0 = (size_t *)malloc(nv * sizeof(size_t));
+    size_t *pool1 = (size_t *)malloc(nv * sizeof(size_t));
+    if (!pool0 || !pool1) {
+        free(pool0); free(pool1); free(norm_v); free(kurt);
+        return -2;
+    }
+    size_t n_p0 = 0U, n_p1 = 0U;
+    for (size_t i = 0U; i < nv; ++i) {
+        if (kurt[i] <= mean_k) pool0[n_p0++] = i;
+        else                    pool1[n_p1++] = i;
+    }
+
+    float cx[2][256], cy[2][256], cz[2][256], cw[2][256], cn2[2][256];
+    uint64_t rng = 0x53434B4256513236ULL;
+    for (uint32_t c = 0U; c < 2U; ++c) {
+        const size_t *pl = (c == 0U && n_p0 >= 32U) ? pool0 : ((c == 1U && n_p1 >= 32U) ? pool1 : NULL);
+        const size_t  pn = (c == 0U && n_p0 >= 32U) ? n_p0  : ((c == 1U && n_p1 >= 32U) ? n_p1  : nv);
+        for (uint32_t i = 0U; i < 256U; ++i) {
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int tries = 0; tries < 16; ++tries) {
+                size_t pick = (size_t)(kbvq_xorshift64(&rng) % (uint64_t)pn);
+                size_t sbi  = pl ? pl[pick] : pick;
+                uint32_t j  = (uint32_t)(kbvq_xorshift64(&rng) & 7ULL);
+                const float *vp = norm_v + sbi * 32U + (size_t)j * 4U;
+                float n2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2] + vp[3] * vp[3];
+                if (n2 > 0.05f || tries == 15) {
+                    memcpy(v, vp, sizeof(v));
+                    break;
+                }
+            }
+            cx[c][i] = v[0]; cy[c][i] = v[1]; cz[c][i] = v[2]; cw[c][i] = v[3];
+        }
+    }
+    free(pool0);
+    free(pool1);
+    free(kurt);
+
+    double sum_sv[2][256][4];
+    double sum_s2[2][256];
+    size_t cnt[2][256];
+
+    for (int iter = 0; iter < 15; ++iter) {
+        memset(sum_sv, 0, sizeof(sum_sv));
+        memset(sum_s2, 0, sizeof(sum_s2));
+        memset(cnt,    0, sizeof(cnt));
+
+        for (uint32_t c = 0U; c < 2U; ++c) {
+            for (uint32_t i = 0U; i < 256U; ++i) {
+                cn2[c][i] = cx[c][i] * cx[c][i] + cy[c][i] * cy[c][i]
+                          + cz[c][i] * cz[c][i] + cw[c][i] * cw[c][i];
+            }
+        }
+
+        double max_verr[2] = { -1.0, -1.0 };
+        float  max_v[2][4] = { {1.0f, 0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f, 0.0f} };
+
+        for (size_t sb = 0U; sb < nv; ++sb) {
+            const float *xv = norm_v + sb * 32U;
+            float    best_s_c[2]   = { 1.0f, 1.0f };
+            float    best_err_c[2] = { 1e30f, 1e30f };
+            uint16_t idx_c[2][8];
+
+            for (uint32_t c = 0U; c < 2U; ++c) {
+                float s = 1.0f;
+                float last_vq = 0.0f;
+                for (int step = 0; step < 2; ++step) {
+                    double vq = 0.0, qq = 0.0;
+                    for (int j = 0; j < 8; ++j) {
+                        const float *vp = xv + j * 4;
+                        uint16_t id = kbvq_best_entry(vp, s, cx[c], cy[c], cz[c], cw[c], cn2[c], true);
+                        idx_c[c][j] = id;
+                        uint32_t bi = id & 255U;
+                        float sgn = (id >= 256U) ? -1.0f : 1.0f;
+                        vq += (double)(sgn * (vp[0] * cx[c][bi] + vp[1] * cy[c][bi] +
+                                              vp[2] * cz[c][bi] + vp[3] * cw[c][bi]));
+                        qq += (double)cn2[c][bi];
+                    }
+                    if (qq > 1e-12 && vq > 0.0) s = (float)(vq / qq);
+                    last_vq = (float)vq;
+                }
+                best_s_c[c]   = s;
+                best_err_c[c] = 32.0f - s * last_vq;
+            }
+
+            uint32_t win_c = (best_err_c[1] < best_err_c[0]) ? 1U : 0U;
+            float    s     = best_s_c[win_c];
+            if (s < 1e-4f) s = 1e-4f;
+            for (int j = 0; j < 8; ++j) {
+                const float *vp = xv + j * 4;
+                uint16_t id  = idx_c[win_c][j];
+                uint32_t bi  = id & 255U;
+                float    sgn = (id >= 256U) ? -1.0f : 1.0f;
+                double   ss  = (double)(sgn * s);
+                sum_sv[win_c][bi][0] += ss * (double)vp[0];
+                sum_sv[win_c][bi][1] += ss * (double)vp[1];
+                sum_sv[win_c][bi][2] += ss * (double)vp[2];
+                sum_sv[win_c][bi][3] += ss * (double)vp[3];
+                sum_s2[win_c][bi]    += (double)s * (double)s;
+                cnt[win_c][bi]++;
+
+                double ex = (double)vp[0] - ss * (double)cx[win_c][bi];
+                double ey = (double)vp[1] - ss * (double)cy[win_c][bi];
+                double ez = (double)vp[2] - ss * (double)cz[win_c][bi];
+                double ew = (double)vp[3] - ss * (double)cw[win_c][bi];
+                double verr = ex * ex + ey * ey + ez * ez + ew * ew;
+                if (verr > max_verr[win_c]) {
+                    max_verr[win_c] = verr;
+                    float inv_s = 1.0f / s;
+                    max_v[win_c][0] = vp[0] * inv_s;
+                    max_v[win_c][1] = vp[1] * inv_s;
+                    max_v[win_c][2] = vp[2] * inv_s;
+                    max_v[win_c][3] = vp[3] * inv_s;
+                }
+            }
+        }
+
+        for (uint32_t c = 0U; c < 2U; ++c) {
+            for (uint32_t i = 0U; i < 256U; ++i) {
+                if (cnt[c][i] > 0U && sum_s2[c][i] > 1e-12) {
+                    double inv = 1.0 / sum_s2[c][i];
+                    cx[c][i] = (float)(sum_sv[c][i][0] * inv);
+                    cy[c][i] = (float)(sum_sv[c][i][1] * inv);
+                    cz[c][i] = (float)(sum_sv[c][i][2] * inv);
+                    cw[c][i] = (float)(sum_sv[c][i][3] * inv);
+                } else {
+                    float jitter = 0.95f + 0.1f * (float)(kbvq_xorshift64(&rng) & 1023ULL) / 1023.0f;
+                    cx[c][i] = max_v[c][0] * jitter;
+                    cy[c][i] = max_v[c][1] * jitter;
+                    cz[c][i] = max_v[c][2] * jitter;
+                    cw[c][i] = max_v[c][3] * jitter;
+                }
+            }
+        }
+    }
+
+    free(norm_v);
+
+    for (uint32_t c = 0U; c < 2U; ++c) {
+        float max_c = 0.0f;
+        for (uint32_t i = 0U; i < 256U; ++i) {
+            float a0 = fabsf(cx[c][i]), a1 = fabsf(cy[c][i]), a2 = fabsf(cz[c][i]), a3 = fabsf(cw[c][i]);
+            if (a0 > max_c) max_c = a0;
+            if (a1 > max_c) max_c = a1;
+            if (a2 > max_c) max_c = a2;
+            if (a3 > max_c) max_c = a3;
+        }
+        const float sf = (max_c > 1e-9f) ? (127.0f / max_c) : 1.0f;
+        for (uint32_t i = 0U; i < 256U; ++i) {
+            int q0 = req_nearest_int(cx[c][i] * sf);
+            int q1 = req_nearest_int(cy[c][i] * sf);
+            int q2 = req_nearest_int(cz[c][i] * sf);
+            int q3 = req_nearest_int(cw[c][i] * sf);
+            if (q0 < -127) q0 = -127; else if (q0 > 127) q0 = 127;
+            if (q1 < -127) q1 = -127; else if (q1 > 127) q1 = 127;
+            if (q2 < -127) q2 = -127; else if (q2 > 127) q2 = 127;
+            if (q3 < -127) q3 = -127; else if (q3 > 127) q3 = 127;
+            out_cb1024[c * 512U + i]        = kbvq_pack_i8x4(q0, q1, q2, q3);
+            out_cb1024[c * 512U + i + 256U] = kbvq_pack_i8x4(-q0, -q1, -q2, -q3);
+        }
+    }
+    return 0;
+}
+
+static void requant_range_kbvq(
+    uint32_t              src_type,
+    const uint8_t        *src,
+    const kbvq_tables_t  *tbl,
+    sc_block_kbvq_t      *dst,
+    uint64_t              sb_begin,
+    uint64_t              sb_end
+) {
+    const size_t src_sb_bytes = sc_quant_row_bytes(src_type, 256U);
+    float xf_buf[256];
+    const bool anti = tbl->is_antipodal;
+
+    for (uint64_t sb = sb_begin; sb < sb_end; ++sb) {
+        const float *xf;
+        if (src_type == SC_TYPE_F32) {
+            xf = (const float *)(src + sb * 256ULL * sizeof(float));
+        } else {
+            sc_dequant_row(src_type, src + sb * (uint64_t)src_sb_bytes, xf_buf, 256U);
+            xf = xf_buf;
+        }
+
+        float    best_s[8];
+        uint32_t best_cb[8];
+        float    max_s = 0.0f;
+
+        for (uint32_t ib = 0U; ib < 8U; ++ib) {
+            const float *xb = xf + (size_t)ib * 32U;
+            double sum_v2 = 0.0;
+            for (int l = 0; l < 32; ++l) sum_v2 += (double)xb[l] * (double)xb[l];
+            if (sum_v2 <= 1e-24) {
+                best_s[ib]  = 0.0f;
+                best_cb[ib] = 0U;
+                continue;
+            }
+            const float rms = (float)sqrt(sum_v2 / 32.0);
+            float    s_c[2];
+            double   err_c[2];
+            for (uint32_t c = 0U; c < 2U; ++c) {
+                float s = rms / tbl->cb_rms[c];
+                double last_vq = 0.0;
+                for (int step = 0; step < 2; ++step) {
+                    double vq = 0.0, qq = 0.0;
+                    for (int j = 0; j < 8; ++j) {
+                        const float *vp = xb + j * 4;
+                        uint16_t id = kbvq_best_entry(vp, s, tbl->cb_x[c], tbl->cb_y[c],
+                                                      tbl->cb_z[c], tbl->cb_w[c], tbl->cb_n2[c], anti);
+                        vq += (double)(vp[0] * tbl->cb_x[c][id] + vp[1] * tbl->cb_y[c][id] +
+                                       vp[2] * tbl->cb_z[c][id] + vp[3] * tbl->cb_w[c][id]);
+                        qq += (double)tbl->cb_n2[c][id];
+                    }
+                    if (qq > 1e-12 && vq > 0.0) s = (float)(vq / qq);
+                    last_vq = vq;
+                }
+                s_c[c]   = s;
+                err_c[c] = sum_v2 - (double)s * last_vq;
+            }
+            uint32_t win = (err_c[1] < err_c[0]) ? 1U : 0U;
+            best_s[ib]  = s_c[win];
+            best_cb[ib] = win;
+            if (s_c[win] > max_s) max_s = s_c[win];
+        }
+
+        sc_block_kbvq_t *y = dst + sb;
+        const uint16_t d16   = (max_s > 0.0f) ? sc_fp32_to_fp16(max_s / 31.0f) : 0U;
+        const float    d_act = sc_fp16_to_fp32(d16);
+        uint64_t       h64   = (uint64_t)d16;
+
+        if (d_act <= 0.0f) {
+            memset(y, 0, sizeof(*y));
+            continue;
+        }
+
+        const float inv_d = 1.0f / d_act;
+        for (uint32_t ib = 0U; ib < 8U; ++ib) {
+            int sc5 = req_nearest_int(best_s[ib] * inv_d);
+            if (sc5 < 0) sc5 = 0;
+            if (sc5 > 31) sc5 = 31;
+            const uint32_t c = best_cb[ib];
+            const uint32_t field = ((c & 1U) << 5) | (uint32_t)sc5;
+            h64 |= ((uint64_t)field) << (16U + ib * 6U);
+
+            uint8_t *out_idx = y->idx + (size_t)ib * 8U;
+            uint8_t  qhb     = 0U;
+            if (sc5 == 0) {
+                memset(out_idx, 0, 8U);
+            } else {
+                const float dl = d_act * (float)sc5;
+                const float *xb = xf + (size_t)ib * 32U;
+                for (int j = 0; j < 8; ++j) {
+                    uint16_t id9 = kbvq_best_entry(xb + j * 4, dl, tbl->cb_x[c], tbl->cb_y[c],
+                                                   tbl->cb_z[c], tbl->cb_w[c], tbl->cb_n2[c], anti);
+                    out_idx[j] = (uint8_t)(id9 & 0xFFU);
+                    qhb |= (uint8_t)(((id9 >> 8U) & 1U) << j);
+                }
+            }
+            y->qh[ib] = qhb;
+        }
+        memcpy(&y->d, &h64, sizeof(h64));
+    }
+}
+
+int sc_requant_to_kbvq_mt(
+    uint32_t        src_type,
+    const void     *src_data,
+    const uint32_t  cb1024[1024],
+    void           *dst_kbvq,
+    uint64_t        n_elems,
+    uint32_t        n_threads
+) {
+    if (!src_data || !cb1024 || !dst_kbvq) return -1;
+    if (src_type != SC_TYPE_Q4_K && src_type != SC_TYPE_Q5_K &&
+        src_type != SC_TYPE_IQ4_XS && src_type != SC_TYPE_Q8_0 && src_type != SC_TYPE_F32) {
+        return -2;
+    }
+    if (n_elems == 0ULL || (n_elems % 256ULL) != 0ULL) return -3;
+
+    kbvq_tables_t tbl;
+    kbvq_build_tables(cb1024, &tbl);
+
+    const uint64_t total_sb = n_elems / 256ULL;
+    uint32_t nt = (n_threads == 0U) ? req_detect_threads() : n_threads;
+    if (nt > SC_REQ_MAX_THREADS) nt = SC_REQ_MAX_THREADS;
+    if (total_sb < 128ULL) nt = 1U;
+    if ((uint64_t)nt > total_sb) nt = (uint32_t)total_sb;
+
+    req_worker_arg_t args[SC_REQ_MAX_THREADS];
+    for (uint32_t t = 0U; t < nt; ++t) {
+        args[t].src      = (const sc_block_q8_0_t *)src_data;
+        args[t].dst      = dst_kbvq;
+        args[t].dst_hdr  = NULL;
+        args[t].kbvq_tbl = &tbl;
+        args[t].dst_type = SC_TYPE_KBVQ;
         args[t].src_type = src_type;
         args[t].sb_begin = (total_sb * (uint64_t)t) / (uint64_t)nt;
         args[t].sb_end   = (total_sb * (uint64_t)(t + 1U)) / (uint64_t)nt;

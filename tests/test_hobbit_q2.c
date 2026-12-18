@@ -342,7 +342,7 @@ typedef struct {
     float    rw[16];
     uint32_t pad;
 } test_pf_desc_t;
-typedef struct { uint64_t desc_bda; uint32_t hidden, ff_dim; } test_pc_pf_t;
+typedef struct { uint64_t desc_bda, cb_bda; uint32_t hidden, ff_dim; } test_pc_pf_t;
 
 static bool resolve_test_spv(const char *name, char *out, size_t cap) {
     char exe[MAX_PATH];
@@ -491,7 +491,7 @@ static void test_q2k_gpu_shaders(void) {
         pf_ptr->tok_pack[m >> 2U] |= (m & 0xFFU) << ((m & 3U) << 3U);
         pf_ptr->rw[m] = rw[m];
     }
-    test_pc_pf_t ppf = { pf_bda, H, F };
+    test_pc_pf_t ppf = { pf_bda, 0ULL, H, F };
     CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + 1U) / 2U, 1U, 1U), "m8 pf s0");
     test_pc_q8_t qi8 = { int_bda, intq_bda, F, 8U };
     CHECK(run_cmd_one(&vk, cmd, &pq81, &qi8, F / 32U, 8U, 1U), "m8 q");
@@ -517,16 +517,322 @@ static void test_q2k_gpu_shaders(void) {
 }
 #endif
 
+static void test_kbvq_traits_and_accuracy(void) {
+    const size_t kbvq_blk_sz = sizeof(sc_block_kbvq_t);
+    CHECK(kbvq_blk_sz == 80U, "sizeof(sc_block_kbvq_t)=%zu", kbvq_blk_sz);
+    sc_type_traits_t tr = sc_ggml_type_traits(SC_TYPE_KBVQ);
+    CHECK(tr.block_size == 256U && tr.type_size == 80U && strcmp(tr.name, "KBVQ") == 0,
+          "KBVQ traits invalid (%u, %u, %s)", tr.block_size, tr.type_size, tr.name);
+    CHECK(sc_quant_row_bytes(SC_TYPE_KBVQ, 2048U) == 640U, "KBVQ 2048 row bytes mismatch");
+    CHECK(sc_requant_output_bytes(SC_TYPE_KBVQ, 512ULL, 2048ULL) == 327680ULL, "KBVQ proj bytes mismatch");
+
+    const uint64_t n_rows = 512ULL, row_elems = 2048ULL, n_tot = n_rows * row_elems;
+    float *f_ref = (float *)malloc((size_t)n_tot * sizeof(float));
+    float *f_src = (float *)malloc((size_t)n_tot * sizeof(float));
+    float *f_q2  = (float *)malloc((size_t)n_tot * sizeof(float));
+    float *f_kb  = (float *)malloc((size_t)n_tot * sizeof(float));
+    float *x_vec = (float *)malloc((size_t)row_elems * sizeof(float));
+    sc_block_q8_0_t   *q8  = (sc_block_q8_0_t *)malloc((size_t)sc_requant_output_bytes(SC_TYPE_Q8_0, n_rows, row_elems));
+    sc_block_q4_k_t   *q4  = (sc_block_q4_k_t *)malloc((size_t)sc_requant_output_bytes(SC_TYPE_Q4_K, n_rows, row_elems));
+    sc_block_q5_k_t   *q5  = (sc_block_q5_k_t *)malloc((size_t)sc_requant_output_bytes(SC_TYPE_Q5_K, n_rows, row_elems));
+    sc_block_iq4_xs_t *iq4 = (sc_block_iq4_xs_t *)malloc((size_t)sc_requant_output_bytes(SC_TYPE_IQ4_XS, n_rows, row_elems));
+    sc_block_q2_k_t   *q2  = (sc_block_q2_k_t *)malloc((size_t)sc_requant_output_bytes(SC_TYPE_Q2_K, n_rows, row_elems));
+    sc_block_kbvq_t   *kb1 = (sc_block_kbvq_t *)malloc((size_t)sc_requant_output_bytes(SC_TYPE_KBVQ, n_rows, row_elems));
+    sc_block_kbvq_t   *kbm = (sc_block_kbvq_t *)malloc((size_t)sc_requant_output_bytes(SC_TYPE_KBVQ, n_rows, row_elems));
+
+    for (uint64_t r = 0; r < n_rows; ++r) {
+        float sig = (r & 1U) ? 0.03f : 0.08f;
+        for (uint64_t c = 0; c < row_elems; ++c) f_ref[r * row_elems + c] = rng_weight(sig);
+        sc_quantize_row_q8_0(f_ref + r * row_elems, q8 + r * (row_elems / 32ULL), (size_t)row_elems);
+    }
+    for (uint64_t c = 0; c < row_elems; ++c) x_vec[c] = rng_weight(0.5f);
+    CHECK(sc_requant_q8_0_to_qk_mt(q8, q4, SC_TYPE_Q4_K, n_rows, row_elems, 0U) == 0, "prep q4k");
+    CHECK(sc_requant_q8_0_to_qk_mt(q8, q5, SC_TYPE_Q5_K, n_rows, row_elems, 0U) == 0, "prep q5k");
+    quantize_iq4_xs_ref(f_ref, iq4, (size_t)n_tot);
+
+    uint32_t cb512[SC_KBVQ_CB_ENTRIES];
+    CHECK(sc_kbvq_train_codebook(f_ref, 8192U, cb512) == 0, "train cb512");
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, NULL, cb512, kb1, n_tot, 1U) < 0, "KBVQ NULL src");
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, f_ref, NULL, kb1, n_tot, 1U) < 0, "KBVQ NULL cb");
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, f_ref, cb512, kb1, 128ULL, 1U) < 0, "KBVQ non-256");
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, f_ref, cb512, kb1, n_tot, 1U) == 0, "KBVQ 1T");
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, f_ref, cb512, kbm, n_tot, 4U) == 0, "KBVQ MT");
+    CHECK(memcmp(kb1, kbm, (size_t)sc_requant_output_bytes(SC_TYPE_KBVQ, n_rows, row_elems)) == 0,
+          "KBVQ 1T vs MT mismatch");
+
+    const uint32_t types[4] = { SC_TYPE_Q8_0, SC_TYPE_Q5_K, SC_TYPE_Q4_K, SC_TYPE_IQ4_XS };
+    const void    *bufs[4]  = { q8, q5, q4, iq4 };
+    const char    *names[4] = { "Q8_0", "Q5_K", "Q4_K", "IQ4_XS" };
+    for (int ti = 0; ti < 4; ++ti) {
+        sc_dequant_row(types[ti], bufs[ti], f_src, (size_t)n_tot);
+        CHECK(sc_requant_to_q2_k_mt(types[ti], bufs[ti], q2, n_tot, 0U) == 0, "Q2_K %s", names[ti]);
+        double t0 = now_sec();
+        CHECK(sc_requant_to_kbvq_mt(types[ti], bufs[ti], cb512, kbm, n_tot, 0U) == 0, "KBVQ %s", names[ti]);
+        double dt = now_sec() - t0;
+        sc_dequant_row_q2_k(q2, f_q2, (size_t)n_tot);
+        sc_dequant_row_kbvq(kbm, cb512, f_kb, (size_t)n_tot);
+        double w_q2 = cosine_sim(f_src, f_q2, (size_t)n_tot);
+        double w_kb = cosine_sim(f_src, f_kb, (size_t)n_tot);
+        float d_src[512], d_q2[512], d_kb[512];
+        const size_t s_rb = sc_quant_row_bytes(types[ti], (size_t)row_elems);
+        for (uint64_t r = 0; r < n_rows; ++r) {
+            d_src[r] = sc_vec_dot(types[ti], (const uint8_t *)bufs[ti] + r * s_rb, x_vec, (size_t)row_elems);
+            d_q2[r]  = sc_vec_dot_q2_k_f32(q2 + r * (row_elems / 256ULL), x_vec, (size_t)row_elems);
+            d_kb[r]  = sc_vec_dot_kbvq_f32(kbm + r * (row_elems / 256ULL), cb512, x_vec, (size_t)row_elems);
+        }
+        double dc_q2 = cosine_sim(d_src, d_q2, (size_t)n_rows);
+        double dc_kb = cosine_sim(d_src, d_kb, (size_t)n_rows);
+        CHECK(w_kb > w_q2 && dc_kb > dc_q2, "KBVQ must beat Q2_K on %s: w=(%.5f vs %.5f) d=(%.5f vs %.5f)",
+              names[ti], w_kb, w_q2, dc_kb, dc_q2);
+        printf("PASS: %-6s -> KBVQ w_cos=%.5f (Q2K %.5f) | dot_cos=%.5f (Q2K %.5f) | %.2f ms\n",
+               names[ti], w_kb, w_q2, dc_kb, dc_q2, dt * 1e3);
+    }
+    free(f_ref); free(f_src); free(f_q2); free(f_kb); free(x_vec);
+    free(q8); free(q4); free(q5); free(iq4); free(q2); free(kb1); free(kbm);
+}
+
+static void verify_real_kbvq_scpack(const char *s1, const char *s2, const char *ev_kb, const char *od_kb) {
+    char err[256] = {0};
+    sc_gguf_index_t *idx = NULL;
+    CHECK(sc_gguf_load(&idx, s1, s2, false, err, sizeof(err)) == 0 && idx != NULL, "gguf load");
+    if (!idx) return;
+    sc_scpack_hdr_t *hdr[2];
+    const char *paths[2] = { ev_kb, od_kb };
+    uint32_t cb[2][SC_KBVQ_CB_ENTRIES];
+    for (uint32_t p = 0U; p < 2U; ++p) {
+        hdr[p] = (sc_scpack_hdr_t *)malloc(sizeof(sc_scpack_hdr_t));
+        CHECK(read_file_exact(paths[p], 0ULL, hdr[p], sizeof(sc_scpack_hdr_t)), "read hdr");
+        CHECK(read_file_exact(paths[p], SC_SCPACK_KBVQ_CB_OFF, cb[p], sizeof(cb[p])), "read cb");
+        CHECK(hdr[p]->magic == SC_SCPACK_MAGIC && hdr[p]->version == SC_SCPACK_VERSION_KBVQ, "kbvq hdr");
+        CHECK(hdr[p]->reserved[0] == (uint64_t)SC_TYPE_KBVQ && hdr[p]->reserved[1] == SC_SCPACK_KBVQ_CB_OFF, "res");
+    }
+    CHECK(memcmp(cb[0], cb[1], sizeof(cb[0])) == 0, "even/odd codebook mismatch");
+
+    const uint32_t sample_l[3] = { 0U, 10U, 30U };
+    const uint32_t sample_e[3] = { 0U, 17U, 88U };
+    const char *shard_paths[2] = { s1, s2 };
+    float *f_orig = (float *)malloc(1048576U * sizeof(float));
+    float *f_kb   = (float *)malloc(1048576U * sizeof(float));
+    float *f_q2   = (float *)malloc(1048576U * sizeof(float));
+    float *x_vec  = (float *)malloc(2048U * sizeof(float));
+    sc_block_q2_k_t *q2_tmp = (sc_block_q2_k_t *)malloc(344064U);
+    for (size_t i = 0; i < 2048U; ++i) x_vec[i] = rng_weight(0.5f);
+
+    for (int si = 0; si < 3; ++si) {
+        uint32_t il = sample_l[si], eid = sample_e[si];
+        if (il >= hdr[eid & 1U]->n_layers || eid >= idx->hp.n_experts) continue;
+        uint32_t par = eid & 1U;
+        uint8_t *kb_exp = (uint8_t *)malloc(983040U);
+        CHECK(read_file_exact(paths[par], hdr[par]->offset_table[il][eid], kb_exp, 983040U), "read kb_exp");
+        size_t kb_off = 0U;
+        for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
+            const sc_slice_loc_t *loc = &idx->expert_loc[il][eid][pr];
+            uint8_t *src_raw = (uint8_t *)malloc(loc->logical_len);
+            CHECK(read_file_exact(shard_paths[loc->shard_id], loc->file_off, src_raw, loc->logical_len), "read src");
+            sc_dequant_row(loc->ggml_type, src_raw, f_orig, 1048576U);
+            sc_dequant_row_kbvq((const sc_block_kbvq_t *)(kb_exp + kb_off), cb[0], f_kb, 1048576U);
+            sc_requant_to_q2_k_mt(loc->ggml_type, src_raw, q2_tmp, 1048576ULL, 0U);
+            sc_dequant_row_q2_k(q2_tmp, f_q2, 1048576U);
+            double w_kb = cosine_sim(f_orig, f_kb, 1048576U);
+            double w_q2 = cosine_sim(f_orig, f_q2, 1048576U);
+            const size_t row_elems = (pr == SC_EXP_DOWN) ? 512U : 2048U;
+            const size_t n_rows    = 1048576U / row_elems;
+            const size_t s_rb = sc_quant_row_bytes(loc->ggml_type, row_elems);
+            const size_t k_rb = sc_quant_row_bytes(SC_TYPE_KBVQ, row_elems);
+            const size_t q_rb = sc_quant_row_bytes(SC_TYPE_Q2_K, row_elems);
+            float *ds = (float *)malloc(n_rows * sizeof(float));
+            float *dk = (float *)malloc(n_rows * sizeof(float));
+            float *dq = (float *)malloc(n_rows * sizeof(float));
+            for (size_t r = 0; r < n_rows; ++r) {
+                ds[r] = sc_vec_dot(loc->ggml_type, src_raw + r * s_rb, x_vec, row_elems);
+                dk[r] = sc_vec_dot_kbvq_f32((const sc_block_kbvq_t *)(kb_exp + kb_off + r * k_rb), cb[0], x_vec, row_elems);
+                dq[r] = sc_vec_dot_q2_k_f32((const sc_block_q2_k_t *)((const uint8_t *)q2_tmp + r * q_rb), x_vec, row_elems);
+            }
+            double dc_kb = cosine_sim(ds, dk, n_rows);
+            double dc_q2 = cosine_sim(ds, dq, n_rows);
+            CHECK(w_kb > w_q2 && dc_kb > dc_q2, "real KBVQ <= Q2_K at L%u E%u P%u", il, eid, pr);
+            printf("REAL KBVQ L%02u E%03u P%u (%-6s): w_cos=%.5f (Q2K %.5f) dot_cos=%.5f (Q2K %.5f)\n",
+                   il, eid, pr, sc_ggml_type_traits(loc->ggml_type).name, w_kb, w_q2, dc_kb, dc_q2);
+            free(ds); free(dk); free(dq); free(src_raw);
+            kb_off += 327680U;
+        }
+        free(kb_exp);
+    }
+    free(q2_tmp); free(f_orig); free(f_kb); free(f_q2); free(x_vec);
+    free(hdr[0]); free(hdr[1]);
+    sc_gguf_free(idx);
+    printf("PASS: Real KBVQ .scpack container & accuracy strictly beats Q2_K\n");
+}
+
+#ifdef SCORIA_HAS_VK
+static void test_kbvq_gpu_shaders(void) {
+    sc_vk_ctx_t vk;
+    sc_vk_config_t vcfg = { .enable_validation = true, .prefer_integrated = true,
+                            .global_ceiling_bytes = SC_VK_GLOBAL_CEILING_BYTES, .heap_budget_pct = 90U };
+    CHECK(sc_vk_init(&vk, &vcfg), "kbvq sc_vk_init");
+    sc_vk_slab_t arena;
+    CHECK(sc_vk_slab_alloc(&vk, 64ULL * 1024ULL * 1024ULL, SC_VK_MEM_HOST_CACHED, 0, &arena), "kbvq slab");
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    CHECK(sc_vk_cmd_alloc_one(&vk, false, &cmd), "kbvq cmd");
+
+    char p_q81[512], p_swg[512], p_pf[512];
+    CHECK(resolve_test_spv("quantize_q8_1.spv", p_q81, sizeof(p_q81)), "find q8_1");
+    CHECK(resolve_test_spv("moe_expert_swiglu_fast.spv", p_swg, sizeof(p_swg)), "find swiglu");
+    CHECK(resolve_test_spv("moe_gemm_prefill.spv", p_pf, sizeof(p_pf)), "find pf");
+
+    sc_vk_pipeline_t pq81, ps0_m1, ps1_m1, ps0_m4, ps1_m4, ppf0, ppf1;
+    CHECK(sc_vk_pipeline_create_file(&vk, p_q81, sizeof(test_pc_q8_t), 32U, NULL, &pq81), "kbvq q81");
+    uint32_t sv01[3] = { 5U, 0U, 1U }, sv11[3] = { 5U, 1U, 1U };
+    uint32_t sv04[3] = { 5U, 0U, 4U }, sv14[3] = { 5U, 1U, 4U };
+    VkSpecializationMapEntry se3[3] = { {0,0,4}, {1,4,4}, {2,8,4} };
+    VkSpecializationInfo si01 = { 3, se3, sizeof(sv01), sv01 }, si11 = { 3, se3, sizeof(sv11), sv11 };
+    VkSpecializationInfo si04 = { 3, se3, sizeof(sv04), sv04 }, si14 = { 3, se3, sizeof(sv14), sv14 };
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si01, &ps0_m1), "kbvq s0 m1");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si11, &ps1_m1), "kbvq s1 m1");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si04, &ps0_m4), "kbvq s0 m4");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_swg, sizeof(test_pc_swiglu_t), 32U, &si14, &ps1_m4), "kbvq s1 m4");
+    uint32_t pv0[2] = { 5U, 0U }, pv1[2] = { 5U, 1U };
+    VkSpecializationMapEntry pe2[2] = { {0,0,4}, {1,4,4} };
+    VkSpecializationInfo pi0 = { 2, pe2, sizeof(pv0), pv0 }, pi1 = { 2, pe2, sizeof(pv1), pv1 };
+    CHECK(sc_vk_pipeline_create_file(&vk, p_pf, sizeof(test_pc_pf_t), 32U, &pi0, &ppf0), "kbvq pf s0");
+    CHECK(sc_vk_pipeline_create_file(&vk, p_pf, sizeof(test_pc_pf_t), 32U, &pi1, &ppf1), "kbvq pf s1");
+
+    const uint32_t H = 2048U, F = 512U, M_MAX = 8U;
+    float *wg_f = (float *)malloc((size_t)F * H * sizeof(float));
+    float *wu_f = (float *)malloc((size_t)F * H * sizeof(float));
+    float *wd_f = (float *)malloc((size_t)H * F * sizeof(float));
+    float *ref_inter = (float *)malloc((size_t)M_MAX * F * sizeof(float));
+    float *ref_out   = (float *)malloc((size_t)M_MAX * H * sizeof(float));
+    for (size_t i = 0; i < (size_t)F * H; ++i) { wg_f[i] = rng_weight(0.05f); wu_f[i] = rng_weight(0.05f); }
+    for (size_t i = 0; i < (size_t)H * F; ++i) wd_f[i] = rng_weight(0.05f);
+
+    uint32_t cb_host[SC_KBVQ_CB_ENTRIES];
+    CHECK(sc_kbvq_train_codebook(wg_f, 4096U, cb_host) == 0, "kbvq gpu train");
+
+    VkDeviceAddress g_bda, u_bda, d_bda, cb_bda, x_bda, xq_bda, int_bda, intq_bda, out_bda, desc_bda, pf_bda;
+    void *g_ptr, *u_ptr, *d_ptr, *cb_ptr;
+    float *x_ptr, *out_ptr;
+    test_exp_desc_t *ed_ptr;
+    test_pf_desc_t  *pf_ptr;
+    sc_vk_slab_suballoc(&arena, (size_t)F * (H / 256U) * 80U, 64, NULL, &g_bda, &g_ptr);
+    sc_vk_slab_suballoc(&arena, (size_t)F * (H / 256U) * 80U, 64, NULL, &u_bda, &u_ptr);
+    sc_vk_slab_suballoc(&arena, (size_t)H * (F / 256U) * 80U, 64, NULL, &d_bda, &d_ptr);
+    sc_vk_slab_suballoc(&arena, sizeof(cb_host), 64, NULL, &cb_bda, &cb_ptr);
+    memcpy(cb_ptr, cb_host, sizeof(cb_host));
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * H * 4U, 64, NULL, &x_bda, (void **)&x_ptr);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * (H / 32U) * 36U, 64, NULL, &xq_bda, NULL);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * F * 4U, 64, NULL, &int_bda, NULL);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * (F / 32U) * 36U, 64, NULL, &intq_bda, NULL);
+    sc_vk_slab_suballoc(&arena, (size_t)M_MAX * H * 4U, 64, NULL, &out_bda, (void **)&out_ptr);
+    sc_vk_slab_suballoc(&arena, sizeof(test_exp_desc_t), 64, NULL, &desc_bda, (void **)&ed_ptr);
+    sc_vk_slab_suballoc(&arena, sizeof(test_pf_desc_t), 64, NULL, &pf_bda, (void **)&pf_ptr);
+
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, wg_f, cb_host, g_ptr, (uint64_t)F * H, 0U) == 0, "kbvq g");
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, wu_f, cb_host, u_ptr, (uint64_t)F * H, 0U) == 0, "kbvq u");
+    CHECK(sc_requant_to_kbvq_mt(SC_TYPE_F32, wd_f, cb_host, d_ptr, (uint64_t)H * F, 0U) == 0, "kbvq d");
+    sc_dequant_row_kbvq((const sc_block_kbvq_t *)g_ptr, cb_host, wg_f, (size_t)F * H);
+    sc_dequant_row_kbvq((const sc_block_kbvq_t *)u_ptr, cb_host, wu_f, (size_t)F * H);
+    sc_dequant_row_kbvq((const sc_block_kbvq_t *)d_ptr, cb_host, wd_f, (size_t)H * F);
+
+    float rw[8] = { 0.35f, 0.22f, 0.41f, 0.18f, 0.27f, 0.31f, 0.15f, 0.29f };
+    for (uint32_t m = 0; m < M_MAX; ++m) {
+        for (uint32_t k = 0; k < H; ++k) x_ptr[m * H + k] = rng_weight(0.5f);
+        for (uint32_t r = 0; r < F; ++r) {
+            double dg = 0.0, du = 0.0;
+            for (uint32_t k = 0; k < H; ++k) {
+                dg += (double)wg_f[r * H + k] * (double)x_ptr[m * H + k];
+                du += (double)wu_f[r * H + k] * (double)x_ptr[m * H + k];
+            }
+            float fg = (float)dg;
+            ref_inter[m * F + r] = (fg / (1.0f + expf(-fg))) * (float)du;
+        }
+        for (uint32_t r = 0; r < H; ++r) {
+            double dd = 0.0;
+            for (uint32_t k = 0; k < F; ++k) dd += (double)wd_f[r * F + k] * (double)ref_inter[m * F + k];
+            ref_out[m * H + r] = (float)dd * rw[m];
+        }
+    }
+
+    test_pc_q8_t qx = { x_bda, xq_bda, H, M_MAX };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qx, H / 32U, M_MAX, 1U), "kbvq quant x");
+
+    /* 1. M=1 single (STAGE=0 uses pc.down_bda=cb_bda, STAGE=1 uses pc.gate_bda=cb_bda) */
+    test_pc_swiglu_t pc = { g_bda, u_bda, cb_bda, xq_bda, int_bda, H, F, 1U, 0U, { rw[0], 0, 0, 0 } };
+    CHECK(run_cmd_one(&vk, cmd, &ps0_m1, &pc, (F + 1U) / 2U, 1U, 1U), "kbvq m1 s0");
+    test_pc_q8_t qi = { int_bda, intq_bda, F, 1U };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qi, F / 32U, 1U, 1U), "kbvq m1 q");
+    pc.gate_bda = cb_bda; pc.down_bda = d_bda; pc.x_q8_bda = intq_bda; pc.out_bda = out_bda;
+    CHECK(run_cmd_one(&vk, cmd, &ps1_m1, &pc, (H + 3U) / 4U, 1U, 1U), "kbvq m1 s1");
+    float max_e1 = 0.0f;
+    for (uint32_t i = 0; i < H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e1) max_e1 = d; }
+    double cos1 = cosine_sim(out_ptr, ref_out, H);
+    CHECK(cos1 > 0.9995 && max_e1 < 5.0e-2f, "GPU KBVQ M=1 cos=%.6f err=%.3e", cos1, max_e1);
+
+    /* 2. M=4 batched ExpDesc (accum=2, pc.up_bda=cb_bda) */
+    memset(ed_ptr, 0, sizeof(*ed_ptr));
+    ed_ptr->gate_bda = g_bda; ed_ptr->up_bda = u_bda; ed_ptr->down_bda = d_bda;
+    ed_ptr->x_q8_bda = xq_bda; ed_ptr->inter_bda = int_bda; ed_ptr->inter_q8_bda = intq_bda;
+    ed_ptr->out_bda = out_bda; ed_ptr->M = 4U;
+    for (int m = 0; m < 4; ++m) ed_ptr->rw[m] = rw[m];
+    test_pc_swiglu_t pcb = { desc_bda, cb_bda, 0, 0, 0, H, F, 4U, 2U, { 0 } };
+    CHECK(run_cmd_one(&vk, cmd, &ps0_m4, &pcb, (F + 1U) / 2U, 1U, 1U), "kbvq m4 s0");
+    test_pc_q8_t qi4 = { int_bda, intq_bda, F, 4U };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qi4, F / 32U, 4U, 1U), "kbvq m4 q");
+    CHECK(run_cmd_one(&vk, cmd, &ps1_m4, &pcb, (H + 3U) / 4U, 1U, 1U), "kbvq m4 s1");
+    float max_e4 = 0.0f;
+    for (uint32_t i = 0; i < 4U * H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e4) max_e4 = d; }
+    double cos4 = cosine_sim(out_ptr, ref_out, 4U * H);
+    CHECK(cos4 > 0.9995 && max_e4 < 5.0e-2f, "GPU KBVQ M=4 batched cos=%.6f err=%.3e", cos4, max_e4);
+
+    /* 3. M=8 prefill gemm */
+    memset(pf_ptr, 0, sizeof(*pf_ptr));
+    pf_ptr->gate_bda = g_bda; pf_ptr->up_bda = u_bda; pf_ptr->down_bda = d_bda;
+    pf_ptr->x_q8_bda = xq_bda; pf_ptr->inter_bda = int_bda; pf_ptr->inter_q8_bda = intq_bda;
+    pf_ptr->out_bda = out_bda; pf_ptr->M = 8U;
+    for (uint32_t m = 0; m < 8U; ++m) {
+        pf_ptr->tok_pack[m >> 2U] |= (m & 0xFFU) << ((m & 3U) << 3U);
+        pf_ptr->rw[m] = rw[m];
+    }
+    test_pc_pf_t ppf = { pf_bda, cb_bda, H, F };
+    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + 1U) / 2U, 1U, 1U), "kbvq m8 pf s0");
+    test_pc_q8_t qi8 = { int_bda, intq_bda, F, 8U };
+    CHECK(run_cmd_one(&vk, cmd, &pq81, &qi8, F / 32U, 8U, 1U), "kbvq m8 q");
+    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + 3U) / 4U, 1U, 1U), "kbvq m8 pf s1");
+    float max_e8 = 0.0f;
+    for (uint32_t i = 0; i < 8U * H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e8) max_e8 = d; }
+    double cos8 = cosine_sim(out_ptr, ref_out, 8U * H);
+    CHECK(cos8 > 0.9995 && max_e8 < 5.0e-2f, "GPU KBVQ M=8 prefill cos=%.6f err=%.3e", cos8, max_e8);
+
+    CHECK(vk.validation_errors == 0U && vk.validation_warnings == 0U,
+          "kbvq vk_val=%u/%u", vk.validation_errors, vk.validation_warnings);
+    printf("PASS: GPU KBVQ SwiGLU shaders (M=1 cos=%.5f err=%.3e, M=4 cos=%.5f err=%.3e, M=8 cos=%.5f err=%.3e, vk_val=%u/%u)\n",
+           cos1, max_e1, cos4, max_e4, cos8, max_e8, vk.validation_errors, vk.validation_warnings);
+
+    free(wg_f); free(wu_f); free(wd_f); free(ref_inter); free(ref_out);
+    sc_vk_pipeline_destroy(&vk, &pq81);
+    sc_vk_pipeline_destroy(&vk, &ps0_m1); sc_vk_pipeline_destroy(&vk, &ps1_m1);
+    sc_vk_pipeline_destroy(&vk, &ps0_m4); sc_vk_pipeline_destroy(&vk, &ps1_m4);
+    sc_vk_pipeline_destroy(&vk, &ppf0);   sc_vk_pipeline_destroy(&vk, &ppf1);
+    sc_vk_cmd_free_one(&vk, false, cmd);
+    sc_vk_slab_free(&vk, &arena);
+    sc_vk_destroy(&vk);
+}
+#endif
+
 int main(int argc, char **argv) {
-    printf("=== Scoria Phase 4 P4-5a/b HOBBIT Q2_K Unit Suite ===\n");
+    printf("=== Scoria Phase 4 P4-5a/b HOBBIT Q2_K + P6-4 KBVQ Unit Suite ===\n");
     test_q2k_traits_and_edges();
     test_q2k_all_source_types();
+    test_kbvq_traits_and_accuracy();
 #ifdef SCORIA_HAS_VK
     test_q2k_gpu_shaders();
+    test_kbvq_gpu_shaders();
 #endif
 
     if (argc >= 6 && strcmp(argv[1], "--verify-scpack") == 0) {
         verify_real_q2k_scpack(argv[2], argv[3], argv[4], argv[5]);
+    } else if (argc >= 6 && strcmp(argv[1], "--verify-kbvq") == 0) {
+        verify_real_kbvq_scpack(argv[2], argv[3], argv[4], argv[5]);
     }
 
     if (g_fails != 0) {
