@@ -98,6 +98,32 @@ static int vk_self_draft_cache_only(void *ctx, int32_t seed_tok, uint32_t k_step
     return sc_engine_self_draft_cache_only((sc_engine_t *)ctx, seed_tok, k_steps, evict_penalty, out_ids, out_confs);
 }
 
+static int vk_fb_topk(
+    void                          *ctx,
+    const int32_t                 *tokens,
+    uint32_t                       n,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    sc_gpu_topk_row_t             *out_rows
+) {
+    return sc_engine_forward_topk((sc_engine_t *)ctx, tokens, n, sp, pen_bits, pen_extra, out_rows);
+}
+
+static int vk_mtp_topk(
+    void                          *ctx,
+    int32_t                        tok,
+    uint32_t                       step_idx,
+    uint32_t                       h_sel,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    sc_gpu_topk_row_t             *out_row
+) {
+    return sc_engine_mtp_step_topk((sc_engine_t *)ctx, tok, step_idx, h_sel, sp, pen_bits, pen_extra, n_extra, out_row);
+}
+
 static int vk_trunc(void *ctx, uint32_t new_pos) {
     sc_engine_t *eng = (sc_engine_t *)ctx;
     if (sc_engine_has_checkpoint(eng, new_pos)) {
@@ -2761,7 +2787,9 @@ int main(int argc, char **argv) {
         .forward_batch_greedy_top3   = vk_fb_greedy_top3,
         .mtp_step_greedy_top3        = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy_top3 : NULL,
         .mtp_step_greedy_top3_margin = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy_top3_margin : NULL,
-        .self_draft_cache_only       = vk_self_draft_cache_only
+        .self_draft_cache_only       = vk_self_draft_cache_only,
+        .forward_batch_topk          = vk_fb_topk,
+        .mtp_step_topk               = sc_engine_has_mtp(app.eng) ? vk_mtp_topk : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");

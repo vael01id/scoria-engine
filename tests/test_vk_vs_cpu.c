@@ -764,6 +764,290 @@ static void free_synth_model(synth_model_t *m) {
     } \
 } while (0)
 
+typedef struct {
+    float    p;
+    uint32_t id;
+} p81_item_t;
+
+static int cmp_p81_desc(const void *a, const void *b) {
+    const p81_item_t *pa = (const p81_item_t *)a;
+    const p81_item_t *pb = (const p81_item_t *)b;
+    if (pa->p > pb->p) return -1;
+    if (pa->p < pb->p) return  1;
+    return (pa->id < pb->id) ? -1 : ((pa->id > pb->id) ? 1 : 0);
+}
+
+static uint32_t p81_cpu_ref_probs(
+    const float                   *logits,
+    uint32_t                       V,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    int32_t                       *out_ids,
+    float                         *out_p
+) {
+    const float inv_t = 1.0f / sp->temperature;
+    const float rp    = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+    const float pp    = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+    float max_v = -FLT_MAX;
+    for (uint32_t i = 0U; i < V; ++i) {
+        float v = logits[i];
+        if (!isfinite(v)) continue;
+        bool pen = pen_bits && ((pen_bits[i >> 5U] & (1U << (i & 31U))) != 0U);
+        if (!pen && pen_extra) {
+            for (uint32_t j = 0U; j < n_extra; ++j) if (pen_extra[j] == (int32_t)i) { pen = true; break; }
+        }
+        if (pen) {
+            if (rp > 1.0f) v = (v > 0.0f) ? (v / rp) : (v * rp);
+            if (pp > 0.0f) v -= pp;
+        }
+        if (v > max_v) max_v = v;
+    }
+    const float max_z = max_v * inv_t;
+    p81_item_t *cand = (p81_item_t *)malloc((size_t)V * sizeof(p81_item_t));
+    double sum = 0.0;
+    uint32_t nc = 0U;
+    for (uint32_t i = 0U; i < V; ++i) {
+        float v = logits[i];
+        if (!isfinite(v)) continue;
+        bool pen = pen_bits && ((pen_bits[i >> 5U] & (1U << (i & 31U))) != 0U);
+        if (!pen && pen_extra) {
+            for (uint32_t j = 0U; j < n_extra; ++j) if (pen_extra[j] == (int32_t)i) { pen = true; break; }
+        }
+        if (pen) {
+            if (rp > 1.0f) v = (v > 0.0f) ? (v / rp) : (v * rp);
+            if (pp > 0.0f) v -= pp;
+        }
+        float z = v * inv_t;
+        if (z < max_z - 21.0f) continue;
+        float e = expf(z - max_z);
+        if (e > 0.0f) {
+            cand[nc].p  = e;
+            cand[nc].id = i;
+            sum += (double)e;
+            nc++;
+        }
+    }
+    uint32_t nf = 0U;
+    double inv_sum = 1.0 / sum;
+    for (uint32_t i = 0U; i < nc; ++i) {
+        float p = (float)((double)cand[i].p * inv_sum);
+        if (p > 1e-8f) {
+            cand[nf].p  = p;
+            cand[nf].id = cand[i].id;
+            nf++;
+        }
+    }
+    qsort(cand, nf, sizeof(p81_item_t), cmp_p81_desc);
+    if ((uint32_t)sp->top_k < nf) nf = (uint32_t)sp->top_k;
+    if (sp->top_p > 0.0f && sp->top_p < 1.0f) {
+        double cum = 0.0;
+        uint32_t keep = 0U;
+        for (uint32_t i = 0U; i < nf; ++i) {
+            cum += (double)cand[i].p;
+            keep = i + 1U;
+            if (cum >= (double)sp->top_p) break;
+        }
+        nf = keep ? keep : 1U;
+    }
+    double ksum = 0.0;
+    for (uint32_t i = 0U; i < nf; ++i) ksum += (double)cand[i].p;
+    for (uint32_t i = 0U; i < nf; ++i) {
+        out_ids[i] = (int32_t)cand[i].id;
+        out_p[i]   = (float)((double)cand[i].p / ksum);
+    }
+    free(cand);
+    return nf;
+}
+
+static uint32_t p81_gpu_row_probs(
+    const sc_gpu_topk_row_t       *row,
+    const sc_spec_sample_params_t *sp,
+    int32_t                       *out_ids,
+    float                         *out_p
+) {
+    const float  inv_t   = 1.0f / sp->temperature;
+    const double inv_sum = 1.0 / (double)row->sum_exp;
+    uint32_t k_lim = row->k;
+    if ((uint32_t)sp->top_k < k_lim) k_lim = (uint32_t)sp->top_k;
+    uint32_t nf = 0U;
+    for (uint32_t i = 0U; i < k_lim; ++i) {
+        float p = (float)((double)expf(row->vals[i] * inv_t - row->max_z) * inv_sum);
+        if (p > 1e-8f) {
+            out_ids[nf] = row->ids[i];
+            out_p[nf]   = p;
+            nf++;
+        }
+    }
+    if (sp->top_p > 0.0f && sp->top_p < 1.0f) {
+        double cum = 0.0;
+        uint32_t keep = 0U;
+        for (uint32_t i = 0U; i < nf; ++i) {
+            cum += (double)out_p[i];
+            keep = i + 1U;
+            if (cum >= (double)sp->top_p) break;
+        }
+        nf = keep ? keep : 1U;
+    }
+    double ksum = 0.0;
+    for (uint32_t i = 0U; i < nf; ++i) ksum += (double)out_p[i];
+    for (uint32_t i = 0U; i < nf; ++i) out_p[i] = (float)((double)out_p[i] / ksum);
+    return nf;
+}
+
+static int p81_check_engine_topk(sc_engine_t *eng, const char *label, const int32_t *toks, uint32_t n_tok) {
+    const uint32_t V = sc_engine_hparams(eng)->vocab_size;
+    const uint32_t pen_words = (V + 31U) >> 5U;
+    sc_spec_sample_params_t sp = {
+        .temperature      = 0.6f,
+        .top_k            = 20,
+        .top_p            = 0.95f,
+        .repeat_penalty   = 1.08f,
+        .presence_penalty = 0.4f
+    };
+    float *lg = (float *)malloc((size_t)n_tok * V * sizeof(float));
+    uint32_t *pen_bits = (uint32_t *)calloc((size_t)pen_words, sizeof(uint32_t));
+    sc_gpu_topk_row_t rows[12];
+    int32_t pen_extra[12];
+    if (!lg || !pen_bits) { free(lg); free(pen_bits); return -1; }
+
+    sc_engine_reset_state(eng);
+    if (sc_engine_forward(eng, toks, n_tok, lg, NULL) != 0) { free(lg); free(pen_bits); return -2; }
+
+    /* Penalize half of the top-20 tokens at row 0 so rank 21..30 shift up into top-20! */
+    p81_item_t *ord = (p81_item_t *)malloc((size_t)V * sizeof(p81_item_t));
+    for (uint32_t i = 0U; i < V; ++i) { ord[i].p = lg[i]; ord[i].id = i; }
+    qsort(ord, V, sizeof(p81_item_t), cmp_p81_desc);
+    for (uint32_t i = 0U; i < 10U; ++i) {
+        uint32_t tid = ord[i * 2U].id;
+        pen_bits[tid >> 5U] |= (1U << (tid & 31U));
+    }
+    for (uint32_t j = 0U; j + 1U < n_tok; ++j) {
+        pen_extra[j] = (j < 3U) ? (int32_t)ord[1U + j * 2U].id : toks[j + 1U];
+    }
+    /* Also include the draft token toks[1] in rank check */
+    free(ord);
+
+    sc_engine_reset_state(eng);
+    if (sc_engine_forward_topk(eng, toks, n_tok, &sp, pen_bits, (n_tok > 1U) ? pen_extra : NULL, rows) != 0) {
+        free(lg); free(pen_bits); return -3;
+    }
+
+    float max_pdiff = 0.0f, max_ddiff = 0.0f;
+    for (uint32_t m = 0U; m < n_tok; ++m) {
+        int32_t cid[32], gid[32];
+        float cp[32], gp[32];
+        uint32_t nc = p81_cpu_ref_probs(lg + (size_t)m * V, V, &sp, pen_bits, pen_extra, m, cid, cp);
+        uint32_t ng = p81_gpu_row_probs(&rows[m], &sp, gid, gp);
+        if (nc != ng) {
+            fprintf(stderr, "[P8-1 %s M=%u m=%u] count mismatch cpu=%u gpu=%u\n", label, n_tok, m, nc, ng);
+            free(lg); free(pen_bits); return -4;
+        }
+        for (uint32_t k = 0U; k < nc; ++k) {
+            if (cid[k] != gid[k]) {
+                fprintf(stderr, "[P8-1 %s M=%u m=%u k=%u] id mismatch cpu=%d gpu=%d (cp=%.7f gp=%.7f)\n",
+                        label, n_tok, m, k, cid[k], gid[k], cp[k], gp[k]);
+                free(lg); free(pen_bits); return -5;
+            }
+            float pd = fabsf(cp[k] - gp[k]);
+            if (pd > max_pdiff) max_pdiff = pd;
+            if (pd >= 1e-5f) {
+                fprintf(stderr, "[P8-1 %s M=%u m=%u k=%u] p diff %.3e (cpu=%.7f gpu=%.7f)\n",
+                        label, n_tok, m, k, pd, cp[k], gp[k]);
+                free(lg); free(pen_bits); return -6;
+            }
+        }
+        if (m + 1U < n_tok) {
+            int32_t dt = toks[m + 1U];
+            float dv_cpu = lg[(size_t)m * V + (uint32_t)dt];
+            bool dpen = ((pen_bits[(uint32_t)dt >> 5U] & (1U << ((uint32_t)dt & 31U))) != 0U);
+            if (!dpen) {
+                for (uint32_t j = 0U; j < m; ++j) if (pen_extra[j] == dt) { dpen = true; break; }
+            }
+            if (dpen) {
+                dv_cpu = (dv_cpu > 0.0f) ? (dv_cpu / sp.repeat_penalty) : (dv_cpu * sp.repeat_penalty);
+                dv_cpu -= sp.presence_penalty;
+            }
+            float dd = fabsf(rows[m].draft_val - dv_cpu);
+            if (dd > max_ddiff) max_ddiff = dd;
+            if (dd >= 1e-4f) {
+                fprintf(stderr, "[P8-1 %s M=%u m=%u] draft_val diff %.3e (got=%.6f exp=%.6f)\n",
+                        label, n_tok, m, dd, rows[m].draft_val, dv_cpu);
+                free(lg); free(pen_bits); return -7;
+            }
+        }
+    }
+
+    /* Also test MTP step_topk (j=0 and j=1 with pen_extra) when n_tok == 4 */
+    if (n_tok == 4U && sc_engine_has_mtp(eng)) {
+        const uint32_t hc_dim = sc_engine_hparams(eng)->hc_count * sc_engine_hparams(eng)->hidden_size;
+        float *h_tmp = (float *)malloc((size_t)hc_dim * sizeof(float));
+        float *h_nxt = (float *)malloc((size_t)hc_dim * sizeof(float));
+        float *m_lg  = (float *)malloc((size_t)V * sizeof(float));
+        sc_engine_reset_state(eng);
+        if (sc_engine_forward(eng, toks, 1U, NULL, h_tmp) != 0 ||
+            sc_engine_mtp_step(eng, toks[1], h_tmp, m_lg, h_nxt) != 0 ||
+            sc_engine_mtp_step(eng, toks[2], h_nxt, m_lg, NULL) != 0) {
+            free(h_tmp); free(h_nxt); free(m_lg); free(lg); free(pen_bits); return -8;
+        }
+        sc_engine_reset_state(eng);
+        sc_gpu_topk_row_t mr, mr0;
+        int32_t gt3[3], me[1] = { toks[2] };
+        sc_spec_sample_params_t sp_nopen = sp;
+        sp_nopen.repeat_penalty = 1.0f; sp_nopen.presence_penalty = 0.0f;
+        if (sc_engine_forward_topk(eng, toks, 1U, &sp, pen_bits, NULL, rows) != 0 ||
+            sc_engine_mtp_step_greedy_top3(eng, toks[1], 0U, 0U, gt3) != 0) {
+            free(h_tmp); free(h_nxt); free(m_lg); free(lg); free(pen_bits); return -9;
+        }
+        sc_engine_reset_state(eng);
+        if (sc_engine_forward_topk(eng, toks, 1U, &sp, pen_bits, NULL, rows) != 0 ||
+            sc_engine_mtp_step_topk(eng, toks[1], 0U, 0U, &sp_nopen, NULL, NULL, 0U, &mr0) != 0 ||
+            sc_engine_mtp_step_topk(eng, toks[2], 1U, 0U, &sp, pen_bits, me, 1U, &mr) != 0) {
+            free(h_tmp); free(h_nxt); free(m_lg); free(lg); free(pen_bits); return -9;
+        }
+        if (mr0.ids[0] != gt3[0] || mr0.ids[1] != gt3[1] || mr0.ids[2] != gt3[2]) {
+            fprintf(stderr, "[P8-1 %s MTP j=0] top3 vs greedy_top3 mismatch (%d,%d,%d) vs (%d,%d,%d)\n",
+                    label, mr0.ids[0], mr0.ids[1], mr0.ids[2], gt3[0], gt3[1], gt3[2]);
+            free(h_tmp); free(h_nxt); free(m_lg); free(lg); free(pen_bits); return -10;
+        }
+        int32_t cid[32], gid[32];
+        float cp[32], gp[32];
+        uint32_t nc = p81_cpu_ref_probs(m_lg, V, &sp, pen_bits, me, 1U, cid, cp);
+        uint32_t ng = p81_gpu_row_probs(&mr, &sp, gid, gp);
+        if (nc != ng) {
+            fprintf(stderr, "[P8-1 %s MTP j=1] count mismatch cpu=%u gpu=%u\n", label, nc, ng);
+            free(h_tmp); free(h_nxt); free(m_lg); free(lg); free(pen_bits); return -10;
+        }
+        float mtp_pdiff = 0.0f;
+        /* Compare GPU probs vs CPU ref (GPU enorm/hnorm uses inversesqrt so ~1e-6 logit delta can swap near-ties) */
+        for (uint32_t k = 0U; k < ng; ++k) {
+            float ref_p = -1.0f;
+            for (uint32_t c = 0U; c < nc; ++c) {
+                if (cid[c] == gid[k]) { ref_p = cp[c]; break; }
+            }
+            if (ref_p < 0.0f) {
+                fprintf(stderr, "[P8-1 %s MTP j=1 k=%u] token %d missing from CPU top-K set\n", label, k, gid[k]);
+                free(h_tmp); free(h_nxt); free(m_lg); free(lg); free(pen_bits); return -11;
+            }
+            float pd = fabsf(ref_p - gp[k]);
+            if (pd > mtp_pdiff) mtp_pdiff = pd;
+            if (pd >= 1e-4f) {
+                fprintf(stderr, "[P8-1 %s MTP j=1 k=%u] tok=%d pdiff=%.3e (cpu=%.7f gpu=%.7f)\n",
+                        label, k, gid[k], pd, ref_p, gp[k]);
+                free(h_tmp); free(h_nxt); free(m_lg); free(lg); free(pen_bits); return -11;
+            }
+        }
+        printf("      [P8-1] %s MTP j=0 top3 exact + j=1 set+probs exact (max_pdiff=%.2e, GPU rsqrt enorm/hnorm)\n", label, mtp_pdiff);
+        free(h_tmp); free(h_nxt); free(m_lg);
+    }
+
+    printf("      [P8-1] %s M=%u top-K+pen+onlineZ exact (max_pdiff=%.2e, max_ddiff=%.2e)\n",
+           label, n_tok, max_pdiff, max_ddiff);
+    free(lg); free(pen_bits);
+    return 0;
+}
+
 static int run_self_test(bool validate) {
     char tmp_dir[MAX_PATH], s1_path[MAX_PATH], s2_path[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp_dir);
@@ -1111,6 +1395,22 @@ static int run_self_test(bool validate) {
               "hybrid-q4 validation after regret err=%u warn=%u",
               htel.vk_validation_errors, htel.vk_validation_warnings);
         printf("      [Bonus-ASD] Hybrid-Q4 M=4 lm_head_argmax_q4k regret exact (<1e-4, val=0/0)\n");
+        /* P8-1: verify fused lm_head_topk_q4k (Q4_K M=1..4, MTP j=0..1) + mode0/1 (Q4_K M=6, Q8_0 M=1..4,6) */
+        for (uint32_t tkm = 1U; tkm <= 4U; ++tkm) {
+            CHECK(p81_check_engine_topk(vkh, "Q4_K-fused", toks, tkm) == 0, "P8-1 Q4_K M=%u", tkm);
+        }
+        CHECK(p81_check_engine_topk(vkh, "Q4_K-M6", toks, 6U) == 0, "P8-1 Q4_K M=6");
+        CHECK(p81_check_engine_topk(vk, "Q8_0-M1", toks, 1U) == 0, "P8-1 Q8_0 M=1");
+        CHECK(p81_check_engine_topk(vk, "Q8_0-M4", toks, 4U) == 0, "P8-1 Q8_0 M=4");
+        CHECK(p81_check_engine_topk(vk, "Q8_0-M6", toks, 6U) == 0, "P8-1 Q8_0 M=6");
+        sc_engine_get_telemetry(vkh, &htel);
+        CHECK(htel.vk_validation_errors == 0U && htel.vk_validation_warnings == 0U,
+              "P8-1 hybrid-q4 validation err=%u warn=%u",
+              htel.vk_validation_errors, htel.vk_validation_warnings);
+        sc_engine_get_telemetry(vk, &tel);
+        CHECK(tel.vk_validation_errors == 0U && tel.vk_validation_warnings == 0U,
+              "P8-1 q8_0 validation err=%u warn=%u",
+              tel.vk_validation_errors, tel.vk_validation_warnings);
         sc_engine_destroy(vkh);
     }
 #endif

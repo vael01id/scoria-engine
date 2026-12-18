@@ -69,6 +69,8 @@ typedef struct {
 } sc_pld_file_hdr_t;
 
 #define SC_SPARSE_PROB_MAX 256U
+#define SC_PENALTY_WIN_TOKS  256U
+#define SC_PENALTY_SEEN_CAP  272U
 
 #define SC_TR_UNI_CAP      65536U /* 65536 * 16 B = 1.00 MiB */
 #define SC_TR_UNI_MASK     (SC_TR_UNI_CAP - 1U)
@@ -136,6 +138,12 @@ struct sc_spec_ctx {
     sc_prob_item_t *cand_buf;      /* lazily allocated: [vocab_size] */
     sc_sparse_prob_t draft_sp[SC_MTP_MAX_K];
     sc_sparse_prob_t target_sp;
+
+    /* P8-1 persistent GPU penalty bitset synchronized to last SC_PENALTY_WIN_TOKS history tokens */
+    uint32_t       *pen_bits;
+    uint32_t        pen_words;
+    int32_t         pen_prev_tok[SC_PENALTY_WIN_TOKS];
+    uint32_t        n_pen_prev;
 
     /* Telemetry counters */
     uint64_t total_steps;
@@ -719,9 +727,6 @@ static inline float apply_one_penalty(float v, float rp, float pp) {
     return v;
 }
 
-#define SC_PENALTY_WIN_TOKS  256U
-#define SC_PENALTY_SEEN_CAP  272U
-
 static uint32_t gather_penalty_tokens(
     const sc_spec_ctx_t *ctx,
     const int32_t       *extra,
@@ -1094,6 +1099,100 @@ static int logits_to_probs_ex(
     return 0;
 }
 
+static const uint32_t *ensure_and_sync_pen_bits(sc_spec_ctx_t *ctx) {
+    const uint32_t V = ctx->be.vocab_size;
+    if (!ctx->pen_bits) {
+        ctx->pen_words = (V + 31U) >> 5U;
+        ctx->pen_bits  = (uint32_t *)calloc((size_t)ctx->pen_words, sizeof(uint32_t));
+        if (!ctx->pen_bits) return NULL;
+    }
+    for (uint32_t i = 0U; i < ctx->n_pen_prev; ++i) {
+        int32_t t = ctx->pen_prev_tok[i];
+        ctx->pen_bits[(uint32_t)t >> 5U] = 0U;
+    }
+    uint32_t n_set = 0U;
+    size_t h_end = ctx->hist_len;
+    size_t h_beg = (h_end > SC_PENALTY_WIN_TOKS) ? (h_end - SC_PENALTY_WIN_TOKS) : 0U;
+    for (size_t k = h_end; k > h_beg && n_set < SC_PENALTY_WIN_TOKS; --k) {
+        int32_t t = ctx->hist[k - 1U];
+        if (t < 0 || (uint32_t)t >= V || is_asd_protected(ctx, t)) continue;
+        ctx->pen_bits[(uint32_t)t >> 5U] |= (1U << ((uint32_t)t & 31U));
+        ctx->pen_prev_tok[n_set++] = t;
+    }
+    ctx->n_pen_prev = n_set;
+    return ctx->pen_bits;
+}
+
+static void topk_row_to_sparse(
+    const sc_gpu_topk_row_t       *row,
+    const sc_spec_sample_params_t *sp,
+    sc_sparse_prob_t              *sp_out
+) {
+    sp_out->n = 0U;
+    if (!row || row->k == 0U || row->ids[0] < 0) {
+        sp_out->n     = 1U;
+        sp_out->id[0] = 0;
+        sp_out->p[0]  = 1.0f;
+        return;
+    }
+    if (!isfinite(row->sum_exp) || row->sum_exp <= 0.0f) {
+        sp_out->n     = 1U;
+        sp_out->id[0] = row->ids[0];
+        sp_out->p[0]  = 1.0f;
+        return;
+    }
+    const float  inv_t   = 1.0f / sp->temperature;
+    const double inv_sum = 1.0 / (double)row->sum_exp;
+    uint32_t     k_lim   = row->k;
+    if (sp->top_k > 0 && (uint32_t)sp->top_k < k_lim) k_lim = (uint32_t)sp->top_k;
+    if (k_lim > SC_GPU_TOPK_MAX) k_lim = SC_GPU_TOPK_MAX;
+
+    int32_t  ids[SC_GPU_TOPK_MAX];
+    float    ps[SC_GPU_TOPK_MAX];
+    uint32_t n_filt = 0U;
+    for (uint32_t i = 0U; i < k_lim; ++i) {
+        if (row->ids[i] < 0) continue;
+        float e = expf(row->vals[i] * inv_t - row->max_z);
+        float p = (float)((double)e * inv_sum);
+        if (p > 1e-8f) {
+            ids[n_filt] = row->ids[i];
+            ps[n_filt]  = p;
+            n_filt++;
+        }
+    }
+    if (n_filt == 0U) {
+        sp_out->n     = 1U;
+        sp_out->id[0] = row->ids[0];
+        sp_out->p[0]  = 1.0f;
+        return;
+    }
+    if (sp->top_p > 0.0f && sp->top_p < 1.0f) {
+        double   cum  = 0.0;
+        uint32_t keep = 0U;
+        for (uint32_t i = 0U; i < n_filt; ++i) {
+            cum += (double)ps[i];
+            keep = i + 1U;
+            if (cum >= (double)sp->top_p) break;
+        }
+        if (keep < 1U) keep = 1U;
+        n_filt = keep;
+    }
+    double kept_sum = 0.0;
+    for (uint32_t i = 0U; i < n_filt; ++i) kept_sum += (double)ps[i];
+    if (kept_sum <= 0.0) {
+        sp_out->n     = 1U;
+        sp_out->id[0] = ids[0];
+        sp_out->p[0]  = 1.0f;
+        return;
+    }
+    const double inv_kept = 1.0 / kept_sum;
+    sp_out->n = n_filt;
+    for (uint32_t i = 0U; i < n_filt; ++i) {
+        sp_out->id[i] = ids[i];
+        sp_out->p[i]  = (float)((double)ps[i] * inv_kept);
+    }
+}
+
 static int32_t sample_from_probs(sc_spec_ctx_t *ctx, const float *probs) {
     const uint32_t V = ctx->be.vocab_size;
     const double   u = rng_uniform01(&ctx->rng);
@@ -1224,6 +1323,7 @@ void sc_spec_free(sc_spec_ctx_t *ctx) {
     free(ctx->target_probs);
     free(ctx->resid_probs);
     free(ctx->cand_buf);
+    free(ctx->pen_bits);
     free(ctx);
 }
 
@@ -1501,15 +1601,19 @@ int sc_spec_step(
 ) {
     if (!ctx || !out_tokens) return -1;
 
-    const bool  greedy      = (!sp || sp->temperature <= 0.0f);
-    const bool  has_penalty = sample_has_penalty(sp);
-    const float asd_thresh  = ctx->cfg.asd_regret_thresh;
-    const bool  use_asd     = (asd_thresh > 0.0f);
-    const uint32_t V        = ctx->be.vocab_size;
+    const bool  greedy       = (!sp || sp->temperature <= 0.0f);
+    const bool  has_penalty  = sample_has_penalty(sp);
+    const float asd_thresh   = ctx->cfg.asd_regret_thresh;
+    const bool  use_asd      = (asd_thresh > 0.0f);
+    const uint32_t V         = ctx->be.vocab_size;
+    const bool  use_gpu_topk = !greedy && sp->top_k > 0 && (uint32_t)sp->top_k <= SC_GPU_TOPK_MAX &&
+                               ctx->be.forward_batch_topk != NULL;
 
-    if ((!greedy && !(V > 2048U && sp->top_k > 0 && (uint32_t)sp->top_k <= SC_SPARSE_PROB_MAX)) &&
+    if ((!greedy && !use_gpu_topk && !(V > 2048U && sp->top_k > 0 && (uint32_t)sp->top_k <= SC_SPARSE_PROB_MAX)) &&
         ensure_stochastic_bufs(ctx, false) != 0) return -2;
     if (hist_push(ctx, cur_tok) != 0) return -2;
+    const uint32_t *pen_bits_ptr = (use_gpu_topk && has_penalty) ? ensure_and_sync_pen_bits(ctx) : NULL;
+    if (use_gpu_topk && has_penalty && !pen_bits_ptr) return -2;
 
     const uint32_t pre_pos = ctx->pos;
     int32_t batch[1U + SC_SPEC_MAX_K];
@@ -1527,7 +1631,7 @@ int sc_spec_step(
     const bool has_mtp = (ctx->cur_k > 0U) &&
                          (use_gpu_greedy
                               ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
-                              : (ctx->be.mtp_step != NULL)) &&
+                              : (use_gpu_topk ? (ctx->be.mtp_step_topk != NULL) : (ctx->be.mtp_step != NULL))) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
     const bool has_self_draft = greedy && !has_penalty && (ctx->cfg.self_draft_k > 0U) &&
                                 (ctx->be.self_draft_cache_only != NULL);
@@ -1608,6 +1712,32 @@ int sc_spec_step(
                 if (mrc != 0) break;
                 k_mtp_ran++;
                 if (j >= k_pre) {
+                    batch[1U + j] = d_tok;
+                    draft_kind[j] = 0U;
+                    draft_conf[j] = d_conf;
+                    k_drafted++;
+                    mtp_cum_p *= d_conf;
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && mtp_cum_p < ctx->cfg.evict_miss_penalty) {
+                        if (j + 1U < ctx->cur_k) ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                        break;
+                    }
+                }
+            } else if (use_gpu_topk) {
+                int32_t mtp_extra[SC_MTP_MAX_K];
+                for (uint32_t e = 0U; e < j; ++e) {
+                    int32_t et = batch[1U + e];
+                    mtp_extra[e] = (et >= 0 && (uint32_t)et < V && !is_asd_protected(ctx, et)) ? et : -1;
+                }
+                sc_gpu_topk_row_t trow;
+                int mrc = ctx->be.mtp_step_topk(ctx->be.ctx, d_in, j, ctx->last_h_slot, sp,
+                                                pen_bits_ptr, (j > 0U) ? mtp_extra : NULL, j, &trow);
+                if (mrc != 0) break;
+                k_mtp_ran++;
+                if (j >= k_pre) {
+                    topk_row_to_sparse(&trow, sp, &ctx->draft_sp[j]);
+                    int32_t d_tok = sample_from_sparse(ctx, &ctx->draft_sp[j]);
+                    float d_conf  = (d_tok >= 0 && (uint32_t)d_tok < V)
+                                  ? sparse_prob_of(&ctx->draft_sp[j], d_tok) : 0.0f;
                     batch[1U + j] = d_tok;
                     draft_kind[j] = 0U;
                     draft_conf[j] = d_conf;
@@ -1711,6 +1841,7 @@ int sc_spec_step(
     int32_t top3_ids[(1U + SC_SPEC_MAX_K) * 3U];
     bool    has_top3 = false;
     float   step_regrets[1U + SC_SPEC_MAX_K];
+    sc_gpu_topk_row_t topk_rows[1U + SC_SPEC_MAX_K];
     memset(step_regrets, 0, sizeof(step_regrets));
     if (use_gpu_greedy) {
         int frc = 0;
@@ -1726,6 +1857,15 @@ int sc_spec_step(
                 ? ctx->be.forward_batch_greedy_regret(ctx->be.ctx, batch, n_batch, greedy_ids, step_regrets)
                 : ctx->be.forward_batch_greedy(ctx->be.ctx, batch, n_batch, greedy_ids);
         }
+        if (frc != 0) return frc;
+    } else if (use_gpu_topk) {
+        int32_t pen_extra[SC_SPEC_MAX_K];
+        for (uint32_t j = 0U; j < k_drafted; ++j) {
+            int32_t dt = batch[1U + j];
+            pen_extra[j] = (dt >= 0 && (uint32_t)dt < V && !is_asd_protected(ctx, dt)) ? dt : -1;
+        }
+        int frc = ctx->be.forward_batch_topk(ctx->be.ctx, batch, n_batch, sp,
+                                             pen_bits_ptr, (k_drafted > 0U) ? pen_extra : NULL, topk_rows);
         if (frc != 0) return frc;
     } else {
         int frc = ctx->be.forward_batch(
@@ -1797,9 +1937,13 @@ int sc_spec_step(
         }
     } else {
         for (uint32_t i = 0U; i < k_drafted; ++i) {
-            const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
-            if (logits_to_probs_ex(ctx, t_logits, sp, ctx->target_probs, &ctx->target_sp,
-                                   batch + 1U, i) != 0) return -4;
+            if (use_gpu_topk) {
+                topk_row_to_sparse(&topk_rows[i], sp, &ctx->target_sp);
+            } else {
+                const float *t_logits = ctx->logits_all + (size_t)i * (size_t)V;
+                if (logits_to_probs_ex(ctx, t_logits, sp, ctx->target_probs, &ctx->target_sp,
+                                       batch + 1U, i) != 0) return -4;
+            }
 
             const int32_t d    = batch[1U + i];
             const bool    d_ok = (d >= 0) && ((uint32_t)d < V);
@@ -1915,8 +2059,10 @@ int sc_spec_step(
             }
         }
         /* All k drafts accepted -> sample bonus token from logits_all[k] */
-        if (logits_to_probs_ex(ctx, ctx->logits_all + (size_t)k_drafted * (size_t)V, sp,
-                               ctx->target_probs, &ctx->target_sp, batch + 1U, k_drafted) != 0) {
+        if (use_gpu_topk) {
+            topk_row_to_sparse(&topk_rows[k_drafted], sp, &ctx->target_sp);
+        } else if (logits_to_probs_ex(ctx, ctx->logits_all + (size_t)k_drafted * (size_t)V, sp,
+                                      ctx->target_probs, &ctx->target_sp, batch + 1U, k_drafted) != 0) {
             return -4;
         }
         next_tok = (ctx->target_sp.n > 0U)
@@ -1933,7 +2079,7 @@ verify_done:
     /* Save verified trunk hidden state from last accepted position BEFORE any rollback */
     if (ctx->be.h_dim > 0U) {
         ctx->last_h_slot = accepted;
-        if (!use_gpu_greedy) {
+        if (!use_gpu_greedy && !use_gpu_topk) {
             memcpy(ctx->last_h, ctx->h_all + (size_t)accepted * (size_t)ctx->be.h_dim,
                    (size_t)ctx->be.h_dim * sizeof(float));
         }

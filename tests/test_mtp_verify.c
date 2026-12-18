@@ -1927,6 +1927,208 @@ static void test_p7_2_self_cache_draft(void) {
     printf("PASS: P7-2 Cache-Only Self-Assisted Drafting SpecMoE (fallback, extension, lossless)\n");
 }
 
+/* ============================================================================
+ * Test 11: P8-1 GPU Top-K + Penalty Bitset + Online Softmax Parity & Fallback
+ * ========================================================================== */
+#define P81_V 2056U
+
+typedef struct {
+    uint32_t pos;
+    uint32_t fwd_cpu_calls;
+    uint32_t fwd_topk_calls;
+    uint32_t mtp_topk_calls;
+    float    base_p[P81_V];
+    float    base_q[P81_V];
+} p81_mock_t;
+
+static void p81_fill_logits(const float *base, uint32_t step_pos, float *out) {
+    for (uint32_t i = 0U; i < P81_V; ++i) {
+        out[i] = base[(i + step_pos * 3U) % P81_V];
+    }
+}
+
+static void p81_build_row(
+    const float                   *logits,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    int32_t                        draft_tok,
+    sc_gpu_topk_row_t             *row
+) {
+    float pen_lg[P81_V];
+    const float inv_t = 1.0f / sp->temperature;
+    const float rp    = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+    const float pp    = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+    float max_v = -1e30f;
+    for (uint32_t i = 0U; i < P81_V; ++i) {
+        float v = logits[i];
+        bool pen = pen_bits && ((pen_bits[i >> 5U] & (1U << (i & 31U))) != 0U);
+        if (!pen && pen_extra) {
+            for (uint32_t j = 0U; j < n_extra; ++j) if (pen_extra[j] == (int32_t)i) { pen = true; break; }
+        }
+        if (pen) {
+            if (rp > 1.0f) v = (v > 0.0f) ? (v / rp) : (v * rp);
+            if (pp > 0.0f) v -= pp;
+        }
+        pen_lg[i] = v;
+        if (v > max_v) max_v = v;
+    }
+    float max_z = max_v * inv_t;
+    double sum = 0.0;
+    uint32_t used[P81_V] = {0};
+    for (uint32_t i = 0U; i < P81_V; ++i) {
+        float z = pen_lg[i] * inv_t;
+        if (z > max_z - 21.0f) sum += (double)expf(z - max_z);
+    }
+    uint32_t kw = (sp->top_k > 0 && (uint32_t)sp->top_k <= SC_GPU_TOPK_MAX) ? (uint32_t)sp->top_k : SC_GPU_TOPK_MAX;
+    if (kw > P81_V) kw = P81_V;
+    memset(row, 0, sizeof(*row));
+    for (uint32_t r = 0U; r < kw; ++r) {
+        float bv = -1e30f;
+        uint32_t bi = 0U;
+        for (uint32_t i = 0U; i < P81_V; ++i) {
+            if (!used[i] && pen_lg[i] > bv) { bv = pen_lg[i]; bi = i; }
+        }
+        used[bi] = 1U;
+        row->ids[r]  = (int32_t)bi;
+        row->vals[r] = bv;
+    }
+    row->k         = kw;
+    row->max_z     = max_z;
+    row->sum_exp   = (float)sum;
+    row->draft_val = (draft_tok >= 0 && (uint32_t)draft_tok < P81_V) ? pen_lg[draft_tok] : -3.402823466e+38f;
+}
+
+static int p81_fb_cpu(void *ctx, const int32_t *tokens, uint32_t n, float *out_logits, float *out_h) {
+    (void)tokens; (void)out_h;
+    p81_mock_t *m = (p81_mock_t *)ctx;
+    m->fwd_cpu_calls++;
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (out_logits) p81_fill_logits(m->base_p, m->pos + i, out_logits + (size_t)i * P81_V);
+    }
+    m->pos += n;
+    return 0;
+}
+
+static int p81_mtp_cpu(void *ctx, int32_t tok, const float *h_in, float *out_logits, float *out_h) {
+    (void)tok; (void)h_in; (void)out_h;
+    p81_mock_t *m = (p81_mock_t *)ctx;
+    p81_fill_logits(m->base_q, m->pos, out_logits);
+    return 0;
+}
+
+static int p81_fb_topk(
+    void                          *ctx,
+    const int32_t                 *tokens,
+    uint32_t                       n,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    sc_gpu_topk_row_t             *out_rows
+) {
+    p81_mock_t *m = (p81_mock_t *)ctx;
+    m->fwd_topk_calls++;
+    float lg[P81_V];
+    for (uint32_t i = 0U; i < n; ++i) {
+        p81_fill_logits(m->base_p, m->pos + i, lg);
+        int32_t dt = (i + 1U < n) ? tokens[i + 1U] : -1;
+        p81_build_row(lg, sp, pen_bits, pen_extra, i, dt, &out_rows[i]);
+    }
+    m->pos += n;
+    return 0;
+}
+
+static int p81_mtp_topk(
+    void                          *ctx,
+    int32_t                        tok,
+    uint32_t                       step_idx,
+    uint32_t                       h_sel,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    sc_gpu_topk_row_t             *out_row
+) {
+    (void)tok; (void)step_idx; (void)h_sel;
+    p81_mock_t *m = (p81_mock_t *)ctx;
+    m->mtp_topk_calls++;
+    float lg[P81_V];
+    p81_fill_logits(m->base_q, m->pos, lg);
+    p81_build_row(lg, sp, pen_bits, pen_extra, n_extra, -1, out_row);
+    return 0;
+}
+
+static int p81_trunc(void *ctx, uint32_t new_pos) {
+    ((p81_mock_t *)ctx)->pos = new_pos;
+    return 0;
+}
+
+static void test_p8_1_gpu_topk_spec(void) {
+    p81_mock_t m0, m1;
+    memset(&m0, 0, sizeof(m0));
+    for (uint32_t i = 0U; i < P81_V; ++i) {
+        /* Ranks 0..29 tightly packed (tail far below) so penalty pushes 20..29 into top-20! */
+        m0.base_p[i] = (i < 40U) ? (4.0f - 0.03f * (float)i) : -4.0f;
+        m0.base_q[i] = (i < 40U) ? (3.9f - 0.03f * (float)((i + 1U) % 40U)) : -4.0f;
+    }
+    m1 = m0;
+
+    sc_spec_backend_t be0 = {
+        .ctx = &m0, .vocab_size = P81_V, .h_dim = 0U,
+        .forward_batch = p81_fb_cpu, .mtp_step = p81_mtp_cpu, .state_truncate = p81_trunc
+    };
+    sc_spec_backend_t be1 = {
+        .ctx = &m1, .vocab_size = P81_V, .h_dim = 0U,
+        .forward_batch = p81_fb_cpu, .mtp_step = p81_mtp_cpu, .state_truncate = p81_trunc,
+        .forward_batch_topk = p81_fb_topk, .mtp_step_topk = p81_mtp_topk
+    };
+    sc_spec_config_t cfg = sc_spec_default_config();
+    cfg.max_draft_k = 2U;
+    cfg.adaptive_k = false;
+    cfg.enable_prompt_lookup = false;
+    cfg.rng_seed = 0x123456789ABCDEFULL;
+    cfg.n_asd_protected = 1U;
+    cfg.asd_protected[0] = 0; /* protected token 0 must never be penalized */
+
+    sc_spec_ctx_t *s0 = NULL, *s1 = NULL;
+    CHECK(sc_spec_create(&s0, &be0, &cfg) == 0 && sc_spec_create(&s1, &be1, &cfg) == 0, "p8-1 create");
+    int32_t prompt[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }; /* includes protected token 0 + top-20 tokens */
+    CHECK(sc_spec_reset(s0, prompt, 10U, 0U, NULL) == 0 && sc_spec_reset(s1, prompt, 10U, 0U, NULL) == 0, "p8-1 reset");
+
+    sc_spec_sample_params_t sp = {
+        .temperature = 0.6f, .top_k = 20, .top_p = 0.95f,
+        .repeat_penalty = 1.08f, .presence_penalty = 0.4f
+    };
+    int32_t c0 = 1, c1 = 1;
+    int32_t out0[SC_SPEC_MAX_K + 1U], out1[SC_SPEC_MAX_K + 1U];
+    for (int step = 0; step < 16; ++step) {
+        int n0 = sc_spec_step(s0, c0, &sp, out0, NULL);
+        int n1 = sc_spec_step(s1, c1, &sp, out1, NULL);
+        CHECK(n0 == n1 && n0 >= 1, "p8-1 step %d len mismatch %d vs %d", step, n0, n1);
+        for (int i = 0; i < n0; ++i) {
+            CHECK(out0[i] == out1[i], "p8-1 step %d[%d] tok mismatch %d vs %d", step, i, out0[i], out1[i]);
+        }
+        c0 = out0[n0 - 1];
+        c1 = out1[n1 - 1];
+    }
+    CHECK(m1.fwd_cpu_calls == 0U && m1.fwd_topk_calls == 16U && m1.mtp_topk_calls > 0U,
+          "p8-1 expected GPU top-K path (cpu=%u topk=%u mtp=%u)",
+          m1.fwd_cpu_calls, m1.fwd_topk_calls, m1.mtp_topk_calls);
+
+    /* top_k > 32 must fall back cleanly to CPU forward_batch */
+    sc_spec_sample_params_t sp40 = sp;
+    sp40.top_k = 40;
+    uint32_t prev_cpu = m1.fwd_cpu_calls, prev_topk = m1.fwd_topk_calls;
+    CHECK(sc_spec_step(s1, c1, &sp40, out1, NULL) >= 1, "p8-1 top_k=40 fallback step");
+    CHECK(m1.fwd_cpu_calls == prev_cpu + 1U && m1.fwd_topk_calls == prev_topk,
+          "p8-1 top_k=40 did not fall back to CPU");
+
+    sc_spec_free(s0);
+    sc_spec_free(s1);
+    printf("PASS: P8-1 GPU top-K + penalty bitset + protected token parity & top_k>32 fallback\n");
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -1939,6 +2141,7 @@ int main(void) {
     test_p6_5_token_recycling();
     test_p7_1_evict_truncation();
     test_p7_2_self_cache_draft();
+    test_p8_1_gpu_topk_spec();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

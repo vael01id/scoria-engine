@@ -3,6 +3,7 @@
 
 #include "scoria_cache.h"
 #include "scoria_gguf.h"
+#include "scoria_mtp.h"
 #include "scoria_reap.h"
 #include "scoria_types.h"
 
@@ -226,6 +227,29 @@ int sc_engine_self_draft_cache_only(
     float        evict_penalty,
     int32_t     *out_draft_ids,
     float       *out_draft_confs
+);
+
+/* P8-1 fused GPU Top-K (K <= 32) + online softmax + penalty bitset (zero rb_logits bounce) */
+int sc_engine_forward_topk(
+    sc_engine_t                   *eng,
+    const int32_t                 *tokens,
+    uint32_t                       n_tokens,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    sc_gpu_topk_row_t             *out_rows
+);
+
+int sc_engine_mtp_step_topk(
+    sc_engine_t                   *eng,
+    int32_t                        token,
+    uint32_t                       step_idx,
+    uint32_t                       h_select_idx,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    sc_gpu_topk_row_t             *out_row
 );
 
 /* State snapshot & rollback (DeltaNet 60 MiB + Conv1D 3.2 MiB + PLE hist + KV/indexer pos) */

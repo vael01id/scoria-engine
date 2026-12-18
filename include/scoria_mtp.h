@@ -17,6 +17,25 @@ typedef enum {
     SC_DRAFT_SELF_CACHE = 4
 } sc_draft_source_t;
 
+#define SC_GPU_TOPK_MAX         32U
+
+typedef struct {
+    int32_t  ids[SC_GPU_TOPK_MAX];
+    float    vals[SC_GPU_TOPK_MAX]; /* post-penalty raw logits, sorted desc */
+    uint32_t k;
+    float    max_z;                 /* max(v_pen / T) across full vocab */
+    float    sum_exp;               /* sum exp(v_pen / T - max_z) across full vocab */
+    float    draft_val;             /* post-penalty logit of draft token (-FLT_MAX if none) */
+} sc_gpu_topk_row_t;                /* 272 B */
+
+typedef struct {
+    float   temperature;      /* <= 0.0f: exact greedy argmax; > 0.0f: stochastic rejection sampling */
+    int32_t top_k;            /* <= 0: disabled */
+    float   top_p;            /* <= 0.0f or >= 1.0f: disabled */
+    float   repeat_penalty;   /* <= 1.0f: disabled; > 1.0f scales logits of last 128 tokens */
+    float   presence_penalty; /* <= 0.0f: disabled; > 0.0f subtracts flat bias from last 128 tokens */
+} sc_spec_sample_params_t;
+
 /* Backend-agnostic vtable implemented by cpu_ref or vk_engine. */
 typedef struct sc_spec_backend {
     void    *ctx;
@@ -70,6 +89,27 @@ typedef struct sc_spec_backend {
     int (*mtp_step_greedy_top3)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t out_top3_ids[3]);
     int (*mtp_step_greedy_top3_margin)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t out_top3_ids[3], float *out_margin);
     int (*self_draft_cache_only)(void *ctx, int32_t seed_tok, uint32_t k_steps, float evict_penalty, int32_t *out_ids, float *out_confs);
+    /* P8-1 optional fused GPU top-K (K <= 32) + online softmax + penalty bitset callbacks */
+    int (*forward_batch_topk)(
+        void                          *ctx,
+        const int32_t                 *tokens,
+        uint32_t                       n,
+        const sc_spec_sample_params_t *sp,
+        const uint32_t                *pen_bits,
+        const int32_t                 *pen_extra,
+        sc_gpu_topk_row_t             *out_rows
+    );
+    int (*mtp_step_topk)(
+        void                          *ctx,
+        int32_t                        token,
+        uint32_t                       step_idx,
+        uint32_t                       h_select_idx,
+        const sc_spec_sample_params_t *sp,
+        const uint32_t                *pen_bits,
+        const int32_t                 *pen_extra,
+        uint32_t                       n_extra,
+        sc_gpu_topk_row_t             *out_row
+    );
 } sc_spec_backend_t;
 
 typedef struct {
@@ -87,14 +127,6 @@ typedef struct {
     float    evict_miss_penalty;   /* P7-1 EVICT cost-aware draft truncation penalty (<=0 = OFF) */
     uint32_t self_draft_k;         /* P7-2 SpecMoE cache-only greedy self-draft depth (0 = OFF) */
 } sc_spec_config_t;
-
-typedef struct {
-    float   temperature;      /* <= 0.0f: exact greedy argmax; > 0.0f: stochastic rejection sampling */
-    int32_t top_k;            /* <= 0: disabled */
-    float   top_p;            /* <= 0.0f or >= 1.0f: disabled */
-    float   repeat_penalty;   /* <= 1.0f: disabled; > 1.0f scales logits of last 128 tokens */
-    float   presence_penalty; /* <= 0.0f: disabled; > 0.0f subtracts flat bias from last 128 tokens */
-} sc_spec_sample_params_t;
 
 typedef struct {
     sc_draft_source_t draft_source;
