@@ -129,6 +129,7 @@ typedef struct {
     uint64_t bytes_read_nvme;
     uint64_t tier_demotions;
     uint64_t tier_repromotions;
+    uint64_t t1b_demote_suppressed;
 } sc_cache_stats_t;
 
 typedef struct {

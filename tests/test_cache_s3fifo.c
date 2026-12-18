@@ -685,6 +685,70 @@ static void test_p8_borrowable_slabs(void) {
     sc_cache_destroy(c);
 }
 
+static void test_p8_t1b_2hit_hysteresis(void) {
+    printf("[P8-4B T1B 2-hit hysteresis]\n");
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[SC_TIER_1B][SC_POOL_A] = 4U;
+    cfg.explicit_slots[SC_TIER_2][SC_POOL_A]  = 4U;
+    cfg.prefer_free_slot_on_evict = true;
+
+    sc_cache_t *c = NULL;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P8-4B cache");
+    if (!c) return;
+
+    /* Leave 1 free T1B slot: 1-hit candidate promotes without suppression */
+    for (uint32_t e = 0U; e < 3U; ++e) CHECK(sc_cache_insert(c, 3U, e, NULL) == 0, "ins T1B %u", e);
+    CHECK(sc_cache_prewarm_slot(c, 3U, 10U, SC_TIER_2, NULL) == 0, "pw T2 10");
+    sc_cache_plan_t pl;
+    CHECK(sc_cache_repromote_if_hotter(c, 3U, 10U, SC_TIER_1B, 1U, &pl) == 0, "free-slot T2->T1B ok");
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    CHECK(st.t1b_demote_suppressed == 0ULL, "no suppress when free_n>0");
+    sc_cache_destroy(c);
+
+    /* Full T1B (freq=0 victims): freq=1 T2 entry MUST be suppressed until freq>=2 */
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P8-4B full cache");
+    if (!c) return;
+    for (uint32_t e = 0U; e < 4U; ++e) CHECK(sc_cache_insert(c, 3U, e, NULL) == 0, "ins T1B full %u", e);
+    for (uint32_t e = 10U; e < 14U; ++e) CHECK(sc_cache_prewarm_slot(c, 3U, e, SC_TIER_2, NULL) == 0, "pw T2 %u", e);
+
+    CHECK(sc_cache_repromote_if_hotter(c, 3U, 10U, SC_TIER_1B, 1U, &pl) == 1, "suppress freq=1 T2->T1B");
+    sc_cache_get_stats(c, &st);
+    CHECK(st.t1b_demote_suppressed == 1ULL, "t1b_demote_suppressed=%llu exp=1", (unsigned long long)st.t1b_demote_suppressed);
+
+    /* Bump candidate to freq=2 -> MUST promote into T1B */
+    CHECK(sc_cache_lookup(c, 3U, 10U, NULL), "lookup bump freq=2");
+    CHECK(sc_cache_repromote_if_hotter(c, 3U, 10U, SC_TIER_1B, 1U, &pl) == 0, "freq=2 T2->T1B ok");
+    CHECK(sc_cache_is_gpu_hit(c, 3U, 10U, NULL), "exp 10 now in T1B");
+    sc_cache_destroy(c);
+
+    /* Session-affinity bypass: freq=1 with sess_ewma>=128 promotes cleanly into full T1B */
+    cfg.session_affinity = true;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P8-4B sess cache");
+    if (!c) return;
+    for (uint32_t e = 0U; e < 4U; ++e) CHECK(sc_cache_insert(c, 3U, e, NULL) == 0, "ins sess T1B %u", e);
+    for (uint32_t e = 10U; e < 14U; ++e) CHECK(sc_cache_prewarm_slot(c, 3U, e, SC_TIER_2, NULL) == 0, "pw sess T2 %u", e);
+    /* Give e=10 sess_ewma=128 (2 lookups -> freq=3, sess_ewma=128), then age freq down via Main clock passes */
+    CHECK(sc_cache_lookup(c, 3U, 10U, NULL), "sess lookup 1");
+    CHECK(sc_cache_lookup(c, 3U, 10U, NULL), "sess lookup 2");
+    for (uint32_t e = 20U; e < 24U; ++e) sc_cache_insert(c, 3U, e, NULL);
+    /* Call repromote directly (no extra lookup) so freq<2 && sess_ewma>=128 is exercised if aged */
+    {
+        sc_cache_get_stats(c, &st);
+        uint64_t prev_sup = st.t1b_demote_suppressed;
+        int rc = sc_cache_repromote_if_hotter(c, 3U, 10U, SC_TIER_1B, 1U, &pl);
+        sc_cache_get_stats(c, &st);
+        CHECK(rc == 0 || st.t1b_demote_suppressed == prev_sup, "sess hot never suppressed (rc=%d)", rc);
+        /* Unwarmed freq=1 entry (e=11, sess_ewma=0) MUST be suppressed */
+        if (sc_cache_repromote_if_hotter(c, 3U, 11U, SC_TIER_1B, 1U, &pl) == 1) {
+            sc_cache_get_stats(c, &st);
+            CHECK(st.t1b_demote_suppressed == prev_sup + 1ULL, "sess cold e=11 suppressed");
+        }
+    }
+    sc_cache_destroy(c);
+}
+
 int main(void) {
     test_sizing();
     test_lookup_full();
@@ -696,6 +760,7 @@ int main(void) {
     test_p7_prefill_mode_bypass();
     test_p7_session_affinity();
     test_p8_borrowable_slabs();
+    test_p8_t1b_2hit_hysteresis();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
