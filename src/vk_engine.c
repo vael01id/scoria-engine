@@ -4965,7 +4965,7 @@ int sc_engine_create(
         const char *bpw_s  = eng->has_q3s ? "3.50-bpw 3b" : (eng->has_kbvq ? "2.50-bpw 9b VQ" : "2-bit Q2_K");
         fprintf(stderr, "[scoria] %s miss offload ON (full_thresh=%.2f, %s shadow stripes%s)\n",
                 mode_s, eng->cfg.hobbit_full_thresh, bpw_s,
-                eng->pool_b_q3s ? ", pool_b=Q3_S" : "");
+                (eng->cfg.pool_b_q3s && eng->has_q3s) ? ", pool_b=Q3_S" : "");
         if (eng->cfg.prefill_shadow_max_cnt > 0U) {
             fprintf(stderr, "[scoria] prefill shadow P>16 ON (max_cnt=%u, thresh=%.2f)\n",
                     eng->cfg.prefill_shadow_max_cnt, eng->cfg.prefill_shadow_thresh);
@@ -8404,14 +8404,20 @@ static int forward_prefill_chunk_gpu(
             comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         }
 
-        /* Wave T2: batch Tier-2 hits into staging slots 24..35 (disjoint from Bank 0 slots 0..15!) */
-        for (uint32_t off = 0U; off < n_hit_t2; off += 12U) {
+        /* Wave T2 (P7-7a): ping-pong double-buffered Tier-2 hits into staging slots 16..25 / 26..35 (disjoint from Bank 0 slots 0..15!) */
+        uint64_t t2_bank_val[2] = { 0ULL, 0ULL };
+        uint32_t t2_b = 0U;
+        for (uint32_t off = 0U; off < n_hit_t2; off += 10U) {
             uint32_t cnt = n_hit_t2 - off;
-            if (cnt > 12U) cnt = 12U;
-            if (off > 0U && comp_tail != 0ULL) { comp_wait(eng, comp_tail); comp_tail = 0ULL; }
+            if (cnt > 10U) cnt = 10U;
+            uint32_t base_s = 16U + t2_b * 10U;
+            if (t2_bank_val[t2_b] != 0ULL) {
+                comp_wait(eng, t2_bank_val[t2_b]);
+                t2_bank_val[t2_b] = 0ULL;
+            }
             for (uint32_t k = 0U; k < cnt; ++k) {
                 const sc_pf_exp_t *e = &exps[hit_t2_u[off + k]];
-                uint32_t s = 24U + k;
+                uint32_t s = base_s + k;
                 if (e->cslot.host_ptr) {
                     uint32_t cb = e->is_q2k ? (e->loc[0].logical_len + e->loc[1].logical_len + e->loc[2].logical_len)
                                             : eng->pool_slot_bytes[e->cslot.pool];
@@ -8427,7 +8433,7 @@ static int forward_prefill_chunk_gpu(
                 for (uint32_t k = 0U; k < cnt; ++k) {
                     const sc_pf_exp_t *e = &exps[hit_t2_u[off + k]];
                     if ((e->is_q2k ? 1 : 0) != q2p) continue;
-                    VkDeviceAddress g_b = staging_slot_bda(eng, 24U + k);
+                    VkDeviceAddress g_b = staging_slot_bda(eng, base_s + k);
                     VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
                     VkDeviceAddress d_b = u_b + e->loc[SC_EXP_UP].logical_len;
                     build_pf_exp_descs_split(eng, e, g_b, u_b, d_b, descs_base, &desc_used, gdescs_base, &gdesc_used);
@@ -8435,12 +8441,14 @@ static int forward_prefill_chunk_gpu(
                 t2_cnt[q2p]  = desc_used  - t2_off[q2p];
                 gt2_cnt[q2p] = gdesc_used - gt2_off[q2p];
             }
-            if (comp_tail != 0ULL) { comp_wait(eng, comp_tail); comp_tail = 0ULL; }
             cmd = comp_begin(eng);
             cmd_barrier_host_to_gpu(cmd);
+            if (comp_tail != 0ULL) sc_vk_cmd_barrier_compute(cmd);
             dispatch_pf_descs_classes(eng, cmd, exp_class, descs_base, descs_bda0, t2_off, t2_cnt,
                                       gdescs_base, gdescs_bda0, gt2_off, gt2_cnt);
             comp_tail = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+            t2_bank_val[t2_b] = comp_tail;
+            t2_b ^= 1U;
         }
 
         /* Wait Wave A / T2 before unpinning hits_gpu so Wave B cache promotions have 0 pinned blockers */
