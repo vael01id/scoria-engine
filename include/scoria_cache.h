@@ -178,6 +178,9 @@ int  sc_cache_attach_slab(sc_cache_t *cache, sc_tier_t tier, sc_pool_id_t pool, 
 /* O(1) lookup via lookup[41][256]. Updates freq = min(freq+1, 3) and tier hit counters. */
 bool sc_cache_lookup(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_cache_slot_t *out_slot);
 
+/* Read-only GPU residency check (Tier 1A or 1B) without mutating stats or eviction state. */
+bool sc_cache_is_gpu_hit(const sc_cache_t *cache, uint32_t layer, uint32_t expert_id, sc_cache_slot_t *out_slot);
+
 /*
  * Insert an NVMe-missed expert via S3-FIFO (Small/Main/Ghost) and 3-tier placement.
  * Populates out_plan with any Tier-1A->1B->2 demotion transfers and final target_slot.

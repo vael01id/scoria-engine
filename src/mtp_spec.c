@@ -150,6 +150,8 @@ struct sc_spec_ctx {
     uint64_t tr_accepted;
     uint64_t asd_accepted;
     uint64_t evict_truncated;
+    uint64_t self_drafted;
+    uint64_t self_accepted;
 };
 
 /* ---- Deterministic xorshift64* PRNG ---- */
@@ -1194,7 +1196,7 @@ int sc_spec_create(
             return -2;
         }
     }
-    if (ctx->cfg.max_draft_k > 0U || ctx->cfg.enable_prompt_lookup) {
+    if (ctx->cfg.max_draft_k > 0U || ctx->cfg.enable_prompt_lookup || ctx->cfg.self_draft_k > 0U) {
         ctx->tok_recycle = (sc_tok_recycle_t *)calloc(1U, sizeof(sc_tok_recycle_t));
         if (!ctx->tok_recycle) {
             sc_spec_free(ctx);
@@ -1239,6 +1241,8 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->tr_accepted     = 0ULL;
     ctx->asd_accepted    = 0ULL;
     ctx->evict_truncated = 0ULL;
+    ctx->self_drafted    = 0ULL;
+    ctx->self_accepted   = 0ULL;
     ctx->ema_accept      = 0.6f;
     ctx->pld_ema        = 0.7f;
     ctx->pld_cooldown   = 0U;
@@ -1312,6 +1316,8 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
     out_stats->tr_accepted     = ctx->tr_accepted;
     out_stats->asd_accepted    = ctx->asd_accepted;
     out_stats->evict_truncated = ctx->evict_truncated;
+    out_stats->self_drafted    = ctx->self_drafted;
+    out_stats->self_accepted   = ctx->self_accepted;
     out_stats->current_k       = ctx->cur_k;
     out_stats->ema_accept_rate = ctx->ema_accept;
     out_stats->mtp_accept_rate = ctx->mtp_drafted
@@ -1320,6 +1326,8 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
         ? (double)ctx->pld_accepted / (double)ctx->pld_drafted : 0.0;
     out_stats->tr_accept_rate = ctx->tr_drafted
         ? (double)ctx->tr_accepted / (double)ctx->tr_drafted : 0.0;
+    out_stats->self_accept_rate = ctx->self_drafted
+        ? (double)ctx->self_accepted / (double)ctx->self_drafted : 0.0;
     out_stats->overall_accept_rate = ctx->total_drafted
         ? (double)ctx->total_accepted / (double)ctx->total_drafted : 0.0;
     out_stats->avg_tokens_per_step = ctx->total_steps
@@ -1521,13 +1529,15 @@ int sc_spec_step(
                               ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
                               : (ctx->be.mtp_step != NULL)) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
-    const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_mtp;
+    const bool has_self_draft = greedy && !has_penalty && (ctx->cfg.self_draft_k > 0U) &&
+                                (ctx->be.self_draft_cache_only != NULL);
+    const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_mtp || has_self_draft;
     if (may_draft && ctx->be.state_capture) {
         int crc = ctx->be.state_capture(ctx->be.ctx, ctx->be.snap);
         if (crc != 0) return crc;
     }
 
-    uint8_t draft_kind[SC_SPEC_MAX_K]; /* 0 = MTP, 1 = PLD, 2 = TR */
+    uint8_t draft_kind[SC_SPEC_MAX_K]; /* 0 = MTP, 1 = PLD, 2 = TR, 3 = SELF_CACHE */
     float   draft_conf[SC_SPEC_MAX_K];
     memset(draft_kind, 0, sizeof(draft_kind));
     memset(draft_conf, 0, sizeof(draft_conf));
@@ -1662,6 +1672,25 @@ int sc_spec_step(
             draft_conf[k_drafted + j] = (j == 0U) ? 0.70f : 0.55f;
         }
         k_drafted += k_ext;
+    }
+
+    /* 2b2. P7-2 Cache-Only Self-Assisted Drafting (SpecMoE, greedy & lossless only) */
+    if (has_self_draft && k_drafted < ctx->cfg.self_draft_k && k_drafted < SC_SPEC_MAX_K) {
+        uint32_t want_k = ctx->cfg.self_draft_k - k_drafted;
+        if (k_drafted + want_k > SC_SPEC_MAX_K) want_k = SC_SPEC_MAX_K - k_drafted;
+        int32_t sd_ids[SC_SPEC_MAX_K];
+        float   sd_confs[SC_SPEC_MAX_K];
+        int sd_n = ctx->be.self_draft_cache_only(ctx->be.ctx, batch[k_drafted], want_k,
+                                                 ctx->cfg.evict_miss_penalty, sd_ids, sd_confs);
+        if (sd_n > 0) {
+            if (k_drafted == 0U) draft_source = SC_DRAFT_SELF_CACHE;
+            for (int j = 0; j < sd_n && k_drafted < SC_SPEC_MAX_K; ++j) {
+                batch[1U + k_drafted]  = sd_ids[j];
+                draft_kind[k_drafted]  = 3U;
+                draft_conf[k_drafted]  = sd_confs[j];
+                k_drafted++;
+            }
+        }
     }
 
     /* 2c. P7-1 EVICT cost-aware multi-step draft truncation before forward_batch */
@@ -1955,7 +1984,7 @@ verify_done:
     ctx->total_emitted  += (uint64_t)n_emitted;
     ctx->total_drafted  += (uint64_t)k_drafted;
     ctx->total_accepted += (uint64_t)accepted;
-    uint32_t k_mtp = 0U, acc_pld = 0U, acc_mtp = 0U, k_tr = 0U, acc_tr = 0U;
+    uint32_t k_mtp = 0U, acc_pld = 0U, acc_mtp = 0U, k_tr = 0U, acc_tr = 0U, k_self = 0U, acc_self = 0U;
     for (uint32_t j = 0U; j < k_drafted; ++j) {
         bool acc = (j < accepted);
         if (draft_kind[j] == 1U) {
@@ -1963,17 +1992,22 @@ verify_done:
         } else if (draft_kind[j] == 2U) {
             k_tr++;
             if (acc) acc_tr++;
+        } else if (draft_kind[j] == 3U) {
+            k_self++;
+            if (acc) acc_self++;
         } else {
             k_mtp++;
             if (acc) acc_mtp++;
         }
     }
-    ctx->pld_drafted  += (uint64_t)k_pld;
-    ctx->pld_accepted += (uint64_t)acc_pld;
-    ctx->mtp_drafted  += (uint64_t)k_mtp;
-    ctx->mtp_accepted += (uint64_t)acc_mtp;
-    ctx->tr_drafted   += (uint64_t)k_tr;
-    ctx->tr_accepted  += (uint64_t)acc_tr;
+    ctx->pld_drafted   += (uint64_t)k_pld;
+    ctx->pld_accepted  += (uint64_t)acc_pld;
+    ctx->mtp_drafted   += (uint64_t)k_mtp;
+    ctx->mtp_accepted  += (uint64_t)acc_mtp;
+    ctx->tr_drafted    += (uint64_t)k_tr;
+    ctx->tr_accepted   += (uint64_t)acc_tr;
+    ctx->self_drafted  += (uint64_t)k_self;
+    ctx->self_accepted += (uint64_t)acc_self;
 
     if (has_mtp && k_pld > 0U) {
         const float prate = (float)acc_pld / (float)k_pld;

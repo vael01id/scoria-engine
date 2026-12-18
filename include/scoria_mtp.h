@@ -10,10 +10,11 @@
 #define SC_SPEC_NEED_REPLAY     1   /* state_truncate return: restore snap + replay accepted tokens */
 
 typedef enum {
-    SC_DRAFT_NONE = 0,
-    SC_DRAFT_MTP  = 1,
-    SC_DRAFT_PLD  = 2,
-    SC_DRAFT_TR   = 3
+    SC_DRAFT_NONE       = 0,
+    SC_DRAFT_MTP        = 1,
+    SC_DRAFT_PLD        = 2,
+    SC_DRAFT_TR         = 3,
+    SC_DRAFT_SELF_CACHE = 4
 } sc_draft_source_t;
 
 /* Backend-agnostic vtable implemented by cpu_ref or vk_engine. */
@@ -68,6 +69,7 @@ typedef struct sc_spec_backend {
     int (*forward_batch_greedy_top3)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_top3_ids, float *out_regrets);
     int (*mtp_step_greedy_top3)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t out_top3_ids[3]);
     int (*mtp_step_greedy_top3_margin)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t out_top3_ids[3], float *out_margin);
+    int (*self_draft_cache_only)(void *ctx, int32_t seed_tok, uint32_t k_steps, float evict_penalty, int32_t *out_ids, float *out_confs);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -83,6 +85,7 @@ typedef struct {
     int32_t  asd_protected[2];     /* tokens that ASD must never relax (e.g. EOS, <|im_end|>) */
     uint64_t rng_seed;             /* deterministic PRNG seed for stochastic sampling (0 -> default) */
     float    evict_miss_penalty;   /* P7-1 EVICT cost-aware draft truncation penalty (<=0 = OFF) */
+    uint32_t self_draft_k;         /* P7-2 SpecMoE cache-only greedy self-draft depth (0 = OFF) */
 } sc_spec_config_t;
 
 typedef struct {
@@ -114,11 +117,14 @@ typedef struct {
     uint64_t tr_accepted;
     uint64_t asd_accepted;
     uint64_t evict_truncated;
+    uint64_t self_drafted;
+    uint64_t self_accepted;
     uint32_t current_k;
     float    ema_accept_rate;
     double   mtp_accept_rate;
     double   pld_accept_rate;
     double   tr_accept_rate;
+    double   self_accept_rate;
     double   overall_accept_rate;
     double   avg_tokens_per_step;
 } sc_spec_stats_t;

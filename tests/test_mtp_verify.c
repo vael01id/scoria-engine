@@ -1815,6 +1815,97 @@ static void test_p7_1_evict_truncation(void) {
     printf("PASS: P7-1 EVICT cost-aware draft truncation (high-margin K=3, low-margin K=1, lossless)\n");
 }
 
+static int self_mock_fb_greedy(void *c, const int32_t *tokens, uint32_t n, int32_t *out_ids) {
+    evict_mock_t *em = (evict_mock_t *)c;
+    for (uint32_t i = 0U; i < n; ++i) out_ids[i] = (tokens[i] + 1) & 15;
+    em->pos += n;
+    return 0;
+}
+
+static int self_mock_rollout(
+    void    *c,
+    int32_t  seed_tok,
+    uint32_t k_steps,
+    float    evict_penalty,
+    int32_t *out_ids,
+    float   *out_confs
+) {
+    (void)c; (void)evict_penalty;
+    int32_t cur = seed_tok;
+    for (uint32_t j = 0U; j < k_steps; ++j) {
+        cur = (cur + 1) & 15;
+        out_ids[j]   = cur;
+        out_confs[j] = 0.90f;
+    }
+    return (int)k_steps;
+}
+
+static void test_p7_2_self_cache_draft(void) {
+    evict_mock_t em = { 0U, 0U, 4.0f };
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.ctx = &em; be.vocab_size = 16U; be.h_dim = 0U;
+    be.forward_batch = evict_mock_fb;
+    be.forward_batch_greedy = self_mock_fb_greedy;
+    be.mtp_step_greedy_top3_margin = evict_mock_mtp_top3_margin;
+    be.self_draft_cache_only = self_mock_rollout;
+    be.state_truncate = evict_mock_trunc;
+
+    sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+    int32_t out[1U + SC_SPEC_MAX_K];
+    sc_spec_step_info_t info;
+
+    /* 1. Fallback when MTP=0 (pure self-cache drafting K=2) */
+    sc_spec_config_t cfg_fb = sc_spec_default_config();
+    cfg_fb.max_draft_k = 0U; cfg_fb.enable_prompt_lookup = false; cfg_fb.self_draft_k = 2U;
+    sc_spec_ctx_t *s_fb = NULL;
+    CHECK(sc_spec_create(&s_fb, &be, &cfg_fb) == 0, "p7-2 fb create");
+    CHECK(sc_spec_reset(s_fb, NULL, 0U, 0U, NULL) == 0, "p7-2 fb reset");
+    int n_fb = sc_spec_step(s_fb, 0, &sp, out, &info);
+    sc_spec_stats_t st;
+    sc_spec_get_stats(s_fb, &st);
+    CHECK(n_fb == 3 && info.draft_source == SC_DRAFT_SELF_CACHE && st.self_drafted == 2ULL && st.self_accepted == 2ULL,
+          "p7-2 fallback expected SC_DRAFT_SELF_CACHE 2/2 (n=%d src=%d sd=%llu/%llu)",
+          n_fb, (int)info.draft_source, (unsigned long long)st.self_accepted, (unsigned long long)st.self_drafted);
+
+    /* 2. Extension after MTP=1 up to self_draft_k=3 + bit-exact lossless check vs K=0 */
+    evict_mock_t em_k0 = { 0U, 0U, 4.0f }, em_ext = { 0U, 0U, 4.0f };
+    sc_spec_backend_t be0 = be, be1 = be;
+    be0.ctx = &em_k0; be1.ctx = &em_ext;
+    sc_spec_config_t cfg_k0 = sc_spec_default_config();
+    cfg_k0.max_draft_k = 0U; cfg_k0.enable_prompt_lookup = false; cfg_k0.self_draft_k = 0U;
+    sc_spec_config_t cfg_ext = cfg_k0;
+    cfg_ext.max_draft_k = 1U; cfg_ext.adaptive_k = false; cfg_ext.self_draft_k = 3U;
+
+    sc_spec_ctx_t *s0 = NULL, *s1 = NULL;
+    CHECK(sc_spec_create(&s0, &be0, &cfg_k0) == 0 && sc_spec_create(&s1, &be1, &cfg_ext) == 0, "p7-2 ext create");
+    CHECK(sc_spec_reset(s0, NULL, 0U, 0U, NULL) == 0 && sc_spec_reset(s1, NULL, 0U, 0U, NULL) == 0, "p7-2 ext reset");
+    int32_t seq0[12], seq1[12];
+    uint32_t c0 = 0U, c1 = 0U;
+    int32_t cur0 = 0, cur1 = 0;
+    while (c0 < 12U) {
+        int n = sc_spec_step(s0, cur0, &sp, out, NULL);
+        for (int i = 0; i < n && c0 < 12U; ++i) seq0[c0++] = out[i];
+        cur0 = out[n - 1];
+    }
+    while (c1 < 12U) {
+        int n = sc_spec_step(s1, cur1, &sp, out, NULL);
+        for (int i = 0; i < n && c1 < 12U; ++i) seq1[c1++] = out[i];
+        cur1 = out[n - 1];
+    }
+    sc_spec_get_stats(s1, &st);
+    CHECK(st.mtp_drafted > 0ULL && st.self_drafted > 0ULL && st.self_accepted == st.self_drafted,
+          "p7-2 extension expected mtp+self (mtp=%llu self=%llu/%llu)",
+          (unsigned long long)st.mtp_drafted, (unsigned long long)st.self_accepted, (unsigned long long)st.self_drafted);
+    for (uint32_t i = 0U; i < 12U; ++i) {
+        CHECK(seq0[i] == seq1[i], "p7-2 lossless mismatch at %u: %d vs %d", i, seq0[i], seq1[i]);
+    }
+    sc_spec_free(s0);
+    sc_spec_free(s1);
+    sc_spec_free(s_fb);
+    printf("PASS: P7-2 Cache-Only Self-Assisted Drafting SpecMoE (fallback, extension, lossless)\n");
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -1826,6 +1917,7 @@ int main(void) {
     test_p4_4_asd_and_suffix_tree();
     test_p6_5_token_recycling();
     test_p7_1_evict_truncation();
+    test_p7_2_self_cache_draft();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

@@ -214,6 +214,16 @@ int sc_engine_mtp_step_greedy_top3_margin(
     float       *out_margin
 );
 
+/* P7-2 SpecMoE: cache-only (0 NVMe I/O) greedy self-assisted draft rollout with O(1) rollback. */
+int sc_engine_self_draft_cache_only(
+    sc_engine_t *eng,
+    int32_t      seed_tok,
+    uint32_t     k_steps,
+    float        evict_penalty,
+    int32_t     *out_draft_ids,
+    float       *out_draft_confs
+);
+
 /* State snapshot & rollback (DeltaNet 60 MiB + Conv1D 3.2 MiB + PLE hist + KV/indexer pos) */
 sc_engine_state_snap_t *sc_engine_state_snap_create(const sc_engine_t *eng);
 int                     sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap);

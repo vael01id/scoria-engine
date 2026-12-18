@@ -542,6 +542,16 @@ bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_sl
     return true;
 }
 
+bool sc_cache_is_gpu_hit(const sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_slot_t *out) {
+    if (!c || !key_ok(layer, expert)) return false;
+    int32_t ei = c->lookup[layer][expert];
+    if (ei < 0) return false;
+    const ent_t *e = &c->ents[ei];
+    if (e->tier != SC_TIER_1A && e->tier != SC_TIER_1B) return false;
+    if (out) *out = slot_desc(c, e->tier, sc_cache_pool_for_layer(layer), e->slot, e);
+    return true;
+}
+
 int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_plan_t *pl) {
     sc_cache_plan_t local;
     if (!pl) pl = &local;

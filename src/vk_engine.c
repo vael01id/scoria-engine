@@ -857,6 +857,7 @@ struct sc_engine {
     sc_markov_pf_t     pf_inflight[SC_PF_MAX_SLOTS];
     uint32_t           pf_count;
     bool               markov_active;
+    bool               draft_cache_only; /* P7-2: cache-only self-draft mode (0 NVMe I/O, no cache mutation) */
     bool               ple_inflight;
     bool               ple_completed;
     uint64_t           ple_io_tag;
@@ -5876,9 +5877,10 @@ static int run_gpu_layer(
     }
 
     /* ---- Phase A: [PLE] + HC Attn Mix + (DeltaNet OR QSA w/ GPU KV Store) + HC Combine + HC FFN Mix + MoE Router ---- */
-    const bool use_la = eng->markov_active && eng->cfg.lookahead_router && (il + 1U < eng->n_trunk);
+    const bool draft_co = eng->draft_cache_only;
+    const bool use_la = !draft_co && eng->markov_active && eng->cfg.lookahead_router && (il + 1U < eng->n_trunk);
     const bool use_cbs = eng->has_phase_a_cbs && (il < SC_N_LAYERS) && (M >= 1U && M <= SC_MAX_BATCH_GPU);
-    const bool use_gpu_sched = use_cbs && (eng->cfg.prune_miss_thresh == 0.0f) &&
+    const bool use_gpu_sched = !draft_co && use_cbs && (eng->cfg.prune_miss_thresh == 0.0f) &&
                                (hp->n_experts_used <= 16U) && (layer_n_experts(eng, il) <= SC_N_EXPERTS) &&
                                (eng->pending_xfer_wait == 0ULL);
     const bool use_post_cb   = use_gpu_sched;
@@ -6404,7 +6406,7 @@ static int run_gpu_layer(
     }
 
     /* Update multi-rank Markov transition table from previous layer -> ALL top_k experts of this layer */
-    if (eng->markov && io_prev_top0_exp && *io_prev_top0_exp < SC_N_EXPERTS && il > 0U && il < eng->n_trunk) {
+    if (!draft_co && eng->markov && io_prev_top0_exp && *io_prev_top0_exp < SC_N_EXPERTS && il > 0U && il < eng->n_trunk) {
         markov_observe(eng, il - 1U, *io_prev_top0_exp);
         for (uint32_t k = 0; k < top_k; ++k) {
             markov_update(eng, il - 1U, *io_prev_top0_exp, top_ids[0][k]);
@@ -6413,13 +6415,14 @@ static int run_gpu_layer(
     if (io_prev_top0_exp) *io_prev_top0_exp = top_ids[0][0];
 
     /* P5-2 / P6-4 Opt-in ACE Token-Adaptive Expert Skipping + Phase 6 Cache-Aware Tail Pruning */
-    if ((eng->cfg.ace_thresh > 0.0f && il < eng->n_trunk) ||
-        (eng->cfg.mtp_ace_thresh > 0.0f && il >= eng->n_trunk && il == hp->n_layers - 1U)) {
+    if (!draft_co &&
+        ((eng->cfg.ace_thresh > 0.0f && il < eng->n_trunk) ||
+         (eng->cfg.mtp_ace_thresh > 0.0f && il >= eng->n_trunk && il == hp->n_layers - 1U))) {
         for (uint32_t m = 0; m < M; ++m) {
             apply_ace_skip_token(eng, il, top_k, top_ids[m], top_w[m]);
         }
     }
-    if (eng->cfg.prune_miss_thresh > 0.0f && top_k >= 8U) {
+    if (!draft_co && eng->cfg.prune_miss_thresh > 0.0f && top_k >= 8U) {
         for (uint32_t m = 0; m < M; ++m) {
             bool pruned_any = false;
             for (uint32_t k = top_k - 2U; k < top_k; ++k) {
@@ -6437,6 +6440,23 @@ static int run_gpu_layer(
                     float inv = 1.0f / wsum;
                     for (uint32_t k = 0; k < top_k; ++k) top_w[m][k] *= inv;
                 }
+            }
+        }
+    }
+    if (draft_co) {
+        for (uint32_t m = 0U; m < M; ++m) {
+            float wsum = 0.0f;
+            for (uint32_t k = 0U; k < top_k; ++k) {
+                uint32_t eid = top_ids[m][k];
+                if (top_w[m][k] > 0.0f && sc_cache_is_gpu_hit(eng->cache, cl, eid, NULL)) {
+                    wsum += top_w[m][k];
+                } else {
+                    top_w[m][k] = 0.0f;
+                }
+            }
+            if (wsum > 0.0f) {
+                float inv = 1.0f / wsum;
+                for (uint32_t k = 0U; k < top_k; ++k) top_w[m][k] *= inv;
             }
         }
     }
@@ -6491,6 +6511,18 @@ static int run_gpu_layer(
         sc_active_exp_t *a = &act[u];
         for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
             a->loc[p] = eng->gguf->expert_loc[il][a->eid][p];
+        }
+        if (draft_co) {
+            if (!sc_cache_is_gpu_hit(eng->cache, cl, a->eid, &a->cslot)) continue;
+            if (is_mtp_q4k) {
+                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = 589824U;
+            } else if (eng->in_cache_q2k[cl][a->eid] != 0U) {
+                a->is_q2k = true;
+                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = shadow_proj_len(eng, &a->loc[p]);
+            }
+            sc_cache_pin(eng->cache, cl, a->eid);
+            a->is_hit_gpu = true;
+            continue;
         }
         eng->total_expert_lookups++;
         eng->exp_freq[cl][a->eid] += a->n_toks;
@@ -6590,7 +6622,7 @@ static int run_gpu_layer(
     }
 
     /* Submit high-confidence L+1 Residual-Lookahead (+ Markov fallback) prefetches early when current layer QD is low */
-    const bool do_markov_pf = eng->markov_active && (il + 1U < eng->n_trunk);
+    const bool do_markov_pf = !draft_co && eng->markov_active && (il + 1U < eng->n_trunk);
     bool pf_early_done = false;
     const uint32_t early_qd_cap = use_async_la ? 1U : 2U;
     if (do_markov_pf && n_miss_io <= early_qd_cap) {
@@ -6829,7 +6861,7 @@ static int run_gpu_layer(
     };
     sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pmr, (D + 127U) / 128U, M, 1U);
     cmd_ts_mark(eng, cmd, 1U);
-    const bool did_reap_barrier = (eng->reap && il < eng->n_trunk);
+    const bool did_reap_barrier = (!draft_co && eng->reap && il < eng->n_trunk);
     if (did_reap_barrier) {
         pc_moe_reduce_t pm_reap = {
             .exp_bda   = eng->bda_moe_exp,
@@ -6845,59 +6877,61 @@ static int run_gpu_layer(
     eng->open_moe_ts_pairs   = moe_ts_pairs;
     eng->open_has_ind_ts     = gpu_wave_a_done;
     eng->open_ind_ts_q0      = q_ind;
-    markov_drain_layer(eng, il, (il + 1U == eng->n_trunk));
+    if (!draft_co) markov_drain_layer(eng, il, (il + 1U == eng->n_trunk));
 
     /* ---- Phase C: Plan S3-FIFO Promotions WHILE Hits Still Pinned (Zero Eviction of Active Slots!), Then Unpin ---- */
     uint32_t n_t1b_promos = 0U, n_t2_promos = 0U;
-    for (uint32_t u = 0; u < n_act; ++u) {
-        const sc_active_exp_t *a = &act[u];
-        if (a->is_miss_io) {
-            if (early_misses_done) continue;
-            if (save_ckpts && a->rw[0] == 0.0f && a->rw[1] == 0.0f) continue;
-            append_miss_promo(eng, cl, a, is_mtp_q4k, promos, &n_promos);
-        } else if (a->is_hit_gpu && a->cslot.tier == SC_TIER_1B && a->cslot.freq >= 3U &&
-                   eng->exp_freq[cl][a->eid] >= 4U && n_t1b_promos < 1U) {
-            /* GPU-only T1B <-> T1A swap with hysteresis: only evict colder T1A victim (freq <= 1) */
-            sc_pool_id_t pool = sc_cache_pool_for_layer(cl);
-            if (pool != SC_POOL_C) {
-                uint32_t s = alloc_staging_slot(eng, st_used);
-                if (s != UINT32_MAX) {
-                    sc_pending_promo_t *pr = &promos[n_promos];
-                    memset(pr, 0, sizeof(*pr));
-                    if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1A, 1U, &pr->plan) == 0 &&
-                        pr->plan.n_xfers > 0U) {
-                        sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
-                        st_used[s]             = true;
-                        pr->st_slot            = s;
-                        pr->is_repromote       = true;
-                        pr->stage_src_from_t1b = true;
-                        pr->cache_layer        = cl;
-                        pr->eid                = a->eid;
-                        n_promos++;
-                        n_t1b_promos++;
+    if (!draft_co) {
+        for (uint32_t u = 0; u < n_act; ++u) {
+            const sc_active_exp_t *a = &act[u];
+            if (a->is_miss_io) {
+                if (early_misses_done) continue;
+                if (save_ckpts && a->rw[0] == 0.0f && a->rw[1] == 0.0f) continue;
+                append_miss_promo(eng, cl, a, is_mtp_q4k, promos, &n_promos);
+            } else if (a->is_hit_gpu && a->cslot.tier == SC_TIER_1B && a->cslot.freq >= 3U &&
+                       eng->exp_freq[cl][a->eid] >= 4U && n_t1b_promos < 1U) {
+                /* GPU-only T1B <-> T1A swap with hysteresis: only evict colder T1A victim (freq <= 1) */
+                sc_pool_id_t pool = sc_cache_pool_for_layer(cl);
+                if (pool != SC_POOL_C) {
+                    uint32_t s = alloc_staging_slot(eng, st_used);
+                    if (s != UINT32_MAX) {
+                        sc_pending_promo_t *pr = &promos[n_promos];
+                        memset(pr, 0, sizeof(*pr));
+                        if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1A, 1U, &pr->plan) == 0 &&
+                            pr->plan.n_xfers > 0U) {
+                            sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
+                            st_used[s]             = true;
+                            pr->st_slot            = s;
+                            pr->is_repromote       = true;
+                            pr->stage_src_from_t1b = true;
+                            pr->cache_layer        = cl;
+                            pr->eid                = a->eid;
+                            n_promos++;
+                            n_t1b_promos++;
+                        }
                     }
                 }
-            }
-        } else if (a->is_hit_t2 && a->cslot.freq >= 3U &&
-                   eng->exp_freq[cl][a->eid] >= 4U && n_t2_promos < 1U) {
-            /* Promote repeat-hot T2 experts into T1B first with hysteresis (avoids T1A<->T1B<->T2 cascade) */
-            uint8_t mv = (eng->exp_freq[cl][a->eid] >= 6U) ? 1U : 0U;
-            sc_pending_promo_t *pr = &promos[n_promos];
-            memset(pr, 0, sizeof(*pr));
-            if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1B, mv, &pr->plan) == 0 &&
-                pr->plan.n_xfers > 0U) {
-                sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
-                pr->st_slot      = a->st_slot;
-                pr->is_repromote = true;
-                pr->cache_layer  = cl;
-                pr->eid          = a->eid;
-                n_promos++;
-                n_t2_promos++;
+            } else if (a->is_hit_t2 && a->cslot.freq >= 3U &&
+                       eng->exp_freq[cl][a->eid] >= 4U && n_t2_promos < 1U) {
+                /* Promote repeat-hot T2 experts into T1B first with hysteresis (avoids T1A<->T1B<->T2 cascade) */
+                uint8_t mv = (eng->exp_freq[cl][a->eid] >= 6U) ? 1U : 0U;
+                sc_pending_promo_t *pr = &promos[n_promos];
+                memset(pr, 0, sizeof(*pr));
+                if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1B, mv, &pr->plan) == 0 &&
+                    pr->plan.n_xfers > 0U) {
+                    sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
+                    pr->st_slot      = a->st_slot;
+                    pr->is_repromote = true;
+                    pr->cache_layer  = cl;
+                    pr->eid          = a->eid;
+                    n_promos++;
+                    n_t2_promos++;
+                }
             }
         }
     }
     for (uint32_t u = 0; u < n_act; ++u) {
-        if (eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE && il < eng->n_trunk) {
+        if (!draft_co && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE && il < eng->n_trunk) {
             float max_rw = 0.0f;
             for (uint32_t m = 0U; m < M; ++m) {
                 if (act[u].rw[m] > max_rw) max_rw = act[u].rw[m];
@@ -6953,8 +6987,8 @@ static int forward_chunk_gpu(
     const uint32_t hc      = hp->hc_count;
     const uint32_t hc_dim  = hc * D;
     const uint32_t pos0    = eng->pos;
-    eng->exp_freq_tokens  += M;
-    if (eng->cache && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE) {
+    eng->exp_freq_tokens  += eng->draft_cache_only ? 0ULL : M;
+    if (!eng->draft_cache_only && eng->cache && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE) {
         sc_cache_tick(eng->cache);
     }
 
@@ -7070,15 +7104,29 @@ static int forward_chunk_gpu(
             int32_t d_ids[4] = { -1, -1, -1, -1 };
             const bool want_reg = (out_regrets != NULL) && (out_argmax_ids != NULL) &&
                                   prep_asd_regret_inputs(eng, tokens, lm_M, d_ids);
+            const bool want_margin = eng->draft_cache_only && (out_argmax_ids != NULL) && (out_logits == NULL) && !want_reg;
+            if (want_margin) {
+                eng->rb_argmax_vals[0]                    = 0.0f;
+                eng->rb_argmax_vals[SC_SPEC_MAX_VERIFY_M] = 0.0f;
+            }
             if (out_argmax_ids != NULL && out_logits == NULL &&
                 lm_head_supports_fused_argmax(eng->output_weight.type) && lm_M <= SC_MAX_BATCH_GPU) {
-                cmd_lm_head_argmax_q4k_ex(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
-                                          lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg);
+                if (want_margin) {
+                    cmd_lm_head_argmax_q4k_margin(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
+                                                  lm_M, hp->vocab_size, 0U, 0U);
+                } else {
+                    cmd_lm_head_argmax_q4k_ex(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
+                                              lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg);
+                }
             } else {
                 cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->rb_logits_bda, lm_M, 0U, 1.0f);
                 if (out_argmax_ids != NULL) {
-                    cmd_argmax_logits_bda_ex(eng, cmd, eng->rb_logits_bda, lm_M, hp->vocab_size,
-                                             hp->vocab_size, 0U, 0U, want_reg);
+                    if (want_margin) {
+                        cmd_argmax_logits_margin(eng, cmd, lm_M, hp->vocab_size, hp->vocab_size, 0U, 0U);
+                    } else {
+                        cmd_argmax_logits_bda_ex(eng, cmd, eng->rb_logits_bda, lm_M, hp->vocab_size,
+                                                 hp->vocab_size, 0U, 0U, want_reg);
+                    }
                 }
             }
         }
@@ -8920,6 +8968,80 @@ int sc_engine_mtp_step_greedy_top3(
     int32_t      out_top3_ids[3]
 ) {
     return sc_engine_mtp_step_greedy_top3_margin(eng, token, step_idx, h_select_idx, out_top3_ids, NULL);
+}
+
+int sc_engine_self_draft_cache_only(
+    sc_engine_t *eng,
+    int32_t      seed_tok,
+    uint32_t     k_steps,
+    float        evict_penalty,
+    int32_t     *out_draft_ids,
+    float       *out_draft_confs
+) {
+    if (!eng || !out_draft_ids || k_steps == 0U) return -1;
+    if (eng->ckpt_cap < 1U || eng->ckpt_slab.buffer == VK_NULL_HANDLE) return 0;
+    if (eng->pos + k_steps >= eng->max_ctx) return 0;
+
+    double t0 = now_ms(eng);
+    flush_open_cmd(eng);
+    promo_pool_wait_all(&eng->promo_pool);
+    comp_wait(eng, eng->comp_val);
+    xfer_wait(eng, eng->xfer_val);
+
+    if (eng->live_state_slot == 0U && !ensure_live_in_state_slab(eng)) return -2;
+    uint64_t src_off = 0ULL, dst_off = 0ULL;
+    VkBuffer src_buf = state_slot_buf(eng, eng->live_state_slot, &src_off, NULL);
+    VkBuffer dst_buf = state_slot_buf(eng, 0U, &dst_off, NULL);
+    if (!copy_buf_on_compute(eng, src_buf, src_off, dst_buf, dst_off, eng->state_slab.size)) {
+        return -2;
+    }
+
+    const uint32_t pre_pos      = eng->pos;
+    const uint32_t pre_kv_len   = eng->kv_len;
+    const uint32_t pre_mtp_pos  = eng->mtp_pos;
+    const int32_t  pre_ple0     = eng->ple_prev_tok[0];
+    const int32_t  pre_ple1     = eng->ple_prev_tok[1];
+    const bool     pre_in_mtp   = eng->in_mtp_draft;
+    const uint32_t pre_mtp_base = eng->mtp_draft_base;
+
+    eng->ckpt_count          = 1U;
+    eng->ckpt_pos[0]         = pre_pos;
+    eng->ckpt_ring_slot[0]   = 0U;
+    eng->ckpt_ple_prev[0][0] = pre_ple0;
+    eng->ckpt_ple_prev[0][1] = pre_ple1;
+    eng->ckpt_pre_pos        = pre_pos;
+    eng->ckpt_had_mtp_draft  = false;
+
+    eng->draft_cache_only = true;
+    int32_t  cur       = seed_tok;
+    uint32_t n_drafted = 0U;
+    float    cum_p     = 1.0f;
+    for (uint32_t j = 0U; j < k_steps; ++j) {
+        int32_t next_id = -1;
+        int rc = forward_chunk_gpu(eng, &cur, 1U, true, false, NULL, &next_id, false,
+                                   NULL, NULL, false, UINT32_MAX, false, 0U, 0U, 0U);
+        if (rc != 0 || next_id < 0) break;
+        float margin = eng->rb_argmax_vals[0] - eng->rb_argmax_vals[SC_SPEC_MAX_VERIFY_M];
+        if (margin < 0.0f) margin = 0.0f;
+        float conf = 1.0f / (1.0f + expf(-margin));
+        out_draft_ids[n_drafted] = next_id;
+        if (out_draft_confs) out_draft_confs[n_drafted] = conf;
+        n_drafted++;
+        cur = next_id;
+        cum_p *= conf;
+        if (evict_penalty > 0.0f && cum_p < evict_penalty) break;
+    }
+    eng->draft_cache_only = false;
+
+    int trc = sc_engine_state_truncate(eng, pre_pos);
+    eng->kv_len          = pre_kv_len;
+    eng->mtp_pos         = pre_mtp_pos;
+    eng->ple_prev_tok[0] = pre_ple0;
+    eng->ple_prev_tok[1] = pre_ple1;
+    eng->in_mtp_draft    = pre_in_mtp;
+    eng->mtp_draft_base  = pre_mtp_base;
+    eng->decode_ms      += now_ms(eng) - t0;
+    return (trc < 0) ? trc : (int)n_drafted;
 }
 
 int sc_engine_mtp_step_greedy(
