@@ -63,6 +63,7 @@ typedef struct {
     bool              enable_embd_cache;       /* true -> allocate 4,096-entry hot token_embd cache */
     uint32_t          embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (16384) */
     sc_cache_policy_t eviction_policy;         /* 0 = S3-FIFO (default), 1 = Least-Stale + soft floor */
+    bool              session_affinity;        /* P7-9 opt-in fast-decay session domain affinity EWMA */
 } sc_cache_config_t;
 
 typedef struct {

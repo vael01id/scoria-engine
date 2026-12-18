@@ -49,6 +49,7 @@ typedef struct {
     uint32_t    prefill_shadow_max_cnt;  /* P7-6 opt-in P>16 selective prefill shadow max tok count (0 = OFF) */
     float       prefill_shadow_thresh;   /* P7-6 opt-in P>16 max router weight allowed for shadow (def 0.12) */
     bool        pool_b_q3s;              /* P7-5b opt-in compressed Pool B cache slots via Q3_S (needs --q3s) */
+    bool        session_affinity;        /* P7-9 opt-in session-aware fast-decay domain affinity EWMA */
 } sc_engine_config_t;
 
 typedef struct {

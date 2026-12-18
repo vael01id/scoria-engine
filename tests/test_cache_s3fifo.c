@@ -490,6 +490,55 @@ static void test_p7_prefill_mode_bypass(void) {
     sc_cache_destroy(c_ls);
 }
 
+static void test_p7_session_affinity(void) {
+    printf("[P7-9 session-aware domain affinity EWMA]\n");
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[0][SC_POOL_A] = 16U;
+    cfg.eviction_policy  = SC_CACHE_POLICY_LEAST_STALE;
+    cfg.session_affinity = true;
+
+    sc_cache_t *c = NULL;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P7-9 cache");
+    if (!c) return;
+
+    /* Fill 16 slots via prewarm (Main FIFO, freq=1, sess_ewma=0) */
+    for (uint32_t e = 0U; e < 16U; ++e) {
+        CHECK(sc_cache_prewarm_slot(c, 3U, e, SC_TIER_1A, NULL) == 0, "prewarm %u", e);
+    }
+    /* Burst on new domain experts (e=0..3 get high session EWMA via 8 hits) */
+    for (uint32_t rep = 0U; rep < 8U; ++rep) {
+        sc_cache_tick(c);
+        for (uint32_t e = 0U; e < 4U; ++e) {
+            CHECK(sc_cache_lookup(c, 3U, e, NULL), "hit domain A %u", e);
+        }
+    }
+    /* Insert 12 cold domain-B experts: protected domain-A (0..3) MUST stay cached */
+    for (uint32_t b = 100U; b < 112U; ++b) {
+        sc_cache_tick(c);
+        CHECK(sc_cache_insert(c, 3U, b, NULL) == 0, "insert %u", b);
+        /* Promote past Small FIFO with 1 extra hit so Main evicts stale prewarmed items */
+        (void)sc_cache_lookup(c, 3U, b, NULL);
+    }
+    uint32_t dom_a_kept = 0U;
+    for (uint32_t e = 0U; e < 4U; ++e) {
+        if (sc_cache_is_gpu_hit(c, 3U, e, NULL)) dom_a_kept++;
+    }
+    CHECK(dom_a_kept == 4U, "domain A active experts survived (%u/4)", dom_a_kept);
+
+    /* Advance >= 640 ticks (10 half-lives of 64) so stale session affinity decays cleanly */
+    for (uint32_t t = 0U; t < 700U; ++t) sc_cache_tick(c);
+    for (uint32_t b = 120U; b < 136U; ++b) {
+        sc_cache_tick(c);
+        CHECK(sc_cache_insert(c, 4U, b, NULL) == 0, "insert post-decay %u", b);
+        (void)sc_cache_lookup(c, 4U, b, NULL);
+    }
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    CHECK(st.evictions >= 20ULL, "post-decay evictions %llu", (unsigned long long)st.evictions);
+    sc_cache_destroy(c);
+}
+
 int main(void) {
     test_sizing();
     test_lookup_full();
@@ -499,6 +548,7 @@ int main(void) {
     test_embd();
     test_p7_least_stale_skewed_trace();
     test_p7_prefill_mode_bypass();
+    test_p7_session_affinity();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

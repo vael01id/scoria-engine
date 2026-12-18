@@ -158,13 +158,16 @@ struct sc_cache {
     sc_embd_cache_t  *embd;
     bool              prefer_free_slot_on_evict;
     sc_cache_policy_t policy;
+    bool              session_affinity;
     bool              in_prefill;
     uint32_t          access_step;
+    uint32_t          sess_tick;
     uint32_t          layer_res[SC_N_LAYERS];
     uint32_t          layer_floor[SC_N_LAYERS];
     uint64_t          layer_hits[SC_N_LAYERS];
     uint64_t          layer_misses[SC_N_LAYERS];
     uint64_t          floor_rebalance_ops;
+    uint16_t          sess_ewma[SC_N_LAYERS][SC_N_EXPERTS];
 };
 
 /* Exact preset slot splits [tier][pool]: MiB totals match the plan to the KiB. */
@@ -267,6 +270,7 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     if (!c) return -1;
     c->prefer_free_slot_on_evict = cfg->prefer_free_slot_on_evict;
     c->policy = cfg->eviction_policy;
+    c->session_affinity = cfg->session_affinity;
     compute_sizing(cfg, &c->sz);
     memset(c->lookup, 0xFF, sizeof(c->lookup));
 
@@ -500,7 +504,10 @@ static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p) {
             float f_prot = (ents[ci].freq > 0U) ? (1.0f + 2.0f * (float)ents[ci].freq) : 1.0f;
             float w_prot = 1.0f + 4.0f * ents[ci].rw_ema;
             float fl_prot = (c->layer_res[L] <= c->layer_floor[L]) ? 3.0f : 1.0f;
-            float score = age / (f_prot * w_prot * fl_prot);
+            float s_prot = c->session_affinity
+                         ? (1.0f + (float)c->sess_ewma[L][ents[ci].key & 0xFFU] * (1.0f / 64.0f))
+                         : 1.0f;
+            float score = age / (f_prot * w_prot * fl_prot * s_prot);
             if (score > best_score) {
                 best_score = score;
                 best_idx = i;
@@ -524,6 +531,12 @@ static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p) {
 
 static bool key_ok(uint32_t layer, uint32_t expert) { return layer < SC_N_LAYERS && expert < SC_N_EXPERTS; }
 
+static inline void sess_bump(sc_cache_t *c, uint32_t layer, uint32_t expert) {
+    if (!c->session_affinity || c->in_prefill) return;
+    uint32_t v = (uint32_t)c->sess_ewma[layer][expert] + 64U;
+    c->sess_ewma[layer][expert] = (uint16_t)(v > 1024U ? 1024U : v);
+}
+
 bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_slot_t *out) {
     if (!c || !key_ok(layer, expert)) return false;
     int32_t ei = c->lookup[layer][expert];
@@ -532,6 +545,7 @@ bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_sl
     if (e->freq < 3) e->freq++;
     e->ref = 1;
     e->last_step = ++c->access_step;
+    sess_bump(c, layer, expert);
     if (!c->in_prefill) {
         c->layer_hits[layer]++;
         if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 0ULL)) {
@@ -616,6 +630,7 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     e->tier = (uint8_t)t0;
     e->slot = (uint32_t)s;
     e->last_step = ++c->access_step;
+    sess_bump(c, layer, expert);
     s3_admit(&c->s3[p], c->ents, ei, gh);
     c->tp[t0][p].owner[s] = (int32_t)ei;
     c->lookup[layer][expert] = (int32_t)ei;
@@ -760,7 +775,17 @@ int sc_cache_unpin(sc_cache_t *c, uint32_t layer, uint32_t expert) {
 
 void sc_cache_get_stats(const sc_cache_t *c, sc_cache_stats_t *o) { if (c && o) *o = c->st; }
 void sc_cache_reset_stats(sc_cache_t *c) { if (c) memset(&c->st, 0, sizeof(c->st)); }
-void sc_cache_tick(sc_cache_t *c) { if (c) c->access_step++; }
+void sc_cache_tick(sc_cache_t *c) {
+    if (!c) return;
+    c->access_step++;
+    if (c->session_affinity && ((++c->sess_tick & 63U) == 0U)) {
+        for (uint32_t l = 0U; l < SC_N_LAYERS; ++l) {
+            for (uint32_t e = 0U; e < SC_N_EXPERTS; ++e) {
+                if (c->sess_ewma[l][e] > 0U) c->sess_ewma[l][e] >>= 1;
+            }
+        }
+    }
+}
 void sc_cache_set_prefill_mode(sc_cache_t *c, bool in_prefill) { if (c) c->in_prefill = in_prefill; }
 void sc_cache_record_weight(sc_cache_t *c, uint32_t layer, uint32_t expert, float router_weight) {
     if (!c || c->in_prefill || !key_ok(layer, expert) || router_weight <= 0.0f) return;

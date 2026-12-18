@@ -3843,6 +3843,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         ccfg.enable_embd_cache    = true;
         ccfg.embd_cache_cap       = SC_EMBD_CACHE_DEFAULT_CAP;
         ccfg.eviction_policy      = eng->cfg.cache_policy;
+        ccfg.session_affinity     = eng->cfg.session_affinity;
 
         if (sc_cache_create(&eng->cache, &ccfg) != 0) {
             set_err(err_buf, err_cap, "sc_cache_create failed (attempt %d)", attempt);
@@ -3971,6 +3972,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.prefill_shadow_max_cnt = 0U;
     c.prefill_shadow_thresh  = 0.12f;
     c.pool_b_q3s             = false;
+    c.session_affinity       = false;
     return c;
 }
 

@@ -1763,6 +1763,7 @@ static void print_usage(void) {
         "  --force-io-fallback      Use OVERLAPPED+IOCP instead of Win11 IoRing\n"
         "  --max-cache-mib <f>      Optional expert cache cap in MiB (0 = auto <=10 GB)\n"
         "  --cache-policy <pol>     P7-3 cache eviction policy: s3fifo (default) | least-stale\n"
+        "  --session-affinity       P7-9 opt-in fast-decay session domain affinity EWMA\n"
         "  --threads <n>            CPU threads for startup requant\n"
         "  --warm-cache <path>      Pre-warm cache sequentially from ~42 KB hot-expert file\n"
         "  --save-hot-cache <path>  Merge & save observed expert frequencies on exit\n"
@@ -1956,6 +1957,8 @@ int main(int argc, char **argv) {
             ecfg.hobbit_odd_path  = argv[++i];
         } else if (strcmp(argv[i], "--pool-b-q3s") == 0) {
             ecfg.pool_b_q3s = true;
+        } else if (strcmp(argv[i], "--session-affinity") == 0) {
+            ecfg.session_affinity = true;
         } else if (strcmp(argv[i], "--prefill-shadow-max-cnt") == 0 && i + 1 < argc) {
             ecfg.prefill_shadow_max_cnt = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--prefill-shadow-thresh") == 0 && i + 1 < argc) {
