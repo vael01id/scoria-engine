@@ -4673,6 +4673,10 @@ int sc_engine_create(
                 cfg->ace_thresh, cfg->ace_min_k ? cfg->ace_min_k : 1U,
                 cfg->ace_proxy_path ? cfg->ace_proxy_path : "none(1.0)");
     }
+    if (cfg->mtp_ace_thresh > 0.0f) {
+        fprintf(stderr, "[scoria] MTP-ACE draft skip ON (thresh=%.3f, min_k=%u, lossless blk.40)\n",
+                cfg->mtp_ace_thresh, cfg->mtp_min_k ? cfg->mtp_min_k : 1U);
+    }
 
     const sc_tensor_info_t *te = sc_gguf_find_tensor(eng->gguf, "token_embd.weight");
     if (!te) {
@@ -8921,6 +8925,8 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->prof_qsa_ms = eng->prof_router_ms = eng->prof_moe_gpu_ms = 0.0;
     eng->prof_moe_io_ms = eng->prof_lm_head_ms = eng->prof_mtp_ms = 0.0;
     eng->prof_embd_ms = eng->prof_wave_b_gpu_ms = eng->prof_pf_reduce_ms = eng->prof_pf_sync_ms = 0.0;
+    eng->prof_promo_ms = eng->prof_promo_t1bt2_ms = eng->prof_promo_st_ms = 0.0;
+    eng->prof_promo_syncs = eng->prof_promo_t1bt2 = eng->prof_promo_t1at1b = 0ULL;
 }
 
 void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out) {
@@ -9001,8 +9007,16 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
         t.backbone_mib, t.requant_ms, t.peak_vk_mb, t.peak_host_mb, t.total_mem_gb,
         t.vk_validation_errors, t.vk_validation_warnings);
     if (t.ace_avg_k > 0.0) {
-        fprintf(fp, "  ace: avg_k=%.2f (thresh=%.3f, min_k=%u)\n",
+        fprintf(fp, "  ace: avg_k=%.2f (thresh=%.3f, min_k=%u)",
                 t.ace_avg_k, eng->cfg.ace_thresh, eng->cfg.ace_min_k ? eng->cfg.ace_min_k : 1U);
+        if (eng->cfg.mtp_ace_thresh > 0.0f) {
+            fprintf(fp, " | mtp_ace=(thresh=%.3f, min_k=%u)",
+                    eng->cfg.mtp_ace_thresh, eng->cfg.mtp_min_k ? eng->cfg.mtp_min_k : 1U);
+        }
+        fprintf(fp, "\n");
+    } else if (eng->cfg.mtp_ace_thresh > 0.0f) {
+        fprintf(fp, "  mtp_ace: thresh=%.3f, min_k=%u (lossless blk.40)\n",
+                eng->cfg.mtp_ace_thresh, eng->cfg.mtp_min_k ? eng->cfg.mtp_min_k : 1U);
     }
     if (t.hobbit_q2k_loads > 0ULL) {
         fprintf(fp, "  %s: loads=%llu | io_saved=%.1f MB\n",
@@ -9010,14 +9024,18 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
                 (unsigned long long)t.hobbit_q2k_loads, t.hobbit_saved_mb);
     }
     if (eng->cfg.enable_profile) {
+        double gpu_sum = t.prof_ple_ms + t.prof_hc_ms + t.prof_deltanet_ms + t.prof_qsa_ms +
+                         t.prof_router_ms + t.prof_moe_gpu_ms + t.prof_lm_head_ms + t.prof_mtp_ms;
+        double wall_ms = t.prefill_ms + t.decode_ms;
         fprintf(fp,
             "  profile (ms): PLE=%.2f HC=%.2f DeltaNet=%.2f QSA=%.2f Router=%.2f MoE_GPU=%.2f MoE_IO=%.2f LM=%.2f MTP=%.2f | Promo=%.2f (t1bt2=%.1f/%llu st=%.1f t1a1b=%llu sync=%llu)\n"
-            "  prefill_extra (ms): embd_ms=%.2f wave_b_gpu_ms=%.2f pf_reduce_ms=%.2f pf_sync_ms=%.2f\n",
+            "  prefill_extra (ms): embd_ms=%.2f wave_b_gpu_ms=%.2f pf_reduce_ms=%.2f pf_sync_ms=%.2f | gpu_sum=%.1f wall=%.1f\n",
             t.prof_ple_ms, t.prof_hc_ms, t.prof_deltanet_ms, t.prof_qsa_ms,
             t.prof_router_ms, t.prof_moe_gpu_ms, t.prof_moe_io_ms, t.prof_lm_head_ms, t.prof_mtp_ms,
             eng->prof_promo_ms, eng->prof_promo_t1bt2_ms, (unsigned long long)eng->prof_promo_t1bt2,
             eng->prof_promo_st_ms, (unsigned long long)eng->prof_promo_t1at1b, (unsigned long long)eng->prof_promo_syncs,
-            t.prof_embd_ms, t.prof_wave_b_gpu_ms, t.prof_pf_reduce_ms, t.prof_pf_sync_ms);
+            t.prof_embd_ms, t.prof_wave_b_gpu_ms, t.prof_pf_reduce_ms, t.prof_pf_sync_ms,
+            gpu_sum, wall_ms);
     }
 }
 
