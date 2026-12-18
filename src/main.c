@@ -1741,7 +1741,7 @@ static void print_usage(void) {
         "  --pld-max-k <k>          Max PLD draft depth 1..11 (default 3)\n"
         "  --asd-regret <f>         P4-4 opt-in ASD regret threshold (0.0 = 100%% lossless)\n"
         "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
-        "  --lookahead-router       P5-0 opt-in synchronous L+1 GPU lookahead router (default OFF)\n"
+        "  --lookahead-router       P7-4 opt-in async L+1 Residual-Lookahead GPU prefetch (default OFF)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
         "  --temp <f> --top-k <k> --top-p <p> --seed <u> --repeat-penalty <f> --presence-penalty <f>\n"
         "  --think-budget <n>       Auto-close </think> after <n> thinking tokens (interactive & --serve; 0=unlimited)\n"
