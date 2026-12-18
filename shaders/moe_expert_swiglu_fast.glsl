@@ -11,6 +11,7 @@
  *   EXP_CLASS = 3: Class C-Q4K (L40 MTP)    gate=Q4_K,   up=Q4_K,   down=Q4_K
  *   EXP_CLASS = 4: HOBBIT Q2_K shadow       gate=Q2_K,   up=Q2_K,   down=Q2_K
  *   EXP_CLASS = 5: KBVQ-MoE 2.25-bpw VQ     gate=KBVQ,   up=KBVQ,   down=KBVQ
+ *   EXP_CLASS = 6: Q3_S 3.50-bpw shadow     gate=Q3_S,   up=Q3_S,   down=Q3_S
  */
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -196,6 +197,61 @@ void dot_kbvq_m4(
     if (MAX_M > 3u && M > 3u) a3 += dl * float(x3.d) * float(dot_kbvq_sub_x(w0, w1, w2, w3, w4, w5, w6, w7, x3));
 }
 
+void dot_q3s_m4(
+    uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
+    BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
+    inout float a0, inout float a1, inout float a2, inout float a3
+) {
+    BlockQ3_SBuf W = BlockQ3_SBuf(w_bda);
+    uint blk  = row * n_blk + (sb >> 3u);
+    uint ib   = sb & 7u;
+    float dw  = float(W.b[blk].d);
+    uint b_lo = uint(W.b[blk].scales[ib]);
+    uint b_hi = (uint(W.b[blk].scales[8u + (ib >> 1u)]) >> ((ib & 1u) * 4u)) & 0xFu;
+    float ds0 = dw * float(int((b_lo & 0xFu) | ((b_hi & 3u) << 4u)) - 32);
+    float ds1 = dw * float(int((b_lo >> 4u)  | ((b_hi >> 2u) << 4u)) - 32);
+
+    uint h32 = W.b[blk].qh[ib];
+    uint q0  = W.b[blk].qs[ib * 2u];
+    uint q1  = W.b[blk].qs[ib * 2u + 1u];
+
+    uint w0 = ( q0        & 0x03030303u) | ((~(h32)       & 0x01010101u) * 0xFCu);
+    uint w1 = ((q0 >> 2u) & 0x03030303u) | ((~(h32 >> 1u) & 0x01010101u) * 0xFCu);
+    uint w2 = ((q0 >> 4u) & 0x03030303u) | ((~(h32 >> 2u) & 0x01010101u) * 0xFCu);
+    uint w3 = ((q0 >> 6u) & 0x03030303u) | ((~(h32 >> 3u) & 0x01010101u) * 0xFCu);
+    uint w4 = ( q1        & 0x03030303u) | ((~(h32 >> 4u) & 0x01010101u) * 0xFCu);
+    uint w5 = ((q1 >> 2u) & 0x03030303u) | ((~(h32 >> 5u) & 0x01010101u) * 0xFCu);
+    uint w6 = ((q1 >> 4u) & 0x03030303u) | ((~(h32 >> 6u) & 0x01010101u) * 0xFCu);
+    uint w7 = ((q1 >> 6u) & 0x03030303u) | ((~(h32 >> 7u) & 0x01010101u) * 0xFCu);
+
+    int c0a = dotPacked4x8EXT(int(w0), int(x0.qs[0])) + dotPacked4x8EXT(int(w1), int(x0.qs[1]))
+            + dotPacked4x8EXT(int(w2), int(x0.qs[2])) + dotPacked4x8EXT(int(w3), int(x0.qs[3]));
+    int c0b = dotPacked4x8EXT(int(w4), int(x0.qs[4])) + dotPacked4x8EXT(int(w5), int(x0.qs[5]))
+            + dotPacked4x8EXT(int(w6), int(x0.qs[6])) + dotPacked4x8EXT(int(w7), int(x0.qs[7]));
+    a0 += float(x0.d) * (ds0 * float(c0a) + ds1 * float(c0b));
+    if (MAX_M > 1u && M > 1u) {
+        int c1a = dotPacked4x8EXT(int(w0), int(x1.qs[0])) + dotPacked4x8EXT(int(w1), int(x1.qs[1]))
+                + dotPacked4x8EXT(int(w2), int(x1.qs[2])) + dotPacked4x8EXT(int(w3), int(x1.qs[3]));
+        int c1b = dotPacked4x8EXT(int(w4), int(x1.qs[4])) + dotPacked4x8EXT(int(w5), int(x1.qs[5]))
+                + dotPacked4x8EXT(int(w6), int(x1.qs[6])) + dotPacked4x8EXT(int(w7), int(x1.qs[7]));
+        a1 += float(x1.d) * (ds0 * float(c1a) + ds1 * float(c1b));
+    }
+    if (MAX_M > 2u && M > 2u) {
+        int c2a = dotPacked4x8EXT(int(w0), int(x2.qs[0])) + dotPacked4x8EXT(int(w1), int(x2.qs[1]))
+                + dotPacked4x8EXT(int(w2), int(x2.qs[2])) + dotPacked4x8EXT(int(w3), int(x2.qs[3]));
+        int c2b = dotPacked4x8EXT(int(w4), int(x2.qs[4])) + dotPacked4x8EXT(int(w5), int(x2.qs[5]))
+                + dotPacked4x8EXT(int(w6), int(x2.qs[6])) + dotPacked4x8EXT(int(w7), int(x2.qs[7]));
+        a2 += float(x2.d) * (ds0 * float(c2a) + ds1 * float(c2b));
+    }
+    if (MAX_M > 3u && M > 3u) {
+        int c3a = dotPacked4x8EXT(int(w0), int(x3.qs[0])) + dotPacked4x8EXT(int(w1), int(x3.qs[1]))
+                + dotPacked4x8EXT(int(w2), int(x3.qs[2])) + dotPacked4x8EXT(int(w3), int(x3.qs[3]));
+        int c3b = dotPacked4x8EXT(int(w4), int(x3.qs[4])) + dotPacked4x8EXT(int(w5), int(x3.qs[5]))
+                + dotPacked4x8EXT(int(w6), int(x3.qs[6])) + dotPacked4x8EXT(int(w7), int(x3.qs[7]));
+        a3 += float(x3.d) * (ds0 * float(c3a) + ds1 * float(c3b));
+    }
+}
+
 void dot_gate_up_m4(
     uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
     BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
@@ -289,6 +345,8 @@ void dot_gate_up_m4(
         dot_q2k_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
     } else if (EXP_CLASS == 5u) {
         dot_kbvq_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
+    } else if (EXP_CLASS == 6u) {
+        dot_q3s_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
     } else {
         uint nb32 = n_blk << 3u;
         BlockQ8_0 w = BlockQ8_0Buf(w_bda).b[row * nb32 + sb];

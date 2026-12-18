@@ -346,6 +346,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/scoria_pack_kbvq.c")
     endif()
 endif()
 
+# Phase 7 P7-5a: Q3_S 3.50-bpw offline shadow expert packer
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/scoria_pack_q3s.c")
+    add_executable(scoria_pack_q3s
+        src/gguf_index.c
+        src/quant_cpu.c
+        src/requant_backbone.c
+        tools/scoria_pack_q3s.c
+    )
+    target_include_directories(scoria_pack_q3s PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(scoria_pack_q3s PRIVATE kernel32)
+    endif()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hobbit_q2.c")
     if(DEFINED SCORIA_VK_LIB AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c")
         add_executable(test_hobbit_q2

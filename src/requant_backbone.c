@@ -879,10 +879,134 @@ static void requant_range_kbvq(
     uint64_t              sb_end
 );
 
+static void requant_range_q3_s(
+    uint32_t         src_type,
+    const uint8_t   *src,
+    sc_block_q3_s_t *dst,
+    uint64_t         sb_begin,
+    uint64_t         sb_end
+) {
+    const size_t src_sb_bytes = (src_type == SC_TYPE_F32) ? (256U * sizeof(float)) : sc_quant_row_bytes(src_type, 256U);
+    float xf_buf[256];
+
+    for (uint64_t sb = sb_begin; sb < sb_end; ++sb) {
+        const float *xf;
+        if (src_type == SC_TYPE_F32) {
+            xf = (const float *)(src + sb * 256ULL * sizeof(float));
+        } else {
+            sc_dequant_row(src_type, src + sb * (uint64_t)src_sb_bytes, xf_buf, 256U);
+            xf = xf_buf;
+        }
+
+        float sc[16];
+        float max_abs_sc = 0.0f;
+        for (uint32_t s16 = 0U; s16 < 16U; ++s16) {
+            const float *xp = xf + (size_t)s16 * 16U;
+            double sum_x2 = 0.0;
+            float max_abs = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                sum_x2 += (double)xp[j] * (double)xp[j];
+                float a = fabsf(xp[j]);
+                if (a > max_abs) max_abs = a;
+            }
+            if (sum_x2 <= 1e-24 || max_abs <= 1e-20f) {
+                sc[s16] = 0.0f;
+                continue;
+            }
+            const float sigma2 = (float)(sum_x2 / 16.0) + 1e-12f;
+            float best_s = 0.0f;
+            double best_err = 1e300;
+            for (int dir = 0; dir < 2; ++dir) {
+                float s = (dir == 0) ? (max_abs / 3.5f) : (-max_abs / 3.5f);
+                for (int it = 0; it < 3; ++it) {
+                    const float inv = (fabsf(s) > 1e-20f) ? (1.0f / s) : 0.0f;
+                    double num = 0.0, den = 0.0;
+                    for (int j = 0; j < 16; ++j) {
+                        const float xj = xp[j];
+                        const float w  = xj * xj + sigma2;
+                        int q = req_nearest_int(xj * inv);
+                        if (q < -4) q = -4;
+                        else if (q > 3) q = 3;
+                        num += (double)w * (double)xj * (double)q;
+                        den += (double)w * (double)q * (double)q;
+                    }
+                    if (den > 1e-24) s = (float)(num / den);
+                }
+                const float inv = (fabsf(s) > 1e-20f) ? (1.0f / s) : 0.0f;
+                double err = 0.0;
+                for (int j = 0; j < 16; ++j) {
+                    const float xj = xp[j];
+                    const float w  = xj * xj + sigma2;
+                    int q = req_nearest_int(xj * inv);
+                    if (q < -4) q = -4;
+                    else if (q > 3) q = 3;
+                    const float diff = xj - s * (float)q;
+                    err += (double)w * (double)diff * (double)diff;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best_s   = s;
+                }
+            }
+            sc[s16] = best_s;
+            float asc = fabsf(best_s);
+            if (asc > max_abs_sc) max_abs_sc = asc;
+        }
+
+        sc_block_q3_s_t *y = dst + sb;
+        memset(y, 0, sizeof(*y));
+        if (max_abs_sc <= 1e-20f) continue;
+
+        y->d = sc_fp32_to_fp16(max_abs_sc / 31.0f);
+        const float d_act = sc_fp16_to_fp32(y->d);
+        if (fabsf(d_act) <= 1e-24f) {
+            memset(y, 0, sizeof(*y));
+            continue;
+        }
+        const float inv_d = 1.0f / d_act;
+        for (uint32_t ib = 0U; ib < 8U; ++ib) {
+            int isc0 = req_nearest_int(sc[ib * 2U] * inv_d);
+            int isc1 = req_nearest_int(sc[ib * 2U + 1U] * inv_d);
+            if (isc0 < -32) isc0 = -32; else if (isc0 > 31) isc0 = 31;
+            if (isc1 < -32) isc1 = -32; else if (isc1 > 31) isc1 = 31;
+            const uint32_t u0 = (uint32_t)(isc0 + 32);
+            const uint32_t u1 = (uint32_t)(isc1 + 32);
+            y->scales[ib] = (uint8_t)((u0 & 0xFU) | ((u1 & 0xFU) << 4U));
+            const uint32_t hi4 = ((u0 >> 4U) & 3U) | (((u1 >> 4U) & 3U) << 2U);
+            y->scales[8U + (ib >> 1U)] |= (uint8_t)(hi4 << ((ib & 1U) * 4U));
+
+            const float dl[2] = { d_act * (float)isc0, d_act * (float)isc1 };
+            const float *xp = xf + (size_t)ib * 32U;
+            uint32_t h32 = 0U, q0 = 0U, q1 = 0U;
+            for (uint32_t g = 0U; g < 8U; ++g) {
+                const float s_half = dl[g >> 2U];
+                const float inv_dl = (fabsf(s_half) > 1e-24f) ? (1.0f / s_half) : 0.0f;
+                for (uint32_t j = 0U; j < 4U; ++j) {
+                    int q = (inv_dl != 0.0f) ? req_nearest_int(xp[g * 4U + j] * inv_dl) : 0;
+                    if (q < -4) q = -4;
+                    else if (q > 3) q = 3;
+                    const uint32_t q_u = (uint32_t)(q + 4);
+                    const uint32_t lo  = q_u & 3U;
+                    const uint32_t hi  = (q_u >> 2U) & 1U;
+                    h32 |= hi << (8U * j + g);
+                    if (g < 4U) q0 |= lo << (8U * j + 2U * g);
+                    else        q1 |= lo << (8U * j + 2U * (g - 4U));
+                }
+            }
+            y->qh[ib]          = h32;
+            y->qs[ib * 2U]     = q0;
+            y->qs[ib * 2U + 1] = q1;
+        }
+    }
+}
+
 static void req_run_chunk(const req_worker_arg_t *a) {
     if (a->dst_type == SC_TYPE_KBVQ) {
         requant_range_kbvq(a->src_type, (const uint8_t *)a->src, a->kbvq_tbl,
                            (sc_block_kbvq_t *)a->dst, a->sb_begin, a->sb_end);
+    } else if (a->dst_type == SC_TYPE_Q3_S) {
+        requant_range_q3_s(a->src_type, (const uint8_t *)a->src, (sc_block_q3_s_t *)a->dst,
+                           a->sb_begin, a->sb_end);
     } else if (a->dst_type == SC_TYPE_Q2_K) {
         requant_range_q2_k(a->src_type, (const uint8_t *)a->src, (sc_block_q2_k_t *)a->dst,
                            a->sb_begin, a->sb_end);
@@ -1529,6 +1653,40 @@ int sc_requant_to_kbvq_mt(
         args[t].dst_hdr  = NULL;
         args[t].kbvq_tbl = &tbl;
         args[t].dst_type = SC_TYPE_KBVQ;
+        args[t].src_type = src_type;
+        args[t].sb_begin = (total_sb * (uint64_t)t) / (uint64_t)nt;
+        args[t].sb_end   = (total_sb * (uint64_t)(t + 1U)) / (uint64_t)nt;
+    }
+    return req_launch_workers(args, nt);
+}
+
+int sc_requant_to_q3_s_mt(
+    uint32_t    src_type,
+    const void *src_data,
+    void       *dst_q3_s,
+    uint64_t    n_elems,
+    uint32_t    n_threads
+) {
+    if (!src_data || !dst_q3_s) return -1;
+    if (src_type != SC_TYPE_Q4_K && src_type != SC_TYPE_Q5_K &&
+        src_type != SC_TYPE_IQ4_XS && src_type != SC_TYPE_Q8_0 && src_type != SC_TYPE_F32) {
+        return -2;
+    }
+    if (n_elems == 0ULL || (n_elems % 256ULL) != 0ULL) return -3;
+
+    const uint64_t total_sb = n_elems / 256ULL;
+    uint32_t nt = (n_threads == 0U) ? req_detect_threads() : n_threads;
+    if (nt > SC_REQ_MAX_THREADS) nt = SC_REQ_MAX_THREADS;
+    if (total_sb < 256ULL) nt = 1U;
+    if ((uint64_t)nt > total_sb) nt = (uint32_t)total_sb;
+
+    req_worker_arg_t args[SC_REQ_MAX_THREADS];
+    for (uint32_t t = 0U; t < nt; ++t) {
+        args[t].src      = (const sc_block_q8_0_t *)src_data;
+        args[t].dst      = dst_q3_s;
+        args[t].dst_hdr  = NULL;
+        args[t].kbvq_tbl = NULL;
+        args[t].dst_type = SC_TYPE_Q3_S;
         args[t].src_type = src_type;
         args[t].sb_begin = (total_sb * (uint64_t)t) / (uint64_t)nt;
         args[t].sb_end   = (total_sb * (uint64_t)(t + 1U)) / (uint64_t)nt;

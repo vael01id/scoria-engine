@@ -80,7 +80,8 @@ typedef enum {
     SC_TYPE_IQ4_XS = 23,
     SC_TYPE_BF16   = 30,
     SC_TYPE_KBVQ   = 31,
-    SC_TYPE_COUNT  = 32
+    SC_TYPE_Q3_S   = 32,
+    SC_TYPE_COUNT  = 33
 } sc_ggml_type_t;
 
 /* Packed quantization block layouts for the 5 quantized active types */
@@ -142,6 +143,16 @@ typedef struct {
 } sc_block_kbvq_t;
 _Static_assert(sizeof(sc_block_kbvq_t) == 80, "sc_block_kbvq_t must be 80 bytes");
 
+/* P7-5 Q3_S 3.50-bpw signed symmetric 3-bit superblock (112 B / 256 weights = 7 x 16B aligned) */
+typedef struct {
+    uint16_t d;          /* FP16 superblock scale */
+    uint16_t pad;        /* 0 (keeps 4B/16B alignment) */
+    uint8_t  scales[12]; /* 16 x 6-bit signed scales (-32..+31, stored biased +32) */
+    uint32_t qh[8];      /* 256 x 1-bit high bit: qh[ib] bit (8*j+g) = bit 2 of w[ib*32 + 4*g + j] */
+    uint32_t qs[16];     /* 256 x 2-bit low bits: qs[ib*2 + (g>>2)] bits [8*j+2*(g&3)+1 : 8*j+2*(g&3)] */
+} sc_block_q3_s_t;
+_Static_assert(sizeof(sc_block_q3_s_t) == 112, "sc_block_q3_s_t must be 112 bytes");
+
 typedef struct {
     uint32_t    block_size;
     uint32_t    type_size;
@@ -159,6 +170,7 @@ static inline sc_type_traits_t sc_ggml_type_traits(uint32_t type) {
         case SC_TYPE_IQ4_XS: return (sc_type_traits_t){ 256U, 136U, "IQ4_XS" };
         case SC_TYPE_BF16:   return (sc_type_traits_t){ 1U,   2U,   "BF16"   };
         case SC_TYPE_KBVQ:   return (sc_type_traits_t){ 256U, 80U,  "KBVQ"   };
+        case SC_TYPE_Q3_S:   return (sc_type_traits_t){ 256U, 112U, "Q3_S"   };
         default:             return (sc_type_traits_t){ 0U,   0U,   "UNKNOWN"};
     }
 }

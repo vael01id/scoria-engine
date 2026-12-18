@@ -1771,6 +1771,10 @@ static void print_usage(void) {
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --kbvq <e> <o>           P6-4 opt-in KBVQ-MoE 2.50-bpw codebook VQ shadow miss stripes\n"
+        "  --q3s <e> <o>            P7-5a opt-in Q3_S 3.50-bpw shadow miss offload stripes\n"
+        "  --pool-b-q3s             P7-5b opt-in compressed Pool B cache using Q3_S (needs --q3s)\n"
+        "  --prefill-shadow-max-cnt <n> P7-6 opt-in P>16 selective prefill shadow max hit count (0=OFF)\n"
+        "  --prefill-shadow-thresh <f>  P7-6 opt-in P>16 max router weight for prefill shadow (def 0.12)\n"
         "  --hobbit-thresh <f>      P4-5b optional router-weight threshold keeping high-w misses full-prec\n"
         "  --reap-calib <path>      P4-6a opt-in REAP activation*router-gate calibration collector (.reap)\n"
         "  --ace-thresh <f>         P5-2 opt-in ACE token-adaptive expert skip threshold (0.0 = OFF)\n"
@@ -1946,9 +1950,16 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--expert-stripe") == 0 && i + 2 < argc) {
             ecfg.expert_stripe_even_path = argv[++i];
             ecfg.expert_stripe_odd_path  = argv[++i];
-        } else if ((strcmp(argv[i], "--hobbit-q2k") == 0 || strcmp(argv[i], "--kbvq") == 0) && i + 2 < argc) {
+        } else if ((strcmp(argv[i], "--hobbit-q2k") == 0 || strcmp(argv[i], "--kbvq") == 0 ||
+                    strcmp(argv[i], "--q3s") == 0) && i + 2 < argc) {
             ecfg.hobbit_even_path = argv[++i];
             ecfg.hobbit_odd_path  = argv[++i];
+        } else if (strcmp(argv[i], "--pool-b-q3s") == 0) {
+            ecfg.pool_b_q3s = true;
+        } else if (strcmp(argv[i], "--prefill-shadow-max-cnt") == 0 && i + 1 < argc) {
+            ecfg.prefill_shadow_max_cnt = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--prefill-shadow-thresh") == 0 && i + 1 < argc) {
+            ecfg.prefill_shadow_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--hobbit-thresh") == 0 && i + 1 < argc) {
             ecfg.hobbit_full_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--reap-calib") == 0 && i + 1 < argc) {

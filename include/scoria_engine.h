@@ -46,6 +46,9 @@ typedef struct {
     float       mtp_ace_thresh;          /* P6-4 opt-in lossless draft-only ACE inside MTP blk.40 (0.0 = OFF) */
     uint32_t    mtp_min_k;               /* P6-4 minimum kept experts per MTP draft token (default 5U) */
     sc_cache_policy_t cache_policy;      /* P7-3 opt-in eviction policy (0 = S3-FIFO, 1 = Least-Stale) */
+    uint32_t    prefill_shadow_max_cnt;  /* P7-6 opt-in P>16 selective prefill shadow max tok count (0 = OFF) */
+    float       prefill_shadow_thresh;   /* P7-6 opt-in P>16 max router weight allowed for shadow (def 0.12) */
+    bool        pool_b_q3s;              /* P7-5b opt-in compressed Pool B cache slots via Q3_S (needs --q3s) */
 } sc_engine_config_t;
 
 typedef struct {

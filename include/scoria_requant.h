@@ -101,6 +101,18 @@ int sc_requant_to_kbvq_mt(
     uint32_t        n_threads
 );
 
+/*
+ * Multi-threaded source -> Q3_S (112 B / 256 weights = 3.50-bpw signed 3-bit) shadow pack quantizer.
+ * Supports src_type in {Q4_K, Q5_K, IQ4_XS, Q8_0, F32}. Requires n_elems % 256 == 0.
+ */
+int sc_requant_to_q3_s_mt(
+    uint32_t    src_type,
+    const void *src_data,
+    void       *dst_q3_s,
+    uint64_t    n_elems,
+    uint32_t    n_threads
+);
+
 /* AVX2/F16C-accelerated BF16 -> IEEE 754 F16 conversion (exact RTE). */
 void sc_bf16_to_f16_buf(const uint16_t *src_bf16, uint16_t *dst_f16, size_t n);
 

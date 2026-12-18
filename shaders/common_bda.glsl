@@ -96,6 +96,14 @@ struct BlockIQ4_XS {
     uint      qs[32]; /* 128 B = 256 x 4-bit non-linear indices */
 };                    /* 136 bytes */
 
+struct BlockQ3_S {
+    float16_t d;
+    uint16_t  pad;
+    uint8_t   scales[12];
+    uint      qh[8];
+    uint      qs[16];
+};                    /* 112 bytes (16B-aligned) */
+
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BlockQ8_1Buf {
     BlockQ8_1 b[];
 };
@@ -122,6 +130,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BlockQ5_KBuf
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BlockIQ4_XSBuf {
     BlockIQ4_XS b[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer BlockQ3_SBuf {
+    BlockQ3_S b[];
 };
 
 /* Exact non-linear LUT from ggml-common.h */

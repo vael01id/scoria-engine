@@ -370,6 +370,36 @@ void sc_dequant_row_kbvq(const sc_block_kbvq_t *src, const uint32_t *cb1024, flo
     }
 }
 
+void sc_dequant_row_q3_s(const sc_block_q3_s_t *src, float *dst, size_t n) {
+    const size_t nb = n / 256U;
+    float *y = dst;
+    for (size_t i = 0; i < nb; ++i) {
+        const sc_block_q3_s_t *b = &src[i];
+        const float d = sc_fp16_to_fp32(b->d);
+        for (uint32_t ib = 0U; ib < 8U; ++ib) {
+            const uint32_t b_lo = (uint32_t)b->scales[ib];
+            const uint32_t b_hi = ((uint32_t)b->scales[8U + (ib >> 1U)] >> ((ib & 1U) * 4U)) & 0xFU;
+            const float ds0 = d * (float)((int32_t)((b_lo & 0xFU) | ((b_hi & 3U) << 4U)) - 32);
+            const float ds1 = d * (float)((int32_t)((b_lo >> 4U)  | ((b_hi >> 2U) << 4U)) - 32);
+            const uint32_t h32 = b->qh[ib];
+            const uint32_t q0  = b->qs[ib * 2U];
+            const uint32_t q1  = b->qs[ib * 2U + 1U];
+            for (uint32_t g = 0U; g < 8U; ++g) {
+                const uint32_t q_word = (g < 4U) ? q0 : q1;
+                const uint32_t q_sh   = 2U * (g & 3U);
+                const float    ds     = (g < 4U) ? ds0 : ds1;
+                for (uint32_t j = 0U; j < 4U; ++j) {
+                    const uint32_t lo   = (q_word >> (8U * j + q_sh)) & 3U;
+                    const uint32_t hi   = (h32 >> (8U * j + g)) & 1U;
+                    const int32_t  q_s8 = (int32_t)(lo | (hi << 2U)) - 4;
+                    y[ib * 32U + g * 4U + j] = ds * (float)q_s8;
+                }
+            }
+        }
+        y += 256U;
+    }
+}
+
 bool sc_dequant_row(uint32_t ggml_type, const void *src, float *dst, size_t n) {
     switch (ggml_type) {
         case SC_TYPE_F32:    sc_dequant_row_f32((const float *)src, dst, n); return true;
@@ -381,6 +411,7 @@ bool sc_dequant_row(uint32_t ggml_type, const void *src, float *dst, size_t n) {
         case SC_TYPE_Q4_K:   sc_dequant_row_q4_k((const sc_block_q4_k_t *)src, dst, n); return true;
         case SC_TYPE_Q5_K:   sc_dequant_row_q5_k((const sc_block_q5_k_t *)src, dst, n); return true;
         case SC_TYPE_IQ4_XS: sc_dequant_row_iq4_xs((const sc_block_iq4_xs_t *)src, dst, n); return true;
+        case SC_TYPE_Q3_S:   sc_dequant_row_q3_s((const sc_block_q3_s_t *)src, dst, n); return true;
         default:             return false;
     }
 }
