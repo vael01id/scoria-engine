@@ -1018,6 +1018,18 @@ bool sc_vk_cmd_begin_one_time(VkCommandBuffer cmd) {
     return vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
 }
 
+bool sc_vk_cmd_begin_secondary_reuse(VkCommandBuffer cmd) {
+    VkCommandBufferInheritanceInfo inh = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO
+    };
+    VkCommandBufferBeginInfo bi = {
+        .sType            = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags            = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+        .pInheritanceInfo = &inh
+    };
+    return vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
+}
+
 static void sc_vk_cmd_mem_barrier(
     VkCommandBuffer      cmd,
     VkPipelineStageFlags2 src_stage,
@@ -1046,6 +1058,13 @@ void sc_vk_cmd_barrier_compute(VkCommandBuffer cmd) {
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 }
 
+void sc_vk_cmd_barrier_compute_to_indirect(VkCommandBuffer cmd) {
+    sc_vk_cmd_mem_barrier(cmd,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
+}
+
 void sc_vk_cmd_barrier_transfer_to_compute(VkCommandBuffer cmd) {
     sc_vk_cmd_mem_barrier(cmd,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT,       VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -1071,6 +1090,20 @@ void sc_vk_cmd_dispatch(
         vkCmdPushConstants(cmd, pipe->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pipe->push_size, push_data);
     }
     vkCmdDispatch(cmd, gx, gy, gz);
+}
+
+void sc_vk_cmd_dispatch_indirect(
+    VkCommandBuffer         cmd,
+    const sc_vk_pipeline_t *pipe,
+    const void             *push_data,
+    VkBuffer                indirect_buf,
+    VkDeviceSize            indirect_off
+) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pipeline);
+    if (pipe->push_size && push_data) {
+        vkCmdPushConstants(cmd, pipe->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pipe->push_size, push_data);
+    }
+    vkCmdDispatchIndirect(cmd, indirect_buf, indirect_off);
 }
 
 bool sc_vk_submit_timeline(

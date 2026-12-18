@@ -198,7 +198,9 @@ bool sc_vk_cmd_alloc_one(sc_vk_ctx_t *ctx, bool transfer_queue, VkCommandBuffer 
 void sc_vk_cmd_free_one(sc_vk_ctx_t *ctx, bool transfer_queue, VkCommandBuffer cmd);
 
 bool sc_vk_cmd_begin_one_time(VkCommandBuffer cmd);
+bool sc_vk_cmd_begin_secondary_reuse(VkCommandBuffer cmd);
 void sc_vk_cmd_barrier_compute(VkCommandBuffer cmd);
+void sc_vk_cmd_barrier_compute_to_indirect(VkCommandBuffer cmd);
 void sc_vk_cmd_barrier_transfer_to_compute(VkCommandBuffer cmd);
 void sc_vk_cmd_barrier_compute_to_transfer(VkCommandBuffer cmd);
 void sc_vk_cmd_dispatch(
@@ -208,6 +210,13 @@ void sc_vk_cmd_dispatch(
     uint32_t                gx,
     uint32_t                gy,
     uint32_t                gz
+);
+void sc_vk_cmd_dispatch_indirect(
+    VkCommandBuffer         cmd,
+    const sc_vk_pipeline_t *pipe,
+    const void             *push_data,
+    VkBuffer                indirect_buf,
+    VkDeviceSize            indirect_off
 );
 
 bool sc_vk_submit_sync(sc_vk_ctx_t *ctx, bool use_transfer_queue, VkCommandBuffer cmd);
