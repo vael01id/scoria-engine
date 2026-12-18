@@ -8996,8 +8996,9 @@ int sc_engine_self_draft_cache_only(
         return -2;
     }
 
-    const uint32_t pre_pos      = eng->pos;
-    const uint32_t pre_kv_len   = eng->kv_len;
+    const uint32_t pre_pos        = eng->pos;
+    const uint64_t pre_decode_tok = eng->decode_tokens;
+    const uint32_t pre_kv_len     = eng->kv_len;
     const uint32_t pre_mtp_pos  = eng->mtp_pos;
     const int32_t  pre_ple0     = eng->ple_prev_tok[0];
     const int32_t  pre_ple1     = eng->ple_prev_tok[1];
@@ -9035,6 +9036,7 @@ int sc_engine_self_draft_cache_only(
 
     int trc = sc_engine_state_truncate(eng, pre_pos);
     eng->kv_len          = pre_kv_len;
+    eng->decode_tokens   = pre_decode_tok;
     eng->mtp_pos         = pre_mtp_pos;
     eng->ple_prev_tok[0] = pre_ple0;
     eng->ple_prev_tok[1] = pre_ple1;
