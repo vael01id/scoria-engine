@@ -166,6 +166,9 @@ typedef struct {
     uint64_t ckpt_stride;
     uint32_t n_save;
     uint32_t out_q8;
+    uint64_t conv_alt_bda;
+    int32_t  conv_rel_off;
+    uint32_t conv_parity;
 } pc_deltanet_ckpt_t;
 
 typedef struct {
@@ -283,6 +286,43 @@ typedef struct {
     uint32_t M;
     uint32_t lo_stride;
 } pc_hc_up_mix_t;
+
+typedef struct {
+    uint64_t w0_bda;
+    uint64_t w1_bda;
+    uint64_t w2_bda;
+    uint64_t x_bda;
+    uint64_t y0_bda;
+    uint64_t y1_bda;
+    uint64_t y2_bda;
+    uint32_t N0;
+    uint32_t N1;
+    uint32_t N2;
+    uint32_t K;
+    uint32_t M;
+    uint32_t pad;
+} pc_mv_q4k_multi3_t;
+
+typedef struct {
+    uint64_t w0_bda;
+    uint64_t w1_bda;
+    uint64_t x_bda;
+    uint64_t y0_bda;
+    uint64_t y1_bda;
+    uint32_t N0;
+    uint32_t N1;
+    uint32_t K;
+    uint32_t M;
+} pc_mv_f16_dual_t;
+
+typedef struct {
+    uint64_t src0_bda;
+    uint64_t dst0_bda;
+    uint64_t src1_bda;
+    uint64_t dst1_bda;
+    uint32_t n_blks0;
+    uint32_t n_blks1;
+} pc_iq4xs_repack_t;
 
 typedef struct {
     uint64_t res_hc_bda;
@@ -466,6 +506,9 @@ _Static_assert(sizeof(pc_lm_topk_t)          == 120, "pc_lm_topk_t");
 _Static_assert(sizeof(pc_topk_reduce_t)      == 104, "pc_topk_reduce_t");
 _Static_assert(sizeof(sc_gpu_topk_row_t)     == 272, "sc_gpu_topk_row_t");
 _Static_assert(sizeof(pc_hc_up_mix_t)       == 64, "pc_hc_up_mix_t");
+_Static_assert(sizeof(pc_mv_q4k_multi3_t)   == 80, "pc_mv_q4k_multi3_t");
+_Static_assert(sizeof(pc_mv_f16_dual_t)     == 56, "pc_mv_f16_dual_t");
+_Static_assert(sizeof(pc_iq4xs_repack_t)    == 40, "pc_iq4xs_repack_t");
 _Static_assert(sizeof(pc_hc_combine_norm_t) == 64, "pc_hc_combine_norm_t");
 _Static_assert(sizeof(sc_moe_desc_t)        == 80, "sc_moe_desc_t");
 _Static_assert(sizeof(pc_quant_q8_1_t)   == 24,  "pc_quant_q8_1_t");
@@ -473,7 +516,7 @@ _Static_assert(sizeof(pc_matvec_t)      == 48, "pc_matvec_t");
 _Static_assert(sizeof(pc_moe_swiglu_t)  == 72, "pc_moe_swiglu_t");
 _Static_assert(sizeof(pc_hc_t)          == 56, "pc_hc_t");
 _Static_assert(sizeof(pc_deltanet_t)      == 80,  "pc_deltanet_t");
-_Static_assert(sizeof(pc_deltanet_ckpt_t) == 104, "pc_deltanet_ckpt_t");
+_Static_assert(sizeof(pc_deltanet_ckpt_t) == 120, "pc_deltanet_ckpt_t");
 _Static_assert(sizeof(pc_qsa_idx_t)     == 88, "pc_qsa_idx_t");
 _Static_assert(sizeof(pc_qsa_attn_t)    == 88, "pc_qsa_attn_t");
 _Static_assert(sizeof(pc_ple_t)         == 80, "pc_ple_t");
@@ -552,6 +595,8 @@ typedef struct {
 typedef struct {
     uint64_t        ssm_off, conv_off;
     VkDeviceAddress ssm_bda, conv_bda;
+    uint64_t        conv_alt_off;
+    VkDeviceAddress conv_alt_bda;
 } sc_gpu_recr_t;
 
 typedef struct {
@@ -598,6 +643,7 @@ typedef struct {
     uint32_t       st_slot;
     uint32_t       track_idx;
     bool           is_t1bt2;
+    bool           iq4_repack;
 } sc_async_t2_job_t;
 
 typedef struct {
@@ -666,6 +712,9 @@ struct sc_engine {
     uint32_t           hobbit_shard_base;
     uint64_t           hobbit_off[2][SC_N_LAYERS][SC_N_EXPERTS];
     uint8_t            in_cache_q2k[SC_N_LAYERS][SC_N_EXPERTS];
+    uint8_t            in_cache_soa[SC_N_LAYERS][SC_N_EXPERTS];
+    uint8_t            conv_parity[SC_N_LAYERS];
+    sc_vk_slab_t       conv_alt_slab;
     uint32_t           kbvq_cb[SC_KBVQ_CB_ENTRIES];
     VkDeviceAddress    kbvq_cb_bda;
     uint64_t           hobbit_q2k_loads;
@@ -677,6 +726,9 @@ struct sc_engine {
     sc_vk_pipeline_t   p_mv_q8_0[3], p_mv_q4_k[3], p_mv_q5_k[3]; /* MAX_M = 1, 2, 4 (Wave32) */
     sc_vk_pipeline_t   p_mv_q8_0_w64[3], p_mv_q4_k_w64[3], p_mv_q5_k_w64[3]; /* Wave64 (K >= 2048) */
     sc_vk_pipeline_t   p_mv_q4_k_soa[3], p_mv_q4_k_soa_w64[3];               /* Q4_K 64B-aligned SOA */
+    sc_vk_pipeline_t   p_mv_q4_k_multi3[3], p_mv_q4_k_multi3_w64[3];
+    sc_vk_pipeline_t   p_mv_f16_dual;
+    sc_vk_pipeline_t   p_iq4xs_repack;
     sc_vk_pipeline_t   p_gemm_q4_k, p_gemm_q8_0;                 /* M = 5..16 prefill GEMM (Wave32) */
     sc_vk_pipeline_t   p_gemm_q4_k_w64, p_gemm_q8_0_w64;         /* M = 5..16 prefill GEMM (Wave64) */
     sc_vk_pipeline_t   p_gemm_q4_k_soa, p_gemm_q4_k_soa_w64;     /* M = 5..16 Q4_K SOA GEMM */
@@ -1024,6 +1076,17 @@ struct sc_engine {
     uint64_t           prof_promo_t1at1b;
 };
 
+static void iq4xs_repack_soa_cpu(uint8_t *dst, const uint8_t *src, size_t nbytes) {
+    size_t n_blks = nbytes / 136U;
+    uint8_t *d_qs = dst;
+    uint8_t *d_hd = dst + n_blks * 128U;
+    for (size_t b = 0U; b < n_blks; ++b) {
+        const uint8_t *sb = src + b * 136U;
+        memcpy(d_hd + b * 8U,   sb,      8U);
+        memcpy(d_qs + b * 128U, sb + 8U, 128U);
+    }
+}
+
 static void sc_stream_copy(void *dst, const void *src, size_t n) {
     uint8_t       *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -1083,7 +1146,11 @@ static DWORD WINAPI promo_worker_proc(LPVOID arg) {
             } else {
                 uint8_t *dst_p = (uint8_t *)job.dst;
                 for (uint32_t seg = 0U; seg < job.n_segs; ++seg) {
-                    sc_stream_copy(dst_p, job.src + job.data_off[seg], job.seg_len[seg]);
+                    if (job.iq4_repack && seg < 2U && (job.seg_len[seg] % 136U) == 0U) {
+                        iq4xs_repack_soa_cpu(dst_p, job.src + job.data_off[seg], job.seg_len[seg]);
+                    } else {
+                        sc_stream_copy(dst_p, job.src + job.data_off[seg], job.seg_len[seg]);
+                    }
                     dst_p += job.seg_len[seg];
                 }
             }
@@ -1240,8 +1307,9 @@ static void promo_pool_submit_copy(sc_promo_pool_t *p, void *dst, const void *sr
     j->nbytes    = nbytes;
     j->n_segs    = 0U;
     j->st_slot   = UINT32_MAX;
-    j->track_idx = tidx;
-    j->is_t1bt2  = true;
+    j->track_idx  = tidx;
+    j->is_t1bt2   = true;
+    j->iq4_repack = false;
     p->t1b_busy[tidx] = true;
     p->t1b_src[tidx]  = src;
     p->t1b_dst[tidx]  = dst;
@@ -1283,12 +1351,17 @@ static void promo_pool_enqueue_async(
     uint32_t         n_segs,
     const uint32_t  *data_off,
     const uint32_t  *seg_len,
-    uint32_t         st_slot
+    uint32_t         st_slot,
+    bool             iq4_repack
 ) {
     if (!p->initialized) {
         uint8_t *dst_p = (uint8_t *)dst;
         for (uint32_t seg = 0U; seg < n_segs; ++seg) {
-            sc_stream_copy(dst_p, src + data_off[seg], seg_len[seg]);
+            if (iq4_repack && seg < 2U && (seg_len[seg] % 136U) == 0U) {
+                iq4xs_repack_soa_cpu(dst_p, src + data_off[seg], seg_len[seg]);
+            } else {
+                sc_stream_copy(dst_p, src + data_off[seg], seg_len[seg]);
+            }
             dst_p += seg_len[seg];
         }
         return;
@@ -1298,13 +1371,14 @@ static void promo_pool_enqueue_async(
         SleepConditionVariableSRW(&p->cv_done, &p->lock, INFINITE, 0);
     }
     sc_async_t2_job_t *j = &p->q[p->q_tail];
-    j->dst       = dst;
-    j->src       = src;
-    j->nbytes    = 0U;
-    j->n_segs    = n_segs;
-    j->st_slot   = st_slot;
-    j->track_idx = 0U;
-    j->is_t1bt2  = false;
+    j->dst        = dst;
+    j->src        = src;
+    j->nbytes     = 0U;
+    j->n_segs     = n_segs;
+    j->st_slot    = st_slot;
+    j->track_idx  = 0U;
+    j->is_t1bt2   = false;
+    j->iq4_repack = iq4_repack;
     for (uint32_t seg = 0U; seg < n_segs; ++seg) {
         j->data_off[seg] = data_off[seg];
         j->seg_len[seg]  = seg_len[seg];
@@ -1632,6 +1706,8 @@ static void collect_prev_moe_ts(sc_engine_t *eng, bool has_main_ts, uint32_t n_p
     }
 }
 
+static bool is_iq4xs_class_a(const sc_engine_t *eng, uint32_t il, uint32_t eid, bool is_q2k);
+
 static void finish_open_promo_gpu(sc_engine_t *eng) {
     memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
     for (uint32_t i = 0U; i < eng->n_deferred_t1a_t2; ++i) {
@@ -1641,7 +1717,7 @@ static void finish_open_promo_gpu(sc_engine_t *eng) {
         promo_pool_wait_dst(&eng->promo_pool, d->dst);
         promo_pool_enqueue_async(&eng->promo_pool, d->dst,
                                  (const uint8_t *)eng->staging_slab.mapped + (size_t)d->st_slot * SC_STAGING_SLOT_BYTES,
-                                 1U, &off0, &len0, d->st_slot);
+                                 1U, &off0, &len0, d->st_slot, false);
     }
     eng->n_deferred_t1a_t2 = 0U;
 }
@@ -2483,6 +2559,7 @@ static void cmd_hc_mix_ex(
     const sc_gpu_mat_t *wd = w_down_inj ? w_down_inj : w_down_only;
     const bool wd_q8 = mat_needs_q8_1(wd->type);
     const bool wu_q8 = mat_needs_q8_1(w_up->type);
+    const uint32_t down_rows = (w_down_inj && out_inject != 0ULL) ? (hc_lr + hc) : hc_lr;
 
     /* 1. Grouped RMSNorm (+ fused inline post-combine & BlockQ8_1 quantize!) */
     VkDeviceAddress xn_q8 = wd_q8 ? eng->bda_tmp_q8 : 0ULL;
@@ -2504,7 +2581,6 @@ static void cmd_hc_mix_ex(
     sc_vk_cmd_barrier_compute(cmd);
 
     /* 2. Single combined matvec for hc_down (+ hc_inject when present) with scale = 1/hc */
-    const uint32_t down_rows = (w_down_inj && out_inject != 0ULL) ? (hc_lr + hc) : hc_lr;
     cmd_matvec_rows(eng, cmd, wd, 0U, down_rows, xn, xn_q8, lo, M, 0U, inv_hc);
     sc_vk_cmd_barrier_compute(cmd);
 
@@ -2784,29 +2860,61 @@ static void execute_promotions(
                     }
                 }
             } else if (xf->kind == SC_XFER_LOAD_NVME) {
+                bool do_rp = is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
+                                              eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
                 if (xf->dst.tier == SC_TIER_2) {
                     if (xf->dst.host_ptr) {
                         uint8_t *dst_p = (uint8_t *)xf->dst.host_ptr;
                         const uint8_t *src_p = staging_slot_ptr(eng, st);
                         for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
-                            memcpy(dst_p, src_p + pr->data_off[p], pr->loc[p].logical_len);
+                            if (do_rp && p < 2U) {
+                                iq4xs_repack_soa_cpu(dst_p, src_p + pr->data_off[p], pr->loc[p].logical_len);
+                            } else {
+                                memcpy(dst_p, src_p + pr->data_off[p], pr->loc[p].logical_len);
+                            }
                             dst_p += pr->loc[p].logical_len;
                         }
+                        if (do_rp) eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
                     }
                 } else {
                     const sc_vk_slab_t *ds = cache_slab_for(eng, xf->dst.tier, xf->dst.pool, xf->dst.slab_id);
                     if (ds) {
                         if (!cmd) cmd = comp_begin(eng);
-                        if (gpu_copies > 0) cmd_barrier_transfer(cmd);
-                        VkBufferCopy regs[SC_EXP_N_PROJS];
-                        uint64_t dst_cur = xf->dst.slot_offset;
-                        for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
-                            regs[p].srcOffset = st_base + pr->data_off[p];
-                            regs[p].dstOffset = dst_cur;
-                            regs[p].size      = pr->loc[p].logical_len;
-                            dst_cur += pr->loc[p].logical_len;
+                        if (gpu_copies > 0) cmd_barrier_compute_to_all(cmd);
+                        if (do_rp) {
+                            uint32_t l0 = pr->loc[SC_EXP_GATE].logical_len;
+                            uint32_t l1 = pr->loc[SC_EXP_UP].logical_len;
+                            uint32_t nb0 = l0 / 136U, nb1 = l1 / 136U;
+                            uint32_t nbm = (nb0 > nb1) ? nb0 : nb1;
+                            VkDeviceAddress sb = staging_slot_bda(eng, st);
+                            VkDeviceAddress db = ds->bda + xf->dst.slot_offset;
+                            pc_iq4xs_repack_t rp = {
+                                .src0_bda = sb + pr->data_off[SC_EXP_GATE], .dst0_bda = db,
+                                .src1_bda = sb + pr->data_off[SC_EXP_UP],   .dst1_bda = db + l0,
+                                .n_blks0  = nb0, .n_blks1 = nb1
+                            };
+                            sc_vk_cmd_dispatch(cmd, &eng->p_iq4xs_repack, &rp, (nbm + 7U) / 8U, 2U, 1U);
+                            VkBufferCopy rdown = {
+                                st_base + pr->data_off[SC_EXP_DOWN],
+                                xf->dst.slot_offset + l0 + l1,
+                                pr->loc[SC_EXP_DOWN].logical_len
+                            };
+                            vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, 1U, &rdown);
+                            eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
+                            if (eng->gpu_exp_bda_ptr) {
+                                eng->gpu_exp_bda_ptr[pr->cache_layer * SC_N_EXPERTS + pr->eid] |= 2ULL;
+                            }
+                        } else {
+                            VkBufferCopy regs[SC_EXP_N_PROJS];
+                            uint64_t dst_cur = xf->dst.slot_offset;
+                            for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
+                                regs[p].srcOffset = st_base + pr->data_off[p];
+                                regs[p].dstOffset = dst_cur;
+                                regs[p].size      = pr->loc[p].logical_len;
+                                dst_cur += pr->loc[p].logical_len;
+                            }
+                            vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
                         }
-                        vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
                         gpu_copies++;
                     }
                 }
@@ -2825,6 +2933,7 @@ static void execute_promotions(
     }
 
     if (gpu_copies > 0 && cmd) {
+        cmd_barrier_compute_to_all(cmd);
         sc_vk_cmd_barrier_transfer_to_compute(cmd);
         uint64_t sv = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, sv);
@@ -3731,6 +3840,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
             LOAD_PIPE(eng->p_mv_q8_0_w64[ms],          "matvec_q8_0.spv",        sizeof(pc_matvec_t),    64U, &sim);
             LOAD_PIPE(eng->p_mv_q4_k_w64[ms],          "matvec_q4_k.spv",        sizeof(pc_matvec_t),    64U, &sim);
             LOAD_PIPE(eng->p_mv_q4_k_soa_w64[ms],      "matvec_q4_k.spv",        sizeof(pc_matvec_t),    64U, &sim_soa);
+            LOAD_PIPE(eng->p_mv_q4_k_multi3_w64[ms],   "matvec_q4_k_multi3.spv", sizeof(pc_mv_q4k_multi3_t), 64U, &sim);
             LOAD_PIPE(eng->p_mv_q5_k_w64[ms],          "matvec_q5_k.spv",        sizeof(pc_matvec_t),    64U, &sim);
             LOAD_PIPE(eng->p_lm_argmax_q4k_w64[ms],    "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim);
             LOAD_PIPE(eng->p_lm_argmax_q4k_soa_w64[ms],"lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim_soa);
@@ -3739,9 +3849,12 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
             LOAD_PIPE(eng->p_lm_topk_q4k_soa_w64[ms],  "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   64U, &sim_soa);
             LOAD_PIPE(eng->p_lm_topk_q5k_w64[ms],      "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   64U, &sim_q5k);
         }
-        LOAD_PIPE(eng->p_hc_up_mix[ms], "hc_up_mix.spv",   sizeof(pc_hc_up_mix_t), 32U, &sim);
+        LOAD_PIPE(eng->p_mv_q4_k_multi3[ms], "matvec_q4_k_multi3.spv", sizeof(pc_mv_q4k_multi3_t), 32U, &sim);
+        LOAD_PIPE(eng->p_hc_up_mix[ms],      "hc_up_mix.spv",          sizeof(pc_hc_up_mix_t),     32U, &sim);
     }
-    LOAD_PIPE(eng->p_hc_up_mix_pf, "hc_up_mix_prefill.spv", sizeof(pc_hc_up_mix_t), 32U, NULL);
+    LOAD_PIPE(eng->p_mv_f16_dual,  "matvec_f16_dual.spv",   sizeof(pc_mv_f16_dual_t),   32U, NULL);
+    LOAD_PIPE(eng->p_iq4xs_repack, "iq4xs_repack_soa.spv",  sizeof(pc_iq4xs_repack_t), 32U, NULL);
+    LOAD_PIPE(eng->p_hc_up_mix_pf, "hc_up_mix_prefill.spv", sizeof(pc_hc_up_mix_t),     32U, NULL);
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q4_k,   "gemm_q4_k.spv",      sizeof(pc_matvec_t),       32U, NULL);
     LOAD_PIPE(eng->p_gemm_q8_0,   "gemm_q8_0.spv",      sizeof(pc_matvec_t),       32U, NULL);
@@ -3965,12 +4078,24 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         set_err(err_buf, err_cap, "state_slab alloc (%llu B) failed", (unsigned long long)st_total);
         return -3;
     }
+    /* P8-5B: Q/K conv ping-pong buffer (3 * 4096 * 4 = 48 KiB/layer -> 1.44 MiB total) */
+    uint64_t qk_one = (uint64_t)(hp->ssm_conv_kernel - 1U) * (hp->ssm_state_size * hp->ssm_group_count * 2U) * 4ULL;
+    uint64_t qk_step = (qk_one + 63ULL) & ~63ULL;
+    uint64_t qk_total = (qk_step * (uint64_t)eng->n_recr + 4095ULL) & ~4095ULL;
+    if (qk_total < 4096ULL) qk_total = 4096ULL;
+    if (!sc_vk_slab_alloc(&eng->vk, qk_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->conv_alt_slab)) {
+        set_err(err_buf, err_cap, "conv_alt_slab alloc (%llu B) failed", (unsigned long long)qk_total);
+        return -3;
+    }
     /* Zero-copy O(1) state slot ring helpers (live_state_slot in [0..ckpt_cap]) */
     eng->live_state_slot = eng->ckpt_cap;
     for (uint32_t r = 0; r < eng->n_recr; ++r) {
-        eng->recr[r].ssm_bda  = eng->state_slab.bda + eng->recr[r].ssm_off;
-        eng->recr[r].conv_bda = eng->state_slab.bda + eng->recr[r].conv_off;
+        eng->recr[r].ssm_bda      = eng->state_slab.bda + eng->recr[r].ssm_off;
+        eng->recr[r].conv_bda     = eng->state_slab.bda + eng->recr[r].conv_off;
+        eng->recr[r].conv_alt_off = (uint64_t)r * qk_step;
+        eng->recr[r].conv_alt_bda = eng->conv_alt_slab.bda + eng->recr[r].conv_alt_off;
     }
+    memset(eng->conv_parity, 0, sizeof(eng->conv_parity));
     eng->ple_hist_bda = eng->state_slab.bda + eng->ple_hist_off;
 
     /* 3b. Allocate GPU MTP Checkpoint Ring (exact spec depth, 0 = disabled) in DEVICE_LOCAL */
@@ -4541,7 +4666,89 @@ static void set_live_state_slot(sc_engine_t *eng, uint32_t slot) {
     eng->ple_hist_bda = base_bda + eng->ple_hist_off;
 }
 
+static bool is_iq4xs_class_a(const sc_engine_t *eng, uint32_t il, uint32_t eid, bool is_q2k) {
+    if (is_q2k || !eng || !eng->gguf || il >= eng->hp.n_layers || eid >= SC_N_EXPERTS) return false;
+    if (eng->p_iq4xs_repack.pipeline == VK_NULL_HANDLE) return false;
+    const sc_slice_loc_t *lg = &eng->gguf->expert_loc[il][eid][SC_EXP_GATE];
+    const sc_slice_loc_t *lu = &eng->gguf->expert_loc[il][eid][SC_EXP_UP];
+    const sc_slice_loc_t *ld = &eng->gguf->expert_loc[il][eid][SC_EXP_DOWN];
+    return lg->ggml_type == SC_TYPE_IQ4_XS && lu->ggml_type == SC_TYPE_IQ4_XS &&
+           ld->ggml_type == SC_TYPE_Q4_K &&
+           lg->logical_len > 0U && lu->logical_len > 0U &&
+           (lg->logical_len % 136U) == 0U && (lu->logical_len % 136U) == 0U;
+}
+
+static void cmd_qsa_qkv_proj(
+    const sc_engine_t    *eng,
+    VkCommandBuffer       cmd,
+    const sc_gpu_layer_t *L,
+    VkDeviceAddress       x_f32,
+    VkDeviceAddress       x_q8,
+    VkDeviceAddress       q_out,
+    VkDeviceAddress       k_out,
+    VkDeviceAddress       v_out,
+    uint32_t              M
+) {
+    if (M >= 1U && M <= SC_MAX_BATCH_GPU &&
+        L->attn_q.type == SC_TYPE_Q4_K && L->attn_q.is_q4k_soa &&
+        L->attn_k.type == SC_TYPE_Q4_K && L->attn_k.is_q4k_soa &&
+        L->attn_v.type == SC_TYPE_Q4_K && L->attn_v.is_q4k_soa &&
+        L->attn_q.ne0 == L->attn_k.ne0 && L->attn_q.ne0 == L->attn_v.ne0 &&
+        eng->p_mv_q4_k_multi3[m_spec_idx(M)].pipeline != VK_NULL_HANDLE) {
+        const uint32_t ms = m_spec_idx(M);
+        const bool w64 = (L->attn_q.ne0 >= 2048U) && (eng->vk.max_subgroup_size >= 64U) &&
+                         (eng->p_mv_q4_k_multi3_w64[ms].pipeline != VK_NULL_HANDLE);
+        const sc_vk_pipeline_t *p = w64 ? &eng->p_mv_q4_k_multi3_w64[ms] : &eng->p_mv_q4_k_multi3[ms];
+        uint32_t sg = p->subgroup_size ? p->subgroup_size : 32U;
+        uint32_t rpw = 128U / sg;
+        uint32_t n_tot = L->attn_q.ne1 + L->attn_k.ne1 + L->attn_v.ne1;
+        pc_mv_q4k_multi3_t pm = {
+            .w0_bda = L->attn_q.bda, .w1_bda = L->attn_k.bda, .w2_bda = L->attn_v.bda,
+            .x_bda = x_q8,
+            .y0_bda = q_out, .y1_bda = k_out, .y2_bda = v_out,
+            .N0 = L->attn_q.ne1, .N1 = L->attn_k.ne1, .N2 = L->attn_v.ne1,
+            .K = L->attn_q.ne0, .M = M, .pad = 0U
+        };
+        sc_vk_cmd_dispatch(cmd, p, &pm, (n_tot + rpw - 1U) / rpw, 1U, 1U);
+        return;
+    }
+    cmd_matvec(eng, cmd, &L->attn_q, x_f32, x_q8, q_out, M, 0U, 1.0f);
+    cmd_matvec(eng, cmd, &L->attn_k, x_f32, x_q8, k_out, M, 0U, 1.0f);
+    cmd_matvec(eng, cmd, &L->attn_v, x_f32, x_q8, v_out, M, 0U, 1.0f);
+}
+
+static bool flush_conv_alt_to_state(sc_engine_t *eng) {
+    bool any = false;
+    for (uint32_t il = 0U; il < eng->hp.n_layers && il < SC_N_LAYERS; ++il) {
+        if (eng->hp.recurrent_layers[il] && eng->conv_parity[il]) { any = true; break; }
+    }
+    if (!any || eng->conv_alt_slab.buffer == VK_NULL_HANDLE) return true;
+    uint64_t live_off = 0ULL;
+    VkBuffer live_buf = state_slot_buf(eng, eng->live_state_slot, &live_off, NULL);
+    const uint32_t k_rows = eng->hp.ssm_conv_kernel - 1U;
+    const uint64_t qk_row = (uint64_t)(eng->hp.ssm_state_size * eng->hp.ssm_group_count * 2U) * 4ULL;
+    const uint64_t full_row = qk_row + (uint64_t)(eng->hp.ssm_state_size * eng->hp.ssm_time_step_rank) * 4ULL;
+    VkCommandBuffer cmd = comp_begin(eng);
+    for (uint32_t il = 0U; il < eng->hp.n_layers && il < SC_N_LAYERS; ++il) {
+        if (!eng->hp.recurrent_layers[il] || !eng->conv_parity[il]) continue;
+        const sc_gpu_recr_t *rs = &eng->recr[eng->recr_slot[il]];
+        VkBufferCopy regs[4];
+        for (uint32_t r = 0U; r < k_rows && r < 4U; ++r) {
+            regs[r].srcOffset = rs->conv_alt_off + (uint64_t)r * qk_row;
+            regs[r].dstOffset = live_off + rs->conv_off + (uint64_t)r * full_row;
+            regs[r].size      = qk_row;
+        }
+        vkCmdCopyBuffer(cmd, eng->conv_alt_slab.buffer, live_buf, (k_rows < 4U ? k_rows : 4U), regs);
+        eng->conv_parity[il] = 0U;
+    }
+    sc_vk_cmd_barrier_transfer_to_compute(cmd);
+    uint64_t v = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+    comp_wait(eng, v);
+    return true;
+}
+
 static bool ensure_live_in_state_slab(sc_engine_t *eng) {
+    flush_conv_alt_to_state(eng);
     if (eng->live_state_slot == eng->ckpt_cap) return true;
     uint64_t src_off = 0ULL;
     VkBuffer src_buf = state_slot_buf(eng, eng->live_state_slot, &src_off, NULL);
@@ -4589,6 +4796,7 @@ static bool grow_kv_one_chunk(sc_engine_t *eng) {
             uint32_t ee = (uint32_t)(ev_keys[i] & 0xFFU);
             if (el < SC_N_LAYERS) {
                 eng->in_cache_q2k[el][ee] = 0U;
+                eng->in_cache_soa[el][ee] = 0U;
                 if (eng->gpu_exp_bda_ptr) eng->gpu_exp_bda_ptr[el * SC_N_EXPERTS + ee] = 0ULL;
             }
         }
@@ -4624,8 +4832,9 @@ static bool grow_kv_one_chunk(sc_engine_t *eng) {
             }
             if (eng->gpu_exp_bda_ptr && xf->layer < SC_N_LAYERS) {
                 uint64_t qf = eng->in_cache_q2k[xf->layer][xf->expert_id] ? 1ULL : 0ULL;
+                uint64_t sf = eng->in_cache_soa[xf->layer][xf->expert_id] ? 2ULL : 0ULL;
                 uint64_t val = (xf->dst.tier == SC_TIER_1A || xf->dst.tier == SC_TIER_1B)
-                             ? (xf->dst.gpu_bda | qf) : 0ULL;
+                             ? (xf->dst.gpu_bda | qf | sf) : 0ULL;
                 eng->gpu_exp_bda_ptr[(uint32_t)xf->layer * SC_N_EXPERTS + xf->expert_id] = val;
             }
         }
@@ -4718,6 +4927,7 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     eng->ckpt_count          = 0U;
     eng->in_mtp_draft        = false;
     eng->pending_ffn_combine = false;
+    memset(eng->conv_parity, 0, sizeof(eng->conv_parity));
     if (eng->reap) eng->reap->pend_valid = false;
 }
 
@@ -4782,14 +4992,16 @@ static void sync_gpu_exp_bda_plan(
     for (uint32_t j = 0U; j < pl->n_xfers; ++j) {
         const sc_cache_xfer_t *xf = &pl->xfers[j];
         if (xf->layer >= SC_N_LAYERS) continue;
-        uint64_t qf = 0ULL;
+        uint64_t qf = 0ULL, sf = 0ULL;
         if (xf->kind == SC_XFER_LOAD_NVME && xf->layer == (uint8_t)cl && xf->expert_id == (uint8_t)eid) {
             qf = is_q2k ? 1ULL : 0ULL;
+            sf = 0ULL; /* set explicitly only after actual repack */
         } else {
             qf = eng->in_cache_q2k[xf->layer][xf->expert_id] ? 1ULL : 0ULL;
+            sf = eng->in_cache_soa[xf->layer][xf->expert_id] ? 2ULL : 0ULL;
         }
         uint64_t val = (xf->dst.tier == SC_TIER_1A || xf->dst.tier == SC_TIER_1B)
-                     ? (xf->dst.gpu_bda | qf) : 0ULL;
+                     ? (xf->dst.gpu_bda | qf | sf) : 0ULL;
         eng->gpu_exp_bda_ptr[(uint32_t)xf->layer * SC_N_EXPERTS + xf->expert_id] = val;
     }
 }
@@ -5027,17 +5239,41 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
                 const sc_vk_slab_t *ds = cache_slab_for(eng, SC_TIER_1A, it->dst.pool, it->dst.slab_id);
                 if (ds) {
                     if (cmd == VK_NULL_HANDLE) cmd = comp_begin(eng);
-                    uint64_t st_base = (uint64_t)s * SC_STAGING_SLOT_BYTES;
-                    VkBufferCopy regs[SC_EXP_N_PROJS];
-                    uint64_t dst_cur = it->dst.slot_offset;
-                    for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
-                        regs[pr].srcOffset = st_base + it->data_off[pr];
-                        regs[pr].dstOffset = dst_cur;
-                        regs[pr].size      = it->loc[pr].logical_len;
-                        dst_cur           += it->loc[pr].logical_len;
-                        total_bytes       += it->loc[pr].logical_len;
+                    bool do_rp = is_iq4xs_class_a(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
+                    if (do_rp) {
+                        if (!did_h2g) { cmd_barrier_host_to_gpu(cmd); did_h2g = true; }
+                        uint32_t l0 = it->loc[SC_EXP_GATE].logical_len;
+                        uint32_t l1 = it->loc[SC_EXP_UP].logical_len;
+                        uint32_t l2 = it->loc[SC_EXP_DOWN].logical_len;
+                        uint32_t nb0 = l0 / 136U, nb1 = l1 / 136U;
+                        uint32_t nbm = (nb0 > nb1) ? nb0 : nb1;
+                        VkDeviceAddress sb = staging_slot_bda(eng, s);
+                        VkDeviceAddress db = ds->bda + it->dst.slot_offset;
+                        pc_iq4xs_repack_t rp = {
+                            .src0_bda = sb + it->data_off[SC_EXP_GATE], .dst0_bda = db,
+                            .src1_bda = sb + it->data_off[SC_EXP_UP],   .dst1_bda = db + l0,
+                            .n_blks0  = nb0, .n_blks1 = nb1
+                        };
+                        sc_vk_cmd_dispatch(cmd, &eng->p_iq4xs_repack, &rp, (nbm + 7U) / 8U, 2U, 1U);
+                        VkBufferCopy rdown = { (uint64_t)s * SC_STAGING_SLOT_BYTES + it->data_off[SC_EXP_DOWN],
+                                               it->dst.slot_offset + l0 + l1, l2 };
+                        vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, 1U, &rdown);
+                        total_bytes += (uint64_t)l0 + l1 + l2;
+                        eng->in_cache_soa[it->cl][it->eid] = 1U;
+                        if (eng->gpu_exp_bda_ptr) eng->gpu_exp_bda_ptr[it->cl * SC_N_EXPERTS + it->eid] |= 2ULL;
+                    } else {
+                        uint64_t st_base = (uint64_t)s * SC_STAGING_SLOT_BYTES;
+                        VkBufferCopy regs[SC_EXP_N_PROJS];
+                        uint64_t dst_cur = it->dst.slot_offset;
+                        for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
+                            regs[pr].srcOffset = st_base + it->data_off[pr];
+                            regs[pr].dstOffset = dst_cur;
+                            regs[pr].size      = it->loc[pr].logical_len;
+                            dst_cur           += it->loc[pr].logical_len;
+                            total_bytes       += it->loc[pr].logical_len;
+                        }
+                        vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
                     }
-                    vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
                 }
             }
         }
@@ -5061,10 +5297,21 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
             } else if (it->dst.tier != SC_TIER_1A && it->dst.host_ptr != NULL) {
                 uint8_t       *dst_p = (uint8_t *)it->dst.host_ptr;
                 const uint8_t *src_p = staging_slot_ptr(eng, s);
+                bool do_rp = is_iq4xs_class_a(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
                 for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
-                    memcpy(dst_p, src_p + it->data_off[pr], it->loc[pr].logical_len);
+                    if (do_rp && pr < 2U) {
+                        iq4xs_repack_soa_cpu(dst_p, src_p + it->data_off[pr], it->loc[pr].logical_len);
+                    } else {
+                        memcpy(dst_p, src_p + it->data_off[pr], it->loc[pr].logical_len);
+                    }
                     dst_p       += it->loc[pr].logical_len;
                     total_bytes += it->loc[pr].logical_len;
+                }
+                if (do_rp) {
+                    eng->in_cache_soa[it->cl][it->eid] = 1U;
+                    if (it->dst.tier == SC_TIER_1B && eng->gpu_exp_bda_ptr) {
+                        eng->gpu_exp_bda_ptr[it->cl * SC_N_EXPERTS + it->eid] |= 2ULL;
+                    }
                 }
             }
         }
@@ -5302,9 +5549,8 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
                 cmd_matvec(eng, c0, &L->ssm_beta_alpha, eng->bda_cur, eng->bda_cur_q8, eng->bda_b2, M, 0U, 1.0f);
                 sc_vk_cmd_barrier_compute(c0);
             } else {
-                cmd_matvec(eng, c0, &L->attn_q, eng->bda_cur, eng->bda_cur_q8, eng->bda_b0,      M, 0U, 1.0f);
-                cmd_matvec(eng, c0, &L->attn_k, eng->bda_cur, eng->bda_cur_q8, eng->rb_k_cur_bda, M, 0U, 1.0f);
-                cmd_matvec(eng, c0, &L->attn_v, eng->bda_cur, eng->bda_cur_q8, eng->rb_v_cur_bda, M, 0U, 1.0f);
+                cmd_qsa_qkv_proj(eng, c0, L, eng->bda_cur, eng->bda_cur_q8,
+                                 eng->bda_b0, eng->rb_k_cur_bda, eng->rb_v_cur_bda, M);
             }
             if (vkEndCommandBuffer(c0) != VK_SUCCESS) { all_ok = false; break; }
 
@@ -5708,6 +5954,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_slab_free(&eng->vk, &eng->bar_slab);
     sc_vk_slab_free(&eng->vk, &eng->scratch_slab);
     sc_vk_slab_free(&eng->vk, &eng->ckpt_slab);
+    sc_vk_slab_free(&eng->vk, &eng->conv_alt_slab);
     sc_vk_slab_free(&eng->vk, &eng->state_slab);
     for (uint32_t s = 0; s < eng->n_kv_slabs; ++s)  sc_vk_slab_free(&eng->vk, &eng->kv_slabs[s]);
     for (uint32_t c = 0; c < SC_KV_MAX_CHUNKS; ++c) {
@@ -5756,7 +6003,11 @@ void sc_engine_destroy(sc_engine_t *eng) {
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_multi3[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_multi3_w64[ms]);
     }
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_f16_dual);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_iq4xs_repack);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix_pf);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k);
@@ -5880,6 +6131,7 @@ static bool cmd_requant_mtp_batch_gpu(
 static void cmd_dispatch_expert_batch(
     const sc_engine_t     *eng,
     VkCommandBuffer        cmd,
+    uint32_t               cl,
     uint32_t               exp_class,
     const sc_active_exp_t *act,
     const uint32_t        *u_list,
@@ -5931,10 +6183,12 @@ static void cmd_dispatch_expert_batch(
             g_b = a->cslot.gpu_bda;
             u_b = g_b + a->loc[SC_EXP_GATE].logical_len;
             d_b = u_b + a->loc[SC_EXP_UP].logical_len;
+            if (exp_class == 0U && !a->is_q2k && eng->in_cache_soa[cl][a->eid] != 0U) g_b |= 1ULL;
         } else if (a->is_hit_t2) {
             g_b = staging_slot_bda(eng, a->st_slot);
             u_b = g_b + a->loc[SC_EXP_GATE].logical_len;
             d_b = u_b + a->loc[SC_EXP_UP].logical_len;
+            if (exp_class == 0U && !a->is_q2k && eng->in_cache_soa[cl][a->eid] != 0U) g_b |= 1ULL;
         } else {
             VkDeviceAddress sb = staging_slot_bda(eng, a->st_slot);
             g_b = sb + a->data_off[SC_EXP_GATE];
@@ -6261,10 +6515,13 @@ static bool record_promotions_inline(
                     double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
                     uint32_t seg_lens[SC_EXP_N_PROJS];
                     for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) seg_lens[p] = pr->loc[p].logical_len;
+                    bool do_rp = is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
+                                                  eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
                     promo_pool_wait_dst(&eng->promo_pool, xf->dst.host_ptr);
                     promo_pool_enqueue_async(&eng->promo_pool, xf->dst.host_ptr,
                                              staging_slot_ptr(eng, pr->st_slot),
-                                             SC_EXP_N_PROJS, pr->data_off, seg_lens, pr->st_slot);
+                                             SC_EXP_N_PROJS, pr->data_off, seg_lens, pr->st_slot, do_rp);
+                    if (do_rp) eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
                     if (eng->cfg.enable_profile) eng->prof_promo_st_ms += now_ms(eng) - t0;
                 }
             }
@@ -6372,6 +6629,7 @@ static bool record_promotions_inline(
         }
     }
     bool need_post_demote_barrier = has_demotes || need_post_b0_barrier;
+    bool did_repack_gpu = false;
     typedef struct { uint8_t tier, pool; uint16_t slab; uint64_t off; } sc_dst_key_t;
     sc_dst_key_t written_dsts[SC_MAX_BATCH_GPU * 16U];
     uint32_t n_written = 0U;
@@ -6396,21 +6654,51 @@ static bool record_promotions_inline(
                             alias = true; break;
                         }
                     }
+                    bool do_rp = !use_async_q1 && is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
+                                                                   eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
                     if (gpu_copies == 0U && !use_async_q1) {
-                        sc_vk_cmd_barrier_compute_to_transfer(bcmd);
+                        if (do_rp) sc_vk_cmd_barrier_compute(bcmd);
+                        else       sc_vk_cmd_barrier_compute_to_transfer(bcmd);
                     } else if (need_post_demote_barrier || alias) {
-                        cmd_barrier_transfer(bcmd);
+                        if (do_rp || did_repack_gpu) cmd_barrier_compute_to_all(bcmd);
+                        else                         cmd_barrier_transfer(bcmd);
                         need_post_demote_barrier = false;
                     }
-                    VkBufferCopy regs[SC_EXP_N_PROJS];
-                    uint64_t dst_cur = xf->dst.slot_offset;
-                    for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
-                        regs[p].srcOffset = st_base + pr->data_off[p];
-                        regs[p].dstOffset = dst_cur;
-                        regs[p].size      = pr->loc[p].logical_len;
-                        dst_cur += pr->loc[p].logical_len;
+                    if (do_rp) {
+                        uint32_t l0 = pr->loc[SC_EXP_GATE].logical_len;
+                        uint32_t l1 = pr->loc[SC_EXP_UP].logical_len;
+                        uint32_t nb0 = l0 / 136U, nb1 = l1 / 136U;
+                        uint32_t nbm = (nb0 > nb1) ? nb0 : nb1;
+                        VkDeviceAddress sb = staging_slot_bda(eng, st);
+                        VkDeviceAddress db = ds->bda + xf->dst.slot_offset;
+                        pc_iq4xs_repack_t rp = {
+                            .src0_bda = sb + pr->data_off[SC_EXP_GATE], .dst0_bda = db,
+                            .src1_bda = sb + pr->data_off[SC_EXP_UP],   .dst1_bda = db + l0,
+                            .n_blks0  = nb0, .n_blks1 = nb1
+                        };
+                        sc_vk_cmd_dispatch(bcmd, &eng->p_iq4xs_repack, &rp, (nbm + 7U) / 8U, 2U, 1U);
+                        VkBufferCopy rdown = {
+                            st_base + pr->data_off[SC_EXP_DOWN],
+                            xf->dst.slot_offset + l0 + l1,
+                            pr->loc[SC_EXP_DOWN].logical_len
+                        };
+                        vkCmdCopyBuffer(bcmd, eng->staging_slab.buffer, ds->buffer, 1U, &rdown);
+                        eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
+                        if (eng->gpu_exp_bda_ptr) {
+                            eng->gpu_exp_bda_ptr[pr->cache_layer * SC_N_EXPERTS + pr->eid] |= 2ULL;
+                        }
+                        did_repack_gpu = true;
+                    } else {
+                        VkBufferCopy regs[SC_EXP_N_PROJS];
+                        uint64_t dst_cur = xf->dst.slot_offset;
+                        for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
+                            regs[p].srcOffset = st_base + pr->data_off[p];
+                            regs[p].dstOffset = dst_cur;
+                            regs[p].size      = pr->loc[p].logical_len;
+                            dst_cur += pr->loc[p].logical_len;
+                        }
+                        vkCmdCopyBuffer(bcmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
                     }
-                    vkCmdCopyBuffer(bcmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
                     if (xf->dst.tier == SC_TIER_1B && xf->dst.host_ptr) {
                         if (use_async_q1) {
                             if (q1_t1b_wait_n < SC_OPEN_T1B_WAIT_MAX) q1_t1b_wait_ptrs[q1_t1b_wait_n++] = xf->dst.host_ptr;
@@ -6479,7 +6767,10 @@ static bool record_promotions_inline(
         eng->pending_xfer_wait = xsig;
         return false;
     }
-    if (gpu_copies > 0U) {
+    if (did_repack_gpu) {
+        cmd_barrier_compute_to_all(cmd);
+        if (gpu_copies > 0U) sc_vk_cmd_barrier_transfer_to_compute(cmd);
+    } else if (gpu_copies > 0U) {
         sc_vk_cmd_barrier_transfer_to_compute(cmd);
     } else if (need_compute_barrier) {
         sc_vk_cmd_barrier_compute(cmd);
@@ -6501,9 +6792,11 @@ static void append_miss_promo(
         if (pr->plan.evicted_any) {
             eng->in_cache[pr->plan.evicted_layer][pr->plan.evicted_expert]     = 0U;
             eng->in_cache_q2k[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
+            eng->in_cache_soa[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
         }
         eng->in_cache[cl][a->eid]     = 1U;
         eng->in_cache_q2k[cl][a->eid] = a->is_q2k ? 1U : 0U;
+        eng->in_cache_soa[cl][a->eid] = 0U;
         sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
         pr->st_slot             = a->st_slot;
         pr->src_is_padded       = true;
@@ -6742,36 +7035,62 @@ static int run_gpu_layer(
             sc_vk_cmd_barrier_compute(cmd);
         }
 
-        /* Coalesced 256-thread Wave32 DeltaNet mode 0 + mode 1 with inline register checkpointing & Q8_1 output! */
+        /* Coalesced 256-thread Wave32 DeltaNet mode 2 (fused dn0+dn1 via Q/K ping-pong) + inline ckpt & Q8_1! */
         const uint32_t dn_save = (save_ckpts && n_save > 0U && eng->ckpt_cap > 0U && eng->ckpt_slab.buffer != VK_NULL_HANDLE) ? n_save : 0U;
         const uint64_t ck_base_bda = dn_save ? (eng->ckpt_slab.bda + (uint64_t)ckpt_base * eng->state_slab.size) : 0ULL;
-
-        pc_deltanet_ckpt_t dn0 = {
-            .qkv_in_bda = eng->bda_b0, .qkv_out_bda = eng->bda_b3,
-            .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
-            .M = M, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
-            .ckpt_bda = dn_save ? (ck_base_bda + rs->conv_off) : 0ULL,
-            .ckpt_stride = eng->state_slab.size, .n_save = dn_save, .out_q8 = 0U
-        };
-        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
-        sc_vk_cmd_barrier_compute(cmd);
-
         const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
-        pc_deltanet_ckpt_t dn1 = {
-            .qkv_in_bda   = eng->bda_b3,
-            .qkv_out_bda  = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
-            .state_bda    = rs->ssm_bda,
-            .w_conv_or_z  = eng->bda_b0,
-            .ba_bda       = eng->bda_b2,
-            .ssm_dt_bda   = L->ssm_dt,
-            .ssm_a_bda    = L->ssm_a,
-            .ssm_norm_bda = L->ssm_norm,
-            .M = M, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
-            .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
-            .ckpt_stride = eng->state_slab.size, .n_save = dn_save, .out_q8 = ssm_q8 ? 1U : 0U
-        };
-        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn1, hp->ssm_time_step_rank, 1U, 1U);
-        sc_vk_cmd_barrier_compute(cmd);
+        const bool use_dn_fused = (eng->conv_alt_slab.buffer != VK_NULL_HANDLE) &&
+                                  (hp->ssm_group_count == 16U) && (hp->ssm_time_step_rank == 32U) &&
+                                  (hp->ssm_state_size == 128U) && (hp->ssm_conv_kernel == 4U);
+        if (use_dn_fused) {
+            pc_deltanet_ckpt_t dn2 = {
+                .qkv_in_bda   = eng->bda_b0,
+                .qkv_out_bda  = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
+                .state_bda    = rs->ssm_bda,
+                .w_conv_or_z  = L->ssm_conv1d,
+                .ba_bda       = eng->bda_b2,
+                .ssm_dt_bda   = L->ssm_dt,
+                .ssm_a_bda    = L->ssm_a,
+                .ssm_norm_bda = L->ssm_norm,
+                .M = M, .mode = 2U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                .ckpt_bda     = ck_base_bda + rs->ssm_off,
+                .ckpt_stride  = eng->state_slab.size,
+                .n_save       = dn_save,
+                .out_q8       = ssm_q8 ? 1U : 0U,
+                .conv_alt_bda = rs->conv_alt_bda,
+                .conv_rel_off = (int32_t)((int64_t)rs->conv_off - (int64_t)rs->ssm_off),
+                .conv_parity  = eng->conv_parity[il]
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn2, hp->ssm_time_step_rank, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+            eng->conv_parity[il] ^= 1U;
+        } else {
+            pc_deltanet_ckpt_t dn0 = {
+                .qkv_in_bda = eng->bda_b0, .qkv_out_bda = eng->bda_b3,
+                .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
+                .M = M, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                .ckpt_bda = dn_save ? (ck_base_bda + rs->conv_off) : 0ULL,
+                .ckpt_stride = eng->state_slab.size, .n_save = dn_save, .out_q8 = 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            pc_deltanet_ckpt_t dn1 = {
+                .qkv_in_bda   = eng->bda_b3,
+                .qkv_out_bda  = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
+                .state_bda    = rs->ssm_bda,
+                .w_conv_or_z  = eng->bda_b0,
+                .ba_bda       = eng->bda_b2,
+                .ssm_dt_bda   = L->ssm_dt,
+                .ssm_a_bda    = L->ssm_a,
+                .ssm_norm_bda = L->ssm_norm,
+                .M = M, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
+                .ckpt_stride = eng->state_slab.size, .n_save = dn_save, .out_q8 = ssm_q8 ? 1U : 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn1, hp->ssm_time_step_rank, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+        }
 
         /* ssm_out: tmp_q8 (or b4) -> out (deferred into cb_post_attn when use_post_cb) */
         if (!use_post_cb) {
@@ -6789,9 +7108,8 @@ static int run_gpu_layer(
         const VkDeviceAddress cur_q8 = eng->bda_cur_q8;
 
         if (!use_cbs) {
-            cmd_matvec(eng, cmd, &L->attn_q, eng->bda_cur, cur_q8, eng->bda_b0, M, 0U, 1.0f);
-            cmd_matvec(eng, cmd, &L->attn_k, eng->bda_cur, cur_q8, eng->rb_k_cur_bda, M, 0U, 1.0f);
-            cmd_matvec(eng, cmd, &L->attn_v, eng->bda_cur, cur_q8, eng->rb_v_cur_bda, M, 0U, 1.0f);
+            cmd_qsa_qkv_proj(eng, cmd, L, eng->bda_cur, cur_q8,
+                             eng->bda_b0, eng->rb_k_cur_bda, eng->rb_v_cur_bda, M);
         }
 
         uint32_t n_pool_total = (kpool > 0U) ? ((pos + M) / kpool) : 0U;
@@ -6799,10 +7117,29 @@ static int run_gpu_layer(
         uint32_t new_pools[4], n_new_pools = 0;
         int32_t  new_ppos[4];
         if (kpool > 0U && L->idx_k_proj.bda && L->idx_q_proj.bda) {
-            emit_idx_k_proj_ring(eng, cmd, &L->idx_k_proj, eng->bda_cur, cur_q8,
-                                 qc->idx_raw_bda, hp->idx_key_length, pos, M);
-            if (n_pool_total > top_k_pools) {
-                cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, cur_q8, eng->bda_b1, M, 0U, 1.0f);
+            const uint32_t r_off = pos & SC_IDX_RAW_RING_MASK;
+            if (n_pool_total > top_k_pools && r_off + M <= SC_IDX_RAW_RING &&
+                L->idx_k_proj.type == SC_TYPE_F16 && L->idx_q_proj.type == SC_TYPE_F16 &&
+                L->idx_k_proj.ne0 == L->idx_q_proj.ne0 && (L->idx_k_proj.ne0 & 3U) == 0U &&
+                M <= SC_MAX_BATCH_GPU && eng->p_mv_f16_dual.pipeline != VK_NULL_HANDLE) {
+                uint32_t sg  = eng->p_mv_f16_dual.subgroup_size ? eng->p_mv_f16_dual.subgroup_size : 32U;
+                uint32_t rpw = 128U / sg;
+                uint32_t n_tot = L->idx_k_proj.ne1 + L->idx_q_proj.ne1;
+                pc_mv_f16_dual_t pd = {
+                    .w0_bda = L->idx_k_proj.bda, .w1_bda = L->idx_q_proj.bda,
+                    .x_bda  = eng->bda_cur,
+                    .y0_bda = qc->idx_raw_bda + (uint64_t)r_off * (uint64_t)hp->idx_key_length * 4ULL,
+                    .y1_bda = eng->bda_b1,
+                    .N0 = L->idx_k_proj.ne1, .N1 = L->idx_q_proj.ne1,
+                    .K  = L->idx_k_proj.ne0, .M  = M
+                };
+                sc_vk_cmd_dispatch(cmd, &eng->p_mv_f16_dual, &pd, (n_tot + rpw - 1U) / rpw, 1U, 1U);
+            } else {
+                emit_idx_k_proj_ring(eng, cmd, &L->idx_k_proj, eng->bda_cur, cur_q8,
+                                     qc->idx_raw_bda, hp->idx_key_length, pos, M);
+                if (n_pool_total > top_k_pools) {
+                    cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, cur_q8, eng->bda_b1, M, 0U, 1.0f);
+                }
             }
             for (uint32_t m = 0; m < M; ++m) {
                 uint32_t pt = pos + m;
@@ -7474,7 +7811,7 @@ static int run_gpu_layer(
         cmd_ts_mark(eng, cmd, 0U);
         cmd_barrier_host_to_gpu(cmd);
         if (has_wave_a) {
-            cmd_dispatch_expert_batch(eng, cmd, exp_class, act, wave_a_list, n_wave_a, M,
+            cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, wave_a_list, n_wave_a, M,
                                       do_shexp_host, shexp_s0_done, L, shexp_is_q8, shexp_g);
         }
     } else {
@@ -7486,7 +7823,7 @@ static int run_gpu_layer(
             cmd_ts_reset_range(eng, cmd, q0, 2U);
             cmd_ts_mark(eng, cmd, q0);
             cmd_barrier_host_to_gpu(cmd);
-            cmd_dispatch_expert_batch(eng, cmd, exp_class, act, wave_a_list, n_wave_a, M,
+            cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, wave_a_list, n_wave_a, M,
                                       do_shexp_host, shexp_s0_done, L, shexp_is_q8, shexp_g);
             cmd_ts_mark(eng, cmd, q0 + 1U);
             (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -7536,7 +7873,7 @@ static int run_gpu_layer(
                 if (use_ts) { cmd_ts_reset_range(eng, cmd, q0, 2U); cmd_ts_mark(eng, cmd, q0); }
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
                                           false, false, L, shexp_is_q8, shexp_g);
                 if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
                 (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -7546,7 +7883,7 @@ static int run_gpu_layer(
                 cmd_ts_mark(eng, cmd, 0U);
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
                                           false, false, L, shexp_is_q8, shexp_g);
             }
         }
@@ -7600,7 +7937,7 @@ static int run_gpu_layer(
                 if (use_ts) { cmd_ts_reset_range(eng, cmd, q0, 2U); cmd_ts_mark(eng, cmd, q0); }
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
                                           false, false, L, shexp_is_q8, shexp_g);
                 if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
                 (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -7610,7 +7947,7 @@ static int run_gpu_layer(
                 cmd_ts_mark(eng, cmd, 0U);
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
+                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
                                           false, false, L, shexp_is_q8, shexp_g);
             }
         }
@@ -8503,6 +8840,7 @@ static int forward_prefill_chunk_gpu(
     }
 
     /* Upload initial bar_pf_res -> scratch_slab (off_pf_res_hc) (+ optional pre-step ckpt0 snapshot) */
+    flush_conv_alt_to_state(eng);
     VkCommandBuffer cmd = comp_begin(eng);
     if (save_ckpts && save_pre_ckpt0 && eng->ckpt_cap >= 1U) {
         VkBufferCopy c_pre = { 0ULL, 0ULL, eng->state_slab.size };
@@ -9156,6 +9494,7 @@ static int forward_prefill_chunk_gpu(
                 VkDeviceAddress g_b = e->cslot.gpu_bda;
                 VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
                 VkDeviceAddress d_b = u_b + e->loc[SC_EXP_UP].logical_len;
+                if (exp_class == 0U && !e->is_q2k && eng->in_cache_soa[cl][e->eid] != 0U) g_b |= 1ULL;
                 build_pf_exp_descs_split(eng, e, g_b, u_b, d_b, descs_base, &desc_used, gdescs_base, &gdesc_used);
             }
             wa_cnt[q2p]  = desc_used  - wa_off[q2p];
@@ -9233,6 +9572,7 @@ static int forward_prefill_chunk_gpu(
                     VkDeviceAddress g_b = staging_slot_bda(eng, base_s + k);
                     VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
                     VkDeviceAddress d_b = u_b + e->loc[SC_EXP_UP].logical_len;
+                    if (exp_class == 0U && !e->is_q2k && eng->in_cache_soa[cl][e->eid] != 0U) g_b |= 1ULL;
                     build_pf_exp_descs_split(eng, e, g_b, u_b, d_b, descs_base, &desc_used, gdescs_base, &gdesc_used);
                 }
                 t2_cnt[q2p]  = desc_used  - t2_off[q2p];
@@ -9335,9 +9675,11 @@ static int forward_prefill_chunk_gpu(
                     if (pr->plan.evicted_any) {
                         eng->in_cache[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
                         eng->in_cache_q2k[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
+                        eng->in_cache_soa[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
                     }
                     eng->in_cache[cl][e->eid]     = 1U;
                     eng->in_cache_q2k[cl][e->eid] = e->is_q2k ? 1U : 0U;
+                    eng->in_cache_soa[cl][e->eid] = 0U;
                     sync_gpu_exp_bda_plan(eng, &pr->plan, cl, e->eid, e->is_q2k);
                     pr->st_slot       = base + k;
                     pr->src_is_padded = true;
@@ -10160,6 +10502,7 @@ int sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap)
     markov_drain_unused(eng);
 
     /* Copy live state slot -> staging_slab -> host VirtualAlloc in <= 64 MiB chunks */
+    flush_conv_alt_to_state(eng);
     uint64_t live_off = 0ULL;
     VkBuffer live_buf = state_slot_buf(eng, eng->live_state_slot, &live_off, NULL);
     uint64_t done = 0;
@@ -10231,6 +10574,7 @@ int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t 
     eng->ple_prev_tok[1] = snap->ple_prev_tok[1];
     eng->ckpt_count      = 0U;
     eng->in_mtp_draft    = false;
+    memset(eng->conv_parity, 0, sizeof(eng->conv_parity));
     return 0;
 }
 
@@ -10266,6 +10610,7 @@ int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
         if (found != UINT32_MAX && eng->ckpt_slab.buffer != VK_NULL_HANDLE) {
             /* Zero-copy O(1) slot swap: promote ckpt_ring_slot[found] directly as live state! */
             set_live_state_slot(eng, eng->ckpt_ring_slot[found]);
+            memset(eng->conv_parity, 0, sizeof(eng->conv_parity));
             eng->pos             = new_pos;
             eng->ple_prev_tok[0] = eng->ckpt_ple_prev[found][0];
             eng->ple_prev_tok[1] = eng->ckpt_ple_prev[found][1];

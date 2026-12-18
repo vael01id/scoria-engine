@@ -6,6 +6,8 @@
  *   mode = 0 (CONV_SILU_L2NORM + optional ckpt_conv): Dispatch gx = 32 (2 heads/WG, 256 threads/WG)
  *   mode = 1 (Coalesced Wave32 Recurrence + optional ckpt_ssm + RMSNorm*sigmoid(z) + optional Q8_1):
  *            Dispatch gx = 32 (1 WG per V-head, 8 Wave32 subgroups, 2x MLP on 512B S4/CKS4 rows).
+ *   mode = 2 (P8-5B Fused mode 0 + mode 1 via Q/K conv ping-pong, eliminates dn0->dn1 barrier & b3 round-trip):
+ *            Dispatch gx = 32 (1 WG per V-head, w_conv_or_z=ssm_conv1d, Z=qkv_in_bda+8192).
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,7 +27,10 @@ layout(push_constant) uniform Push {
     uint64_t ckpt_bda;     /* base BDA of ckpt[ckpt_base + 0] for this layer's conv/ssm */
     uint64_t ckpt_stride;  /* state_slab.size in bytes */
     uint     n_save;       /* 0..M-1 */
-    uint     out_q8;       /* mode 1: 1 = emit BlockQ8_1 directly to qkv_out_bda */
+    uint     out_q8;       /* mode 1/2: 1 = emit BlockQ8_1 directly to qkv_out_bda */
+    uint64_t conv_alt_bda; /* mode 2: Q/K ping-pong conv buffer [3, 4096] F32 */
+    int      conv_rel_off; /* mode 2: byte delta (conv_off - ssm_off) inside state_slab & ckpt_slab */
+    uint     conv_parity;  /* mode 2: 0 = read state/write alt, 1 = read alt/write state */
 } pc;
 
 shared float s_sg[2][8];
@@ -90,13 +95,12 @@ void main() {
         return;
     }
 
-    /* mode == 1: Coalesced 256-thread (8 Wave32) recurrence + inline ckpt + RMSNorm*sigmoid(z) [+ Q8_1] */
+    /* mode == 1 or mode == 2: Coalesced 256-thread (8 Wave32) recurrence [+ fused conv] + inline ckpt + RMSNorm*sigmoid(z) [+ Q8_1] */
     uint h  = gl_WorkGroupID.x;
     uint kh = h % pc.n_k_heads;
 
-    F32Buf     QKV  = F32Buf(pc.qkv_in_bda);
     F32Vec4Buf S4   = F32Vec4Buf(pc.state_bda);
-    F32Buf     Z    = F32Buf(pc.w_conv_or_z);
+    F32Buf     Z    = F32Buf((pc.mode == 2u) ? pc.qkv_in_bda : pc.w_conv_or_z);
     F32Buf     BA   = F32Buf(pc.ba_bda);
     F32Buf     DT   = F32Buf(pc.ssm_dt_bda);
     F32Buf     A    = F32Buf(pc.ssm_a_bda);
@@ -117,22 +121,110 @@ void main() {
     float norm_w  = NORM.d[local_t];
     uint  h_base  = h * 128u * 32u;
 
-    /* Parallel 256T header load: sg 0..3 load s_q[0..M-1], sg 4..7 load s_k[0..M-1] via vec4 */
-    F32Vec4Buf QKV4 = F32Vec4Buf(pc.qkv_in_bda);
-    if (sg_id < pc.M) {
-        s_q[sg_id][lane] = QKV4.d[((sg_id * CONV_CH + kh * 128u) >> 2u) + lane];
-    } else if (sg_id >= 4u && (sg_id - 4u) < pc.M) {
-        uint mm = sg_id - 4u;
-        s_k[mm][lane] = QKV4.d[((mm * CONV_CH + K_OFF + kh * 128u) >> 2u) + lane];
-    }
-    for (uint mb = 0u; mb < pc.M; mb += 2u) {
-        uint mm = mb + half_id;
-        if (mm < pc.M) s_v[mm][local_t] = QKV.d[mm * CONV_CH + V_OFF + h * 128u + local_t];
-    }
-    if (tid < pc.M) {
-        float alpha = BA.d[tid * 64u + 32u + h];
-        s_beta[tid]  = sc_sigmoid(BA.d[tid * 64u + h]);
-        s_decay[tid] = exp(sc_softplus(alpha + dt_bias) * a_val);
+    if (pc.mode == 2u) {
+        uint64_t conv_bda = (pc.conv_rel_off >= 0)
+            ? (pc.state_bda + uint64_t(pc.conv_rel_off))
+            : (pc.state_bda - uint64_t(-pc.conv_rel_off));
+        uint64_t ck_conv_bda = (pc.n_save > 0u)
+            ? ((pc.conv_rel_off >= 0)
+                ? (pc.ckpt_bda + uint64_t(pc.conv_rel_off))
+                : (pc.ckpt_bda - uint64_t(-pc.conv_rel_off)))
+            : 0ul;
+        uint64_t qk_in_bda   = (pc.conv_parity == 0u) ? conv_bda        : pc.conv_alt_bda;
+        uint64_t qk_out_bda  = (pc.conv_parity == 0u) ? pc.conv_alt_bda : conv_bda;
+        uint     qk_in_str   = (pc.conv_parity == 0u) ? CONV_CH         : 4096u;
+        uint     qk_out_str  = (pc.conv_parity == 0u) ? 4096u           : CONV_CH;
+
+        F32Buf     QKV_IN = F32Buf(pc.qkv_in_bda);
+        F32Vec4Buf CW4    = F32Vec4Buf(pc.w_conv_or_z);
+        F32Buf     QK_IN  = F32Buf(qk_in_bda);
+        F32Buf     QK_OUT = F32Buf(qk_out_bda);
+
+        /* Pass 1: Q[kh] (half_id=0) & K[kh] (half_id=1) conv + SiLU + L2Norm -> s_q / s_k */
+        uint qc = half_id * K_OFF + kh * 128u + local_t;
+        float s0 = QK_IN.d[0u * qk_in_str + qc];
+        float s1 = QK_IN.d[1u * qk_in_str + qc];
+        float s2 = QK_IN.d[2u * qk_in_str + qc];
+        vec4  cw = CW4.d[qc];
+        for (uint m = 0u; m < pc.M; ++m) {
+            float s3  = QKV_IN.d[m * IN_STRIDE + qc];
+            float val = sc_silu(cw.x * s0 + cw.y * s1 + cw.z * s2 + cw.w * s3);
+            uint  sb  = m & 1u;
+            float sg_ss = subgroupAdd(val * val);
+            if (subgroupElect()) s_sg[sb][sg_id] = sg_ss;
+            barrier();
+            float ss = s_sg[sb][sg_base] + s_sg[sb][sg_base + 1u]
+                     + s_sg[sb][sg_base + 2u] + s_sg[sb][sg_base + 3u];
+            val *= inversesqrt(ss + pc.eps);
+            float v1 = subgroupShuffleXor(val, 1u);
+            float v2 = subgroupShuffleXor(val, 2u);
+            float v3 = subgroupShuffleXor(val, 3u);
+            if ((lane & 3u) == 0u) {
+                uint vi = sub_sg * 8u + (lane >> 2u);
+                if (half_id == 0u) s_q[m][vi] = vec4(val, v1, v2, v3);
+                else               s_k[m][vi] = vec4(val, v1, v2, v3);
+            }
+            if (m < pc.n_save && h < pc.n_k_heads) {
+                F32Buf CKC = F32Buf(ck_conv_bda + uint64_t(m) * pc.ckpt_stride);
+                CKC.d[0u * CONV_CH + qc] = s1;
+                CKC.d[1u * CONV_CH + qc] = s2;
+                CKC.d[2u * CONV_CH + qc] = s3;
+            }
+            s0 = s1; s1 = s2; s2 = s3;
+        }
+        if (h < pc.n_k_heads) {
+            QK_OUT.d[0u * qk_out_str + qc] = s0;
+            QK_OUT.d[1u * qk_out_str + qc] = s1;
+            QK_OUT.d[2u * qk_out_str + qc] = s2;
+        }
+
+        /* Pass 2: V[h] (half_id=0, strictly disjoint per WG) + beta/decay */
+        if (half_id == 0u) {
+            F32Buf CSTATE = F32Buf(conv_bda);
+            uint vc = V_OFF + h * 128u + local_t;
+            float vs0 = CSTATE.d[0u * CONV_CH + vc];
+            float vs1 = CSTATE.d[1u * CONV_CH + vc];
+            float vs2 = CSTATE.d[2u * CONV_CH + vc];
+            vec4  vcw = CW4.d[vc];
+            for (uint m = 0u; m < pc.M; ++m) {
+                float vs3 = QKV_IN.d[m * IN_STRIDE + vc];
+                s_v[m][local_t] = sc_silu(vcw.x * vs0 + vcw.y * vs1 + vcw.z * vs2 + vcw.w * vs3);
+                if (m < pc.n_save) {
+                    F32Buf CKC = F32Buf(ck_conv_bda + uint64_t(m) * pc.ckpt_stride);
+                    CKC.d[0u * CONV_CH + vc] = vs1;
+                    CKC.d[1u * CONV_CH + vc] = vs2;
+                    CKC.d[2u * CONV_CH + vc] = vs3;
+                }
+                vs0 = vs1; vs1 = vs2; vs2 = vs3;
+            }
+            CSTATE.d[0u * CONV_CH + vc] = vs0;
+            CSTATE.d[1u * CONV_CH + vc] = vs1;
+            CSTATE.d[2u * CONV_CH + vc] = vs2;
+        }
+        if (tid < pc.M) {
+            float alpha = BA.d[tid * 64u + 32u + h];
+            s_beta[tid]  = sc_sigmoid(BA.d[tid * 64u + h]);
+            s_decay[tid] = exp(sc_softplus(alpha + dt_bias) * a_val);
+        }
+    } else {
+        /* Parallel 256T header load: sg 0..3 load s_q[0..M-1], sg 4..7 load s_k[0..M-1] via vec4 */
+        F32Buf     QKV  = F32Buf(pc.qkv_in_bda);
+        F32Vec4Buf QKV4 = F32Vec4Buf(pc.qkv_in_bda);
+        if (sg_id < pc.M) {
+            s_q[sg_id][lane] = QKV4.d[((sg_id * CONV_CH + kh * 128u) >> 2u) + lane];
+        } else if (sg_id >= 4u && (sg_id - 4u) < pc.M) {
+            uint mm = sg_id - 4u;
+            s_k[mm][lane] = QKV4.d[((mm * CONV_CH + K_OFF + kh * 128u) >> 2u) + lane];
+        }
+        for (uint mb = 0u; mb < pc.M; mb += 2u) {
+            uint mm = mb + half_id;
+            if (mm < pc.M) s_v[mm][local_t] = QKV.d[mm * CONV_CH + V_OFF + h * 128u + local_t];
+        }
+        if (tid < pc.M) {
+            float alpha = BA.d[tid * 64u + 32u + h];
+            s_beta[tid]  = sc_sigmoid(BA.d[tid * 64u + h]);
+            s_decay[tid] = exp(sc_softplus(alpha + dt_bias) * a_val);
+        }
     }
     barrier();
 

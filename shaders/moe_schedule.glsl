@@ -190,13 +190,14 @@ void main() {
         if (raw == 0ul) continue;
 
         bool     is_q2k = ((raw & 1ul) != 0ul);
-        uint64_t g_b    = raw & ~1ul;
+        bool     is_soa = ((raw & 2ul) != 0ul);
+        uint64_t g_b    = raw & ~3ul;
         uint64_t u_b    = g_b + (is_q2k ? uint64_t(cfg.q2k_gate_len) : uint64_t(cfg.gate_len));
         uint64_t d_b    = u_b + (is_q2k ? uint64_t(cfg.q2k_up_len)   : uint64_t(cfg.up_len));
         uint64_t eb     = cfg.moe_exp_bda + uint64_t(u) * exp_slot_stride;
 
         ExpDesc ed;
-        ed.gate_bda     = g_b;
+        ed.gate_bda     = g_b | (is_soa ? 1ul : 0ul);
         ed.up_bda       = u_b;
         ed.down_bda     = d_b;
         ed.inter_bda    = cfg.moe_inter_bda    + uint64_t(u) * inter_slot_stride;

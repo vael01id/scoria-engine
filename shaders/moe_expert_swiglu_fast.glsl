@@ -253,24 +253,38 @@ void dot_q3s_m4(
 }
 
 void dot_gate_up_m4(
-    uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
+    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_rows, bool is_iq4_soa, uint M,
     BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
     inout float a0, inout float a1, inout float a2, inout float a3
 ) {
     if (EXP_CLASS == 0u) {
-        BlockIQ4_XSBuf W  = BlockIQ4_XSBuf(w_bda);
-        U32Vec2Buf     W2 = U32Vec2Buf(w_bda);
         uint blk = row * n_blk + (sb >> 3u);
         uint ib  = sb & 7u;
-        float dw = float(W.b[blk].d);
-        uint ls  = ((uint(W.b[blk].scales_l[ib >> 1u]) >> (4u * (ib & 1u))) & 0xFu)
-                 | (((uint(W.b[blk].scales_h) >> (2u * ib)) & 3u) << 4u);
-        float dl = dw * float(int(ls) - 32);
+        float dl;
+        uint qws[4];
+        if (is_iq4_soa) {
+            U32Vec4Buf W4  = U32Vec4Buf(w_bda);
+            U32Vec2Buf WH2 = U32Vec2Buf(w_bda + uint64_t(n_rows) * uint64_t(n_blk) * 128ul);
+            uvec2 hdr = WH2.d[blk];
+            float dw  = float(unpackHalf2x16(hdr.x).x);
+            uint  ls  = ((hdr.y >> (4u * ib)) & 0xFu)
+                      | (((hdr.x >> (16u + 2u * ib)) & 3u) << 4u);
+            dl = dw * float(int(ls) - 32);
+            uvec4 qv = W4.d[blk * 8u + ib];
+            qws = uint[4](qv.x, qv.y, qv.z, qv.w);
+        } else {
+            BlockIQ4_XSBuf W  = BlockIQ4_XSBuf(w_bda);
+            U32Vec2Buf     W2 = U32Vec2Buf(w_bda);
+            float dw = float(W.b[blk].d);
+            uint ls  = ((uint(W.b[blk].scales_l[ib >> 1u]) >> (4u * (ib & 1u))) & 0xFu)
+                     | (((uint(W.b[blk].scales_h) >> (2u * ib)) & 3u) << 4u);
+            dl = dw * float(int(ls) - 32);
 
-        uint q2_idx = blk * 17u + 1u + ib * 2u;
-        uvec2 p0 = W2.d[q2_idx];
-        uvec2 p1 = W2.d[q2_idx + 1u];
-        uint qws[4] = uint[4](p0.x, p0.y, p1.x, p1.y);
+            uint q2_idx = blk * 17u + 1u + ib * 2u;
+            uvec2 p0 = W2.d[q2_idx];
+            uvec2 p1 = W2.d[q2_idx + 1u];
+            qws = uint[4](p0.x, p0.y, p1.x, p1.y);
+        }
 
         int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
         for (uint u = 0u; u < 4u; ++u) {
@@ -374,7 +388,7 @@ void dot_down_m4(
     if (EXP_CLASS == 0u || EXP_CLASS == 3u) {
         dot_q4k_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
     } else {
-        dot_gate_up_m4(w_bda, row, sb, n_blk, M, x0, x1, x2, x3, a0, a1, a2, a3);
+        dot_gate_up_m4(w_bda, row, sb, n_blk, 0u, false, M, x0, x1, x2, x3, a0, a1, a2, a3);
     }
 }
 
@@ -437,6 +451,8 @@ void main() {
             t3 = ((tpack >> 24u) & 0xFFu) - 1u;
         }
 
+        bool     is_iq4_soa = (EXP_CLASS == 0u) && ((gate_bda & 1ul) != 0ul);
+        uint64_t g_addr     = (EXP_CLASS == 0u) ? (gate_bda & ~1ul) : gate_bda;
         float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
         float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
         for (uint sb = lane; sb < n_sb; sb += sg_sz) {
@@ -445,8 +461,8 @@ void main() {
             if (MAX_M > 1u && M > 1u) x1 = X.b[t1 * n_sb + sb];
             if (MAX_M > 2u && M > 2u) x2 = X.b[t2 * n_sb + sb];
             if (MAX_M > 3u && M > 3u) x3 = X.b[t3 * n_sb + sb];
-            dot_gate_up_m4(gate_bda, row, sb, n_blk, M, x0, x1, x2, x3, g0, g1, g2, g3);
-            dot_gate_up_m4(up_bda,   row, sb, n_blk, M, x0, x1, x2, x3, u0, u1, u2, u3);
+            dot_gate_up_m4(g_addr, row, sb, n_blk, pc.ff_dim, is_iq4_soa, M, x0, x1, x2, x3, g0, g1, g2, g3);
+            dot_gate_up_m4(up_bda, row, sb, n_blk, pc.ff_dim, is_iq4_soa, M, x0, x1, x2, x3, u0, u1, u2, u3);
         }
         g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
         if (MAX_M > 1u && M > 1u) { g1 = subgroupAdd(g1); u1 = subgroupAdd(u1); }
