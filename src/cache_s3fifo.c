@@ -1,10 +1,60 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "scoria_cache.h"
+
+typedef BOOL (WINAPI *pfn_OpenProcessToken_t)(HANDLE, DWORD, PHANDLE);
+typedef BOOL (WINAPI *pfn_LookupPrivilegeValueA_t)(LPCSTR, LPCSTR, PLUID);
+typedef BOOL (WINAPI *pfn_AdjustTokenPrivileges_t)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD, PTOKEN_PRIVILEGES, PDWORD);
+
+void *sc_alloc_large_or_4k(size_t bytes, bool *out_large) {
+    if (out_large) *out_large = false;
+    if (bytes == 0U) return NULL;
+
+    static int    lp_state = 0; /* 0=untested, 1=enabled, -1=unavailable */
+    static SIZE_T lp_min   = 0;
+    if (lp_state == 0) {
+        lp_min = GetLargePageMinimum();
+        lp_state = -1;
+        if (lp_min > 0U) {
+            HMODULE adv = GetModuleHandleA("advapi32.dll");
+            if (!adv) adv = LoadLibraryA("advapi32.dll");
+            if (adv) {
+                pfn_OpenProcessToken_t      fn_open = (pfn_OpenProcessToken_t)(void *)GetProcAddress(adv, "OpenProcessToken");
+                pfn_LookupPrivilegeValueA_t fn_look = (pfn_LookupPrivilegeValueA_t)(void *)GetProcAddress(adv, "LookupPrivilegeValueA");
+                pfn_AdjustTokenPrivileges_t fn_adj  = (pfn_AdjustTokenPrivileges_t)(void *)GetProcAddress(adv, "AdjustTokenPrivileges");
+                HANDLE tok = NULL;
+                LUID   luid;
+                if (fn_open && fn_look && fn_adj &&
+                    fn_open(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+                    if (fn_look(NULL, "SeLockMemoryPrivilege", &luid)) {
+                        TOKEN_PRIVILEGES tp;
+                        tp.PrivilegeCount           = 1U;
+                        tp.Privileges[0].Luid       = luid;
+                        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                        if (fn_adj(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS) {
+                            lp_state = 1;
+                        }
+                    }
+                    CloseHandle(tok);
+                }
+            }
+        }
+    }
+    if (lp_state == 1 && lp_min > 0U && bytes >= lp_min) {
+        SIZE_T aligned = (SIZE_T)((bytes + lp_min - 1U) & ~(lp_min - 1U));
+        void *p = VirtualAlloc(NULL, aligned, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+        if (p) {
+            if (out_large) *out_large = true;
+            return p;
+        }
+    }
+    return VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
 
 #define N_KEYS (SC_N_LAYERS * SC_N_EXPERTS)
 
@@ -246,7 +296,8 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
                 for (uint32_t sl = 0; sl < x->slabs; ++sl) {
                     uint32_t ns = x->n - sl * x->sps < x->sps ? x->n - sl * x->sps : x->sps;
                     SIZE_T sz_b = (SIZE_T)ns * x->slot_bytes;
-                    x->host[sl] = (uint8_t *)VirtualAlloc(NULL, sz_b, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    bool t2_lp = false;
+                    x->host[sl] = (uint8_t *)sc_alloc_large_or_4k(sz_b, &t2_lp);
                     if (!x->host[sl]) { sc_cache_destroy(c); return -3; }
                     /* Pre-fault 4 KB pages once at startup to eliminate ~0.75 ms/expert runtime zero-page faults */
                     if (c->prefer_free_slot_on_evict) {

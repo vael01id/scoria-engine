@@ -19,7 +19,20 @@ layout(push_constant) uniform Push {
     uint     M;                /* 1..4 */
     float    weight_scale;     /* 1.0 */
     uint     pad;
+    uint64_t fence_bda;        /* optional Tutti coherent U64 fence (0 = disabled) */
+    uint64_t fence_cnt_bda;    /* optional Tutti coherent U32 WG arrival counter */
+    uint64_t fence_seq;        /* monotonic sequence written by last WG */
 } pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) coherent volatile buffer CoherentU64Buf {
+    uint64_t d[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer CoherentU32Buf {
+    uint d[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer CoherentF32Buf {
+    float d[];
+};
 
 shared float s_sg[2][16];
 shared uint  s_sg_idx[2][16];
@@ -66,8 +79,8 @@ void main() {
     float prob = (tid < pc.n_experts && sum_e > 0.0) ? (ex / sum_e) : -1.0;
 
     /* 3. Exact deterministic Top-K (lowest expert ID wins ties, 1 barrier per k) */
-    U32Buf OIDS = U32Buf(pc.out_ids_bda);
-    F32Buf OW   = F32Buf(pc.out_weights_bda);
+    CoherentU32Buf OIDS = CoherentU32Buf(pc.out_ids_bda);
+    CoherentF32Buf OW   = CoherentF32Buf(pc.out_weights_bda);
 
     for (uint k = 0u; k < pc.top_k; ++k) {
         uint  buf       = k & 1u;
@@ -120,7 +133,23 @@ void main() {
         if (tid == 0u) {
             float tot = s_sg[buf4][0];
             for (uint i = 1u; i < gl_NumSubgroups; ++i) tot += s_sg[buf4][i];
-            F32Buf(pc.out_shexp_bda).d[m] = sc_sigmoid(tot);
+            CoherentF32Buf(pc.out_shexp_bda).d[m] = sc_sigmoid(tot);
+        }
+    }
+
+    /* 5. Optional Tutti zero-driver coherent fence (last WG signals CPU via L2-coherent store) */
+    if (tid == 0u && pc.fence_bda != 0ul) {
+        memoryBarrierBuffer();
+        uint done = 1u;
+        if (pc.M > 1u && pc.fence_cnt_bda != 0ul) {
+            done = atomicAdd(CoherentU32Buf(pc.fence_cnt_bda).d[0], 1u) + 1u;
+            if (done == pc.M) {
+                CoherentU32Buf(pc.fence_cnt_bda).d[0] = 0u;
+            }
+        }
+        if (done == pc.M) {
+            memoryBarrierBuffer();
+            CoherentU64Buf(pc.fence_bda).d[0] = pc.fence_seq;
         }
     }
 }

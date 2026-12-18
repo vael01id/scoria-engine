@@ -18,6 +18,7 @@
 
 #include <float.h>
 #include <immintrin.h>
+#include <intrin.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -220,6 +221,9 @@ typedef struct {
     uint32_t M;
     float    weight_scale;
     uint32_t pad;
+    uint64_t fence_bda;
+    uint64_t fence_cnt_bda;
+    uint64_t fence_seq;
 } pc_router_t;
 
 typedef struct {
@@ -359,7 +363,7 @@ _Static_assert(sizeof(pc_deltanet_ckpt_t) == 104, "pc_deltanet_ckpt_t");
 _Static_assert(sizeof(pc_qsa_idx_t)     == 88, "pc_qsa_idx_t");
 _Static_assert(sizeof(pc_qsa_attn_t)    == 88, "pc_qsa_attn_t");
 _Static_assert(sizeof(pc_ple_t)         == 80, "pc_ple_t");
-_Static_assert(sizeof(pc_router_t)      == 72, "pc_router_t");
+_Static_assert(sizeof(pc_router_t)      == 96, "pc_router_t");
 _Static_assert(sizeof(pc_rmsnorm_rope_t)== 88, "pc_rmsnorm_rope_t");
 _Static_assert(sizeof(pc_moe_reduce_t)  == 64, "pc_moe_reduce_t");
 _Static_assert(sizeof(pc_kv_store_t)    == 56, "pc_kv_store_t");
@@ -744,6 +748,9 @@ struct sc_engine {
     VkDeviceAddress    rb_moe_sum_bda;      float    *rb_moe_sum;
     VkDeviceAddress    rb_moe_exp_bda;      float    *rb_moe_exp;
     VkDeviceAddress    rb_reap_norms_bda;   float    *rb_reap_norms;
+    VkDeviceAddress    rb_fence_bda;        volatile uint64_t *rb_fence_ptr;
+    VkDeviceAddress    rb_fence_cnt_bda;    uint32_t *rb_fence_cnt;
+    uint64_t           tutti_seq;
     bool               pending_ffn_combine;
     uint32_t           pending_ffn_M;
 
@@ -1187,6 +1194,25 @@ static void comp_wait(sc_engine_t *eng, uint64_t val) {
             eng->vk_fatal = true;
         }
     }
+}
+
+static void comp_wait_tutti(sc_engine_t *eng, uint64_t fence_seq, uint64_t vr) {
+    if (eng->vk_fatal) return;
+    if (eng->rb_fence_ptr && fence_seq > 0ULL && eng->qpc_to_ms > 0.0) {
+        LARGE_INTEGER t0, now;
+        QueryPerformanceCounter(&t0);
+        const int64_t limit_ticks = (int64_t)(0.2 / eng->qpc_to_ms); /* 200 us coherent spin */
+        for (;;) {
+            if (*eng->rb_fence_ptr >= fence_seq) {
+                _ReadBarrier();
+                return;
+            }
+            _mm_pause();
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart - t0.QuadPart >= limit_ticks) break;
+        }
+    }
+    comp_wait(eng, vr);
 }
 
 static void xfer_wait(sc_engine_t *eng, uint64_t val) {
@@ -2371,8 +2397,9 @@ static bool fetch_token_embeddings(sc_engine_t *eng, const int32_t *tokens, uint
         uint64_t foff = eng->tok_embd_off + (uint64_t)tid * row_bytes;
         locs[m] = sc_make_slice_loc(foff, row_bytes, 0U, (uint8_t)eng->tok_embd_type);
         tags[m] = ++eng->io_tag_seq;
-        /* Use raw unregistered ptr when offset > 0 inside misc slot, or reg slot for m==0 */
-        uint32_t ridx = (m == 0) ? SC_STAGING_MISC_SLOT : SC_IO_UNREGISTERED_BUF;
+        /* Map all M cold token misses onto pre-registered misc staging sub-offsets (stride = 8 KiB) */
+        uint32_t ridx = ((size_t)m * stride + locs[m].aligned_len <= SC_STAGING_SLOT_BYTES)
+                            ? SC_STAGING_MISC_SLOT : SC_IO_UNREGISTERED_BUF;
         if (sc_io_submit_slice(eng->io, &locs[m], base_ptr + (size_t)m * stride, ridx, tags[m]) != SC_IO_OK) {
             return false;
         }
@@ -3311,6 +3338,13 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         sc_vk_slab_suballoc(&eng->rb_slab, reap_sz, 64, NULL, &eng->rb_reap_norms_bda, &p_tmp);
         eng->rb_reap_norms = (float *)p_tmp;
     }
+    sc_vk_slab_suballoc(&eng->rb_slab, 64ULL, 64, NULL, &eng->rb_fence_bda, &p_tmp);
+    eng->rb_fence_ptr = (volatile uint64_t *)p_tmp;
+    if (p_tmp) memset(p_tmp, 0, 64U);
+    sc_vk_slab_suballoc(&eng->rb_slab, 64ULL, 64, NULL, &eng->rb_fence_cnt_bda, &p_tmp);
+    eng->rb_fence_cnt = (uint32_t *)p_tmp;
+    if (p_tmp) memset(p_tmp, 0, 64U);
+    eng->tutti_seq = 0ULL;
 
     /* 6. Dynamic S3-FIFO 3-Tier Expert Cache Sizing strictly clamped <= 90% heap & <= 10.0 GB */
     sc_vk_mem_status_t ms;
@@ -4146,9 +4180,10 @@ int sc_engine_create(
         sc_vk_ts_pool_create(&eng->vk, SC_TS_CAP, &eng->ts_pool);
     }
 
-    /* 4. Allocate 128 MiB 4KB-aligned VirtualAlloc staging ring + VK_EXT_external_memory_host import */
+    /* 4. Allocate 128 MiB staging ring (2 MB large pages if privileged, else 4 KB) + host import */
     const uint64_t ring_bytes = (uint64_t)SC_STAGING_SLOTS * SC_STAGING_SLOT_BYTES;
-    void *ring_ptr = sc_io_alloc_4k((size_t)ring_bytes);
+    bool st_large = false;
+    void *ring_ptr = sc_alloc_large_or_4k((size_t)ring_bytes, &st_large);
     if (!ring_ptr) {
         set_err(err_buf, err_cap, "VirtualAlloc 128 MiB staging ring failed");
         sc_engine_destroy(eng);
@@ -4159,12 +4194,27 @@ int sc_engine_create(
         eng->staging_zero_copy = true;
     } else {
         sc_io_free_4k(ring_ptr);
-        if (!sc_vk_slab_alloc(&eng->vk, ring_bytes, SC_VK_MEM_HOST_CACHED, 0, &eng->staging_slab)) {
-            set_err(err_buf, err_cap, "staging_slab fallback alloc failed");
-            sc_engine_destroy(eng);
-            return -11;
+        ring_ptr = NULL;
+        if (st_large && eng->vk.has_ext_memory_host) {
+            ring_ptr = sc_io_alloc_4k((size_t)ring_bytes);
+            if (ring_ptr && sc_vk_slab_import_host(&eng->vk, ring_ptr, ring_bytes, 0, true, &eng->staging_slab)) {
+                eng->staging_zero_copy = true;
+                st_large = false;
+            } else if (ring_ptr) {
+                sc_io_free_4k(ring_ptr);
+                ring_ptr = NULL;
+            }
         }
-        eng->staging_zero_copy = false;
+        if (!eng->staging_zero_copy) {
+            if (!sc_vk_slab_alloc(&eng->vk, ring_bytes, SC_VK_MEM_HOST_CACHED, 0, &eng->staging_slab)) {
+                set_err(err_buf, err_cap, "staging_slab fallback alloc failed");
+                sc_engine_destroy(eng);
+                return -11;
+            }
+        }
+    }
+    if (st_large) {
+        fprintf(stderr, "[scoria] 2 MB large pages active for 128 MiB staging ring\n");
     }
 
     /* 5. Open Win11 IoRing direct I/O (+ optional LL9 / P4-5b dual-NVMe .scpack stripes) and register staging slots */
@@ -4437,6 +4487,7 @@ static void cmd_dispatch_expert_batch(
     uint32_t               n_list,
     uint32_t               M,
     bool                   include_shexp,
+    bool                   skip_shexp_stage0,
     const sc_gpu_layer_t  *L,
     bool                   shexp_is_q8,
     const float            shexp_g[SC_MAX_BATCH_GPU]
@@ -4517,7 +4568,7 @@ static void cmd_dispatch_expert_batch(
     (void)shexp_is_q8;
 
     /* Pass 1: Shared expert + batched Stage 0 dispatches for normal + Q2_K routed experts */
-    if (do_shexp) {
+    if (do_shexp && !skip_shexp_stage0) {
         if (sh_ec >= 0) {
             const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][ms];
             uint32_t srpw0 = 64U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
@@ -5434,6 +5485,7 @@ static int run_gpu_layer(
         sc_vk_cmd_dispatch(cmd, &eng->p_hc, &pc0, hc * M, 1U, 1U);
     }
     sc_vk_cmd_barrier_compute(cmd);
+    const uint64_t fseq = ++eng->tutti_seq;
     pc_router_t prt = {
         .x_bda            = eng->bda_cur,
         .w_router_bda     = use_la ? eng->bda_b5 : eng->bda_b0,
@@ -5446,7 +5498,10 @@ static int run_gpu_layer(
         .top_k            = hp->n_experts_used,
         .M                = M,
         .weight_scale     = 1.0f,
-        .pad              = 1U
+        .pad              = 1U,
+        .fence_bda        = use_la ? 0ULL : eng->rb_fence_bda,
+        .fence_cnt_bda    = use_la ? 0ULL : eng->rb_fence_cnt_bda,
+        .fence_seq        = use_la ? 0ULL : fseq
     };
     sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt, M, 1U, 1U);
     if (use_la) {
@@ -5483,14 +5538,42 @@ static int run_gpu_layer(
             .top_k            = hp->n_experts_used,
             .M                = M,
             .weight_scale     = 1.0f,
-            .pad              = 1U
+            .pad              = 1U,
+            .fence_bda        = eng->rb_fence_bda,
+            .fence_cnt_bda    = eng->rb_fence_cnt_bda,
+            .fence_seq        = fseq
         };
         sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt_la, M, 1U, 1U);
     }
     cmd_ts_mark(eng, cmd, 7U);
 
+    /* P6-0: Overlap Phase-A shared-expert Stage 0 (0 barrier after p_router — fills idle CUs while CPU does Phase B!) */
+    bool shexp_s0_done = false;
+    if (L->ffn_gate_shexp.bda != 0ULL) {
+        const uint32_t Fsh = hp->shared_ff_dim;
+        const uint32_t F   = hp->moe_ff_dim;
+        const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (F > 512U ? F : 512U) * 4ULL;
+        const VkDeviceAddress shexp_inter_bda = eng->bda_moe_inter + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_slot_stride;
+        const int sh_ec = shexp_fused_ec(L);
+        if (sh_ec >= 0) {
+            const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][m_spec_idx(M)];
+            uint32_t srpw0 = 64U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
+            pc_moe_swiglu_t pc = {
+                .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
+                .x_q8_bda = eng->bda_cur_q8, .out_bda = shexp_inter_bda,
+                .hidden = D, .ff_dim = Fsh, .M = M, .accum = 0U,
+                .rw = { 1.0f, 1.0f, 1.0f, 1.0f }
+            };
+            sc_vk_cmd_dispatch(cmd, ps0, &pc, (Fsh + srpw0 - 1U) / srpw0, 1U, 1U);
+        } else {
+            cmd_matvec(eng, cmd, &L->ffn_gate_shexp, eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_g, M, 0U, 1.0f);
+            cmd_matvec(eng, cmd, &L->ffn_up_shexp,   eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_u, M, 0U, 1.0f);
+        }
+        shexp_s0_done = true;
+    }
+
     uint64_t vr = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
-    comp_wait(eng, vr);
+    comp_wait_tutti(eng, fseq, vr);
     finish_open_promo_gpu(eng);
     reap_flush_pending(eng);
     if (eng->cfg.enable_profile) {
@@ -5767,7 +5850,7 @@ static int run_gpu_layer(
         cmd_barrier_host_to_gpu(cmd);
         if (has_wave_a) {
             cmd_dispatch_expert_batch(eng, cmd, exp_class, act, wave_a_list, n_wave_a, M,
-                                      true, L, shexp_is_q8, shexp_g);
+                                      true, shexp_s0_done, L, shexp_is_q8, shexp_g);
         }
     } else {
         if (has_wave_a) {
@@ -5778,7 +5861,7 @@ static int run_gpu_layer(
             cmd_ts_mark(eng, cmd, q0);
             cmd_barrier_host_to_gpu(cmd);
             cmd_dispatch_expert_batch(eng, cmd, exp_class, act, wave_a_list, n_wave_a, M,
-                                      true, L, shexp_is_q8, shexp_g);
+                                      true, shexp_s0_done, L, shexp_is_q8, shexp_g);
             cmd_ts_mark(eng, cmd, q0 + 1U);
             (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
             moe_ts_pairs++;
@@ -5827,7 +5910,7 @@ static int run_gpu_layer(
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
                 cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
-                                          false, L, shexp_is_q8, shexp_g);
+                                          false, false, L, shexp_is_q8, shexp_g);
                 if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
                 (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
                 cmd = VK_NULL_HANDLE;
@@ -5837,7 +5920,7 @@ static int run_gpu_layer(
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
                 cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
-                                          false, L, shexp_is_q8, shexp_g);
+                                          false, false, L, shexp_is_q8, shexp_g);
             }
         }
 
@@ -5890,7 +5973,7 @@ static int run_gpu_layer(
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
                 cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
-                                          false, L, shexp_is_q8, shexp_g);
+                                          false, false, L, shexp_is_q8, shexp_g);
                 if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
                 (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
                 cmd = VK_NULL_HANDLE;
@@ -5900,7 +5983,7 @@ static int run_gpu_layer(
                 cmd_barrier_host_to_gpu(cmd);
                 if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
                 cmd_dispatch_expert_batch(eng, cmd, exp_class, act, ready_list, n_ready, M,
-                                          false, L, shexp_is_q8, shexp_g);
+                                          false, false, L, shexp_is_q8, shexp_g);
             }
         }
     }

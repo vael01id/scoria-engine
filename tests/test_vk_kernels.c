@@ -425,6 +425,9 @@ typedef struct {
     uint32_t M;
     float    weight_scale;
     uint32_t pad;
+    uint64_t fence_bda;
+    uint64_t fence_cnt_bda;
+    uint64_t fence_seq;
 } pc_router_t;
 
 typedef struct {
@@ -1439,7 +1442,7 @@ static void test_moe_router_and_rmsnorm_rope(harness_t *h) {
         for (uint32_t i = 0; i < 256u * 2048u; ++i) wr[i] = rand_f32(-0.04f, 0.04f);
         for (uint32_t i = 0; i < 2048u; ++i)        ws[i] = rand_f32(-0.04f, 0.04f);
 
-        pc_router_t rpc = { x_bda, wr_bda, ws_bda, ids_bda, w_bda, sh_bda, 2048u, 256u, 8u, M, 1.0f, 0 };
+        pc_router_t rpc = { x_bda, wr_bda, ws_bda, ids_bda, w_bda, sh_bda, 2048u, 256u, 8u, M, 1.0f, 0, 0ULL, 0ULL, 0ULL };
         bool rr = dispatch_one(h, &p_rt, &rpc, M, 1, 1);
 
         bool ids_ok = rr;

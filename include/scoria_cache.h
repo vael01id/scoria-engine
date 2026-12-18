@@ -30,7 +30,7 @@ typedef enum {
 #define SC_CACHE_MAX_PLAN_XFERS     4U
 
 #define SC_EMBD_ROW_BYTES           ((SC_HIDDEN_SIZE / 32U) * 34U) /* 2,176 B Q8_0 row */
-#define SC_EMBD_CACHE_DEFAULT_CAP   4096U                          /* 8.50 MiB */
+#define SC_EMBD_CACHE_DEFAULT_CAP   16384U                         /* 34.00 MiB */
 
 static inline uint32_t sc_cache_pool_slot_bytes(sc_pool_id_t pool) {
     switch (pool) {
@@ -56,7 +56,7 @@ typedef struct {
     bool     prefer_free_slot_on_evict;                    /* true -> place new/evicted into freed tier (0 cascade demotes) */
     bool     alloc_tier2_host_ram;    /* true -> VirtualAlloc real pinned RAM for Tier-2 */
     bool     enable_embd_cache;       /* true -> allocate 4,096-entry hot token_embd cache */
-    uint32_t embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (4096) */
+    uint32_t embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (16384) */
 } sc_cache_config_t;
 
 typedef struct {
@@ -204,8 +204,11 @@ void sc_cache_reset_stats(sc_cache_t *cache);
 /* Access embedded hot token_embd row cache (NULL if enable_embd_cache was false). */
 sc_embd_cache_t *sc_cache_embd(sc_cache_t *cache);
 
-/* Standalone 4,096-entry Hot token_embd Row Cache (8.5 MiB, 2,176 B Q8_0 rows, S3-FIFO). */
+/* Standalone 16,384-entry Hot token_embd Row Cache (34.0 MiB, 2,176 B Q8_0 rows, S3-FIFO). */
 int         sc_embd_cache_create(sc_embd_cache_t **out, uint32_t capacity);
+
+/* Allocate 2 MB large pages (if SeLockMemoryPrivilege is held) with clean 4 KB VirtualAlloc fallback. */
+void       *sc_alloc_large_or_4k(size_t bytes, bool *out_large);
 void        sc_embd_cache_destroy(sc_embd_cache_t *ec);
 const void *sc_embd_cache_lookup(sc_embd_cache_t *ec, uint32_t token_id);
 void       *sc_embd_cache_insert(sc_embd_cache_t *ec, uint32_t token_id, const void *row_data_2176);

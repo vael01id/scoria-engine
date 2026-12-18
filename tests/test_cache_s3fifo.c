@@ -346,7 +346,9 @@ static void test_embd(void) {
     double full = (double)SC_VOCAB_SIZE * SC_EMBD_ROW_BYTES / 1048576.0, cache = st.data_bytes / 1048576.0;
     printf("  capacity=%u rows x %u B = %.2f MiB (vs full token_embd %.2f MiB -> saves %.2f MiB) | hot survived scan %u/1000 | evictions %llu\n",
            st.capacity, SC_EMBD_ROW_BYTES, cache, full, full - cache, hot, (unsigned long long)st.evictions);
-    CHECK(st.data_bytes == 8912896 && fabs(full - cache - 506.81) < 0.01, "embd sizing");
+    const uint64_t exp_bytes = (uint64_t)SC_EMBD_CACHE_DEFAULT_CAP * SC_EMBD_ROW_BYTES;
+    const double exp_saved = full - (double)exp_bytes / 1048576.0;
+    CHECK(st.data_bytes == exp_bytes && fabs(full - cache - exp_saved) < 0.01, "embd sizing");
     CHECK(hot >= 990, "hot tokens survived %u", hot);
     sc_embd_cache_destroy(ec);
 }

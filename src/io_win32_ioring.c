@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winioctl.h>
 #include <ioringapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -413,6 +414,42 @@ static int init_ioring(sc_io_t *io, uint32_t sq, uint32_t cq) {
     return 0;
 }
 
+static void try_enable_bypass_io(HANDLE h, uint32_t *n_active, uint32_t *n_vetoed,
+                                 wchar_t *veto_drv, size_t veto_cap) {
+#ifdef FSCTL_MANAGE_BYPASS_IO
+    FS_BPIO_INPUT  in;
+    FS_BPIO_OUTPUT out;
+    memset(&in, 0, sizeof(in));
+    memset(&out, 0, sizeof(out));
+    in.Operation = FS_BPIO_OP_ENABLE;
+    in.InFlags   = FSBPIO_INFL_None;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD bytes = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_MANAGE_BYPASS_IO, &in, sizeof(in), &out, sizeof(out),
+                              &bytes, ov.hEvent ? &ov : NULL);
+    if (!ok && GetLastError() == ERROR_IO_PENDING && ov.hEvent) {
+        ok = GetOverlappedResult(h, &ov, &bytes, TRUE);
+    }
+    if (ov.hEvent) CloseHandle(ov.hEvent);
+    if (ok && out.Enable.OpStatus == 0U) {
+        (*n_active)++;
+    } else {
+        (*n_vetoed)++;
+        if (veto_drv && veto_drv[0] == L'\0' && out.Enable.FailingDriverNameLen > 0U) {
+            size_t n = (size_t)out.Enable.FailingDriverNameLen;
+            if (n > 32U) n = 32U;
+            if (n >= veto_cap) n = veto_cap - 1U;
+            memcpy(veto_drv, out.Enable.FailingDriverName, n * sizeof(wchar_t));
+            veto_drv[n] = L'\0';
+        }
+    }
+#else
+    (void)h; (void)n_active; (void)n_vetoed; (void)veto_drv; (void)veto_cap;
+#endif
+}
+
 int sc_io_open_shards(sc_io_t **out_io, const char *const *paths, uint32_t n_paths,
                       const sc_io_opts_t *opts, char *err_buf, size_t err_cap) {
     if (!out_io || !paths || n_paths == 0U || n_paths > SC_MAX_SHARDS || !paths[0]) {
@@ -422,6 +459,8 @@ int sc_io_open_shards(sc_io_t **out_io, const char *const *paths, uint32_t n_pat
     *out_io = NULL;
     sc_io_t *io = (sc_io_t *)calloc(1, sizeof(sc_io_t));
     if (!io) { set_err(err_buf, err_cap, "out of memory", 0); return SC_IO_ESYS; }
+    uint32_t bpio_active = 0U, bpio_vetoed = 0U;
+    wchar_t  bpio_veto_drv[64] = { 0 };
     for (uint32_t i = 0; i < n_paths && paths[i]; ++i) {
         HANDLE h = CreateFileA(paths[i], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                                FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, NULL);
@@ -432,9 +471,22 @@ int sc_io_open_shards(sc_io_t **out_io, const char *const *paths, uint32_t n_pat
             sc_io_close(io);
             return SC_IO_EOPEN;
         }
+        try_enable_bypass_io(h, &bpio_active, &bpio_vetoed, bpio_veto_drv, 64U);
         io->files[i] = h;
         io->sizes[i] = (uint64_t)sz.QuadPart;
         io->n_shards = i + 1;
+    }
+    if (bpio_active > 0U || bpio_vetoed > 0U) {
+        static bool bpio_logged = false;
+        if (!bpio_logged) {
+            bpio_logged = true;
+            if (bpio_vetoed > 0U && bpio_veto_drv[0] != L'\0') {
+                fprintf(stderr, "[io] BypassIO: %u/%u handles active (vetoed by %ls)\n",
+                        bpio_active, io->n_shards, bpio_veto_drv);
+            } else {
+                fprintf(stderr, "[io] BypassIO: %u/%u handles active\n", bpio_active, io->n_shards);
+            }
+        }
     }
     for (uint32_t i = 0; i < MAX_SUBS; ++i) io->sub_free[i] = MAX_SUBS - 1 - i;
     for (uint32_t i = 0; i < MAX_OPS; ++i)  io->op_free[i]  = MAX_OPS - 1 - i;
