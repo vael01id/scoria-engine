@@ -458,16 +458,25 @@ typedef struct {
     bool   in_code_block;
     bool   in_fence_hdr;
     bool   fence_closing;
-    bool   in_heading;
+    uint8_t heading_lvl;
+    bool   in_blockquote;
+    bool   in_table_line;
     bool   in_bold;
     bool   in_italic;
     bool   in_inline_code;
-    char   line_head[8];
+    int    term_cols;
+    char   line_head[16];
     size_t line_head_len;
     char   fence_lang[32];
     size_t fence_lang_len;
     char   word[256];
     size_t word_len;
+    char  *tbl_cur;
+    size_t tbl_cur_len;
+    size_t tbl_cur_cap;
+    char **tbl_rows;
+    size_t tbl_n_rows;
+    size_t tbl_cap_rows;
 } sc_md_stream_t;
 
 #define SC_UI_HIST_MAX 32
@@ -475,7 +484,7 @@ typedef struct {
 typedef struct {
     sc_think_stage_t stage;
     bool             live_show;
-    bool             expanded;
+    int              live_drawn_rows;
     bool             use_ansi;
     bool             is_tty_in;
     bool             raw_in_set;
@@ -484,8 +493,6 @@ typedef struct {
     HANDLE           h_in;
     DWORD            orig_out_mode;
     DWORD            orig_in_mode;
-    SHORT            turn_start_row;
-    bool             can_redraw;
     char            *thought_buf;
     size_t           thought_len;
     size_t           thought_cap;
@@ -522,24 +529,21 @@ static int ui_term_cols(const sc_think_ui_t *ui) {
     return 100;
 }
 
+static int ui_term_rows(const sc_think_ui_t *ui) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (ui && ui->h_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(ui->h_out, &csbi)) {
+        int h = (int)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+        if (h >= 10) return h;
+    }
+    return 30;
+}
+
 static SHORT ui_cursor_y(const sc_think_ui_t *ui) {
     CONSOLE_SCREEN_BUFFER_INFO csbi;
     if (ui && ui->h_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(ui->h_out, &csbi)) {
         return csbi.dwCursorPosition.Y;
     }
     return -1;
-}
-
-static bool ui_can_redraw_safely(const sc_think_ui_t *ui) {
-    CONSOLE_SCREEN_BUFFER_INFO csbi;
-    if (!ui || !ui->use_ansi || !ui->can_redraw || ui->turn_start_row < 0 ||
-        ui->h_out == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    if (!GetConsoleScreenBufferInfo(ui->h_out, &csbi)) return false;
-    return (ui->turn_start_row >= csbi.srWindow.Top) &&
-           (csbi.dwCursorPosition.Y >= ui->turn_start_row) &&
-           (csbi.dwCursorPosition.Y <= csbi.srWindow.Bottom);
 }
 
 static void ui_clear_from_row(const sc_think_ui_t *ui, SHORT row) {
@@ -609,11 +613,14 @@ static void think_ui_init(sc_think_ui_t *ui) {
     }
 }
 
+static void md_table_reset(sc_md_stream_t *m);
+
 static void think_ui_free(sc_think_ui_t *ui) {
     if (ui->raw_in_set && ui->h_in != INVALID_HANDLE_VALUE) {
         SetConsoleMode(ui->h_in, ui->orig_in_mode);
         ui->raw_in_set = false;
     }
+    md_table_reset(&ui->md);
     free(ui->thought_buf);
     free(ui->answer_buf);
     ui->thought_buf = NULL;
@@ -651,11 +658,144 @@ static size_t think_suffix_partial_close(const char *s, size_t len) {
     return 0U;
 }
 
+typedef struct {
+    const char *ptr;
+    size_t      len;
+} sc_ui_line_t;
+
+static int ui_utf8_cp_cols(const char *s, size_t n, size_t pos, size_t *out_bytes) {
+    uint8_t b = (uint8_t)s[pos];
+    if (b < 0x80U) {
+        *out_bytes = 1U;
+        if (b == '\t') return 4;
+        return (b < 0x20U || b == 0x7FU) ? 0 : 1;
+    }
+    if ((b & 0xE0U) == 0xC0U && pos + 1U < n) {
+        *out_bytes = 2U;
+        return 1;
+    }
+    if ((b & 0xF0U) == 0xE0U && pos + 2U < n) {
+        *out_bytes = 3U;
+        uint32_t cp = ((uint32_t)(b & 0x0FU) << 12U) |
+                      ((uint32_t)(s[pos + 1U] & 0x3FU) << 6U) |
+                      ((uint32_t)(s[pos + 2U] & 0x3FU));
+        return ((cp >= 0x2E80U && cp <= 0x9FFFU) || (cp >= 0xF900U && cp <= 0xFAFFU)) ? 2 : 1;
+    }
+    if ((b & 0xF8U) == 0xF0U && pos + 3U < n) {
+        *out_bytes = 4U;
+        return 2;
+    }
+    *out_bytes = 1U;
+    return 1;
+}
+
+static bool ui_push_line(sc_ui_line_t **arr, size_t *cnt, size_t *cap, const char *ptr, size_t len) {
+    while (len > 0U && ptr[len - 1U] == '\r') len--;
+    if (*cnt == *cap) {
+        size_t nc = (*cap > 0U) ? (*cap * 2U) : 64U;
+        sc_ui_line_t *na = (sc_ui_line_t *)realloc(*arr, nc * sizeof(sc_ui_line_t));
+        if (!na) return false;
+        *arr = na;
+        *cap = nc;
+    }
+    (*arr)[(*cnt)++] = (sc_ui_line_t){ ptr, len };
+    return true;
+}
+
+static size_t ui_wrap_lines_minw(
+    const char    *src,
+    size_t         len,
+    int            max_w,
+    int            min_w,
+    sc_ui_line_t **out_lines
+) {
+    *out_lines = NULL;
+    if (!src || len == 0U) return 0U;
+    if (max_w < min_w) max_w = min_w;
+    sc_ui_line_t *arr = NULL;
+    size_t cnt = 0U, cap = 0U;
+    size_t pos = 0U;
+    while (pos <= len) {
+        size_t nl = pos;
+        while (nl < len && src[nl] != '\n') nl++;
+        size_t ls = pos, le = nl;
+        while (le > ls && src[le - 1U] == '\r') le--;
+        if (ls == le) {
+            ui_push_line(&arr, &cnt, &cap, src + ls, 0U);
+        } else {
+            size_t cur = ls;
+            while (cur < le) {
+                size_t p = cur, last_sp = SIZE_MAX;
+                int vis = 0;
+                while (p < le) {
+                    size_t cb = 1U;
+                    int cw = ui_utf8_cp_cols(src, le, p, &cb);
+                    if (vis + cw > max_w && p > cur) {
+                        if (last_sp != SIZE_MAX && last_sp > cur) {
+                            ui_push_line(&arr, &cnt, &cap, src + cur, last_sp - cur);
+                            cur = last_sp + 1U;
+                        } else {
+                            ui_push_line(&arr, &cnt, &cap, src + cur, p - cur);
+                            cur = p;
+                        }
+                        break;
+                    }
+                    if (src[p] == ' ' || src[p] == '\t') last_sp = p;
+                    vis += cw;
+                    p += cb;
+                }
+                if (p >= le) {
+                    ui_push_line(&arr, &cnt, &cap, src + cur, le - cur);
+                    break;
+                }
+            }
+        }
+        if (nl >= len) break;
+        pos = nl + 1U;
+    }
+    *out_lines = arr;
+    return cnt;
+}
+
+static size_t ui_wrap_thought_lines(
+    const char    *src,
+    size_t         len,
+    int            max_w,
+    sc_ui_line_t **out_lines
+) {
+    return ui_wrap_lines_minw(src, len, max_w, 16, out_lines);
+}
+
+static void ui_print_line_sanitized(const char *p, size_t len) {
+    for (size_t i = 0U; i < len; ++i) {
+        uint8_t b = (uint8_t)p[i];
+        if (b == '\t') fputs("    ", stdout);
+        else if (b < 0x20U || b == 0x7FU) continue;
+        else putchar((int)b);
+    }
+}
+
+enum { SC_STY_BOLD = 1U, SC_STY_ITALIC = 2U, SC_STY_CODE = 4U, SC_MD_TBL_MAX_COLS = 12 };
+
+static void md_table_reset(sc_md_stream_t *m) {
+    if (m->tbl_rows) {
+        for (size_t i = 0U; i < m->tbl_n_rows; ++i) free(m->tbl_rows[i]);
+        free(m->tbl_rows);
+        m->tbl_rows = NULL;
+    }
+    free(m->tbl_cur);
+    m->tbl_cur = NULL;
+    m->tbl_cur_len = m->tbl_cur_cap = 0U;
+    m->tbl_n_rows = m->tbl_cap_rows = 0U;
+    m->in_table_line = false;
+}
+
 static void md_stream_init(sc_md_stream_t *m, const sc_think_ui_t *ui, bool is_think) {
     memset(m, 0, sizeof(*m));
     m->use_ansi      = ui->use_ansi;
     m->is_think      = is_think;
     int cols         = ui_term_cols(ui);
+    m->term_cols     = cols;
     m->code_max_w    = (cols > 6) ? (cols - 4) : 72;
     m->max_w         = (cols > 8) ? (cols - 6) : 64;
     if (m->max_w > 120) m->max_w = 120;
@@ -663,26 +803,37 @@ static void md_stream_init(sc_md_stream_t *m, const sc_think_ui_t *ui, bool is_t
     m->at_line_start = true;
 }
 
-static void md_apply_style(const sc_md_stream_t *m) {
-    if (!m->use_ansi) return;
+static void md_emit_sty_ansi(bool is_think, bool is_blockquote, uint8_t st) {
     fputs("\x1b[0m", stdout);
-    if (m->in_code_block) {
-        fputs("\x1b[38;2;165;243;252m", stdout);
-        return;
-    }
-    if (m->in_heading) {
-        fputs("\x1b[1;38;2;56;189;248m", stdout);
-        return;
-    }
-    if (m->in_inline_code) {
+    if (st & SC_STY_CODE) {
         fputs("\x1b[38;2;125;211;252m", stdout);
-    } else if (m->is_think) {
+    } else if (is_think) {
         fputs("\x1b[38;2;156;163;175m", stdout);
+    } else if (is_blockquote) {
+        fputs("\x1b[38;2;186;200;216m", stdout);
     } else {
         fputs("\x1b[38;2;241;245;249m", stdout);
     }
-    if (m->in_bold) fputs("\x1b[1m", stdout);
-    if (m->in_italic) fputs("\x1b[3m", stdout);
+    if (st & SC_STY_BOLD)   fputs("\x1b[1m", stdout);
+    if (st & SC_STY_ITALIC) fputs("\x1b[3m", stdout);
+}
+
+static void md_apply_style(const sc_md_stream_t *m) {
+    if (!m->use_ansi) return;
+    if (m->in_code_block) {
+        fputs("\x1b[0m\x1b[38;2;165;243;252m", stdout);
+        return;
+    }
+    if (m->heading_lvl > 0U) {
+        fputs((m->heading_lvl <= 2U) ? "\x1b[0m\x1b[1;38;2;125;211;252m"
+                                    : "\x1b[0m\x1b[1;38;2;56;189;248m",
+              stdout);
+        return;
+    }
+    uint8_t st = (m->in_bold ? SC_STY_BOLD : 0U) |
+                 (m->in_italic ? SC_STY_ITALIC : 0U) |
+                 (m->in_inline_code ? SC_STY_CODE : 0U);
+    md_emit_sty_ansi(m->is_think, m->in_blockquote, st);
 }
 
 static void md_emit_line_prefix(sc_md_stream_t *m) {
@@ -698,6 +849,9 @@ static void md_emit_line_prefix(sc_md_stream_t *m) {
     } else if (m->in_code_block) {
         fputs("  \x1b[38;2;56;189;248m\xe2\x94\x82 \x1b[0m", stdout);
         m->col = 4;
+    } else if (m->in_blockquote) {
+        fputs("  \x1b[38;2;100;116;139m\xe2\x94\x83 \x1b[0m", stdout);
+        m->col = 4;
     } else {
         int spaces = (m->indent > 2) ? m->indent : 2;
         for (int i = 0; i < spaces; ++i) putchar(' ');
@@ -709,27 +863,114 @@ static void md_emit_line_prefix(sc_md_stream_t *m) {
 static int md_utf8_vis_len(const char *s, size_t n) {
     int vis = 0;
     for (size_t i = 0U; i < n;) {
-        uint8_t b = (uint8_t)s[i];
-        if (b < 0x80U) {
-            vis++;
-            i++;
-        } else if ((b & 0xE0U) == 0xC0U) {
-            vis++;
-            i += 2U;
-        } else if ((b & 0xF0U) == 0xE0U) {
-            uint32_t cp = (uint32_t)(b & 0x0FU) << 12U;
-            if (i + 1U < n) cp |= (uint32_t)(s[i + 1U] & 0x3FU) << 6U;
-            if (i + 2U < n) cp |= (uint32_t)(s[i + 2U] & 0x3FU);
-            vis += (cp >= 0x2E80U && cp <= 0x9FFFU) || (cp >= 0xF900U && cp <= 0xFAFFU) ? 2 : 1;
-            i += 3U;
-        } else if ((b & 0xF8U) == 0xF0U) {
-            vis += 2;
-            i += 4U;
-        } else {
-            i++;
-        }
+        size_t cb = 1U;
+        vis += ui_utf8_cp_cols(s, n, i, &cb);
+        i += cb;
     }
     return vis;
+}
+
+static bool md_is_alnum_c(char c) {
+    unsigned char u = (unsigned char)c;
+    return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z');
+}
+
+static bool md_is_close_punct(char c) {
+    return c == ',' || c == '.' || c == ':' || c == ';' || c == ')' ||
+           c == ']' || c == '!' || c == '?';
+}
+
+/* Strip inline **bold**, *italic*, ***both***, and `code` into plain + per-byte style masks. */
+static size_t md_parse_inline(
+    const char *src,
+    size_t      n,
+    uint8_t    *io_st,
+    char       *plain,
+    uint8_t    *psty,
+    size_t      cap,
+    bool        whole_line
+) {
+    uint8_t st = *io_st;
+    size_t pn = 0U;
+    for (size_t i = 0U; i < n;) {
+        char c = src[i];
+        if (!(st & SC_STY_CODE) && c == '\\' && i + 1U < n &&
+            (src[i + 1U] == '*' || src[i + 1U] == '`' || src[i + 1U] == '|')) {
+            if (pn < cap) { plain[pn] = src[i + 1U]; psty[pn] = st; pn++; }
+            i += 2U;
+            continue;
+        }
+        if (c == '`') {
+            size_t run = (i + 1U < n && src[i + 1U] == '`') ? 2U : 1U;
+            st ^= SC_STY_CODE;
+            i += run;
+            continue;
+        }
+        if (!(st & SC_STY_CODE) && c == '*') {
+            size_t run = 1U;
+            while (i + run < n && src[i + run] == '*') run++;
+            if (run <= 3U) {
+                bool left_sp  = (i == 0U || src[i - 1U] == ' ' || src[i - 1U] == '\t');
+                bool right_sp = (i + run >= n || src[i + run] == ' ' || src[i + run] == '\t');
+                bool intra_mul = (run == 1U && i > 0U && i + 1U < n &&
+                                  md_is_alnum_c(src[i - 1U]) && md_is_alnum_c(src[i + 1U])) ||
+                                 (run == 2U && i > 0U && i + 2U < n &&
+                                  src[i - 1U] >= '0' && src[i - 1U] <= '9' &&
+                                  src[i + 2U] >= '0' && src[i + 2U] <= '9');
+                if (!(left_sp && right_sp) && !intra_mul && !(whole_line == false && n == run &&
+                      !((run == 1U && (st & SC_STY_ITALIC)) ||
+                        (run == 2U && (st & SC_STY_BOLD)) ||
+                        (run == 3U && (st & (SC_STY_BOLD | SC_STY_ITALIC)))))) {
+                    bool active = (run == 3U) ? ((st & (SC_STY_BOLD | SC_STY_ITALIC)) != 0U)
+                                : (run == 2U) ? ((st & SC_STY_BOLD) != 0U)
+                                              : ((st & SC_STY_ITALIC) != 0U);
+                    bool can_open  = !right_sp && (i + run < n) && !md_is_close_punct(src[i + run]);
+                    bool can_close = !left_sp;
+                    if (active ? can_close : can_open) {
+                        if (run == 3U) { st ^= (SC_STY_BOLD | SC_STY_ITALIC); }
+                        else if (run == 2U) { st ^= SC_STY_BOLD; }
+                        else { st ^= SC_STY_ITALIC; }
+                        i += run;
+                        continue;
+                    }
+                }
+            }
+            for (size_t k = 0U; k < run && pn < cap; ++k) {
+                plain[pn] = '*'; psty[pn] = st; pn++;
+            }
+            i += run;
+            continue;
+        }
+        if (pn < cap) { plain[pn] = c; psty[pn] = st; pn++; }
+        i++;
+    }
+    *io_st = st;
+    return pn;
+}
+
+static void md_emit_styled_slice(
+    bool           is_think,
+    bool           is_blockquote,
+    bool           raw_style_override,
+    const char    *plain,
+    const uint8_t *psty,
+    size_t         len,
+    uint8_t       *io_cur_st
+) {
+    if (raw_style_override) {
+        fwrite(plain, 1U, len, stdout);
+        return;
+    }
+    for (size_t i = 0U; i < len;) {
+        if (psty[i] != *io_cur_st) {
+            *io_cur_st = psty[i];
+            md_emit_sty_ansi(is_think, is_blockquote, *io_cur_st);
+        }
+        size_t j = i + 1U;
+        while (j < len && psty[j] == psty[i]) j++;
+        fwrite(plain + i, 1U, j - i, stdout);
+        i = j;
+    }
 }
 
 static void md_flush_word(sc_md_stream_t *m) {
@@ -755,68 +996,15 @@ static void md_flush_word(sc_md_stream_t *m) {
         return;
     }
 
-    /* Strip inline **bold**, *italic*, `code` markers per word for clean rendering & exact wrapping */
-    char   out[512];
-    size_t out_n = 0U;
-    bool   next_bold   = m->in_bold;
-    bool   next_italic = m->in_italic;
-    bool   next_code   = m->in_inline_code;
-    bool   open_bold_now   = false;
-    bool   open_italic_now = false;
-    bool   open_code_now   = false;
-    bool   close_bold_end   = false;
-    bool   close_italic_end = false;
-    bool   close_code_end   = false;
+    char    plain[512];
+    uint8_t psty[512];
+    uint8_t st_start = (m->in_bold ? SC_STY_BOLD : 0U) |
+                       (m->in_italic ? SC_STY_ITALIC : 0U) |
+                       (m->in_inline_code ? SC_STY_CODE : 0U);
+    uint8_t st = st_start;
+    size_t  pn = md_parse_inline(m->word, m->word_len, &st, plain, psty, sizeof(plain) - 1U, false);
 
-    const char *w = m->word;
-    size_t      n = m->word_len;
-    size_t      l = 0U, r = n;
-
-    if (n > 2U && w[0] == '*' && w[1] == '*') {
-        l += 2U;
-        if (!next_bold) { next_bold = true; open_bold_now = true; }
-    } else if (n > 1U && w[0] == '*' && w[1] != '*') {
-        l += 1U;
-        if (!next_italic) { next_italic = true; open_italic_now = true; }
-    }
-    if (r > l + 1U && w[l] == '`' && w[l + 1U] != '`') {
-        l += 1U;
-        if (!next_code) { next_code = true; open_code_now = true; }
-    }
-
-    /* Trim trailing punctuation before checking closing markers like *other.* or **bold**: */
-    size_t trail_r = r;
-    while (trail_r > l + 1U && (w[trail_r - 1U] == ',' || w[trail_r - 1U] == '.' ||
-           w[trail_r - 1U] == ':' || w[trail_r - 1U] == ';' || w[trail_r - 1U] == ')' ||
-           w[trail_r - 1U] == '!' || w[trail_r - 1U] == '?')) {
-        if (w[trail_r - 2U] == '*' || w[trail_r - 2U] == '`') break;
-        trail_r--;
-    }
-    size_t punct_n = r - trail_r;
-    if (trail_r > l + 1U && w[trail_r - 1U] == '`' && w[trail_r - 2U] != '`') {
-        trail_r--;
-        if (next_code) close_code_end = true;
-    }
-    if (trail_r > l + 2U && w[trail_r - 1U] == '*' && w[trail_r - 2U] == '*') {
-        trail_r -= 2U;
-        if (next_bold) close_bold_end = true;
-    } else if (trail_r > l + 1U && w[trail_r - 1U] == '*' && w[trail_r - 2U] != '*') {
-        trail_r--;
-        if (next_italic) close_italic_end = true;
-    }
-
-    if (trail_r > l && trail_r - l < sizeof(out) - 32U) {
-        memcpy(out, w + l, trail_r - l);
-        out_n = trail_r - l;
-    } else {
-        out_n = (n < sizeof(out) - 1U) ? n : (sizeof(out) - 1U);
-        memcpy(out, w, out_n);
-        punct_n = 0U;
-        open_bold_now = open_italic_now = open_code_now = false;
-        close_bold_end = close_italic_end = close_code_end = false;
-    }
-
-    int vis = md_utf8_vis_len(out, out_n) + md_utf8_vis_len(w + r - punct_n, punct_n);
+    int vis = md_utf8_vis_len(plain, pn);
     if (m->col > m->indent && m->col + vis > m->max_w) {
         fputs("\x1b[0m\n", stdout);
         m->at_line_start = true;
@@ -824,19 +1012,355 @@ static void md_flush_word(sc_md_stream_t *m) {
         md_emit_line_prefix(m);
     }
 
-    if (open_bold_now)   { m->in_bold = true; md_apply_style(m); }
-    if (open_italic_now) { m->in_italic = true; md_apply_style(m); }
-    if (open_code_now)   { m->in_inline_code = true; md_apply_style(m); }
+    uint8_t cur_st = st_start;
+    md_emit_styled_slice(m->is_think, m->in_blockquote, m->heading_lvl > 0U, plain, psty, pn, &cur_st);
+    if (st != cur_st && m->heading_lvl == 0U) {
+        md_emit_sty_ansi(m->is_think, m->in_blockquote, st);
+    }
 
-    fwrite(out, 1U, out_n, stdout);
-
-    if (close_code_end)   { m->in_inline_code = false; md_apply_style(m); }
-    if (close_italic_end) { m->in_italic = false; md_apply_style(m); }
-    if (close_bold_end)   { m->in_bold = false; md_apply_style(m); }
-
-    if (punct_n > 0U) fwrite(w + r - punct_n, 1U, punct_n, stdout);
+    m->in_bold        = (st & SC_STY_BOLD) != 0U;
+    m->in_italic      = (st & SC_STY_ITALIC) != 0U;
+    m->in_inline_code = (st & SC_STY_CODE) != 0U;
     m->col += vis;
     m->word_len = 0U;
+}
+
+static void md_tbl_append_char(sc_md_stream_t *m, char c) {
+    if (m->tbl_cur_len >= 4095U) return;
+    if (m->tbl_cur_len + 2U > m->tbl_cur_cap) {
+        size_t nc = m->tbl_cur_cap ? (m->tbl_cur_cap * 2U) : 256U;
+        char *nb = (char *)realloc(m->tbl_cur, nc);
+        if (!nb) return;
+        m->tbl_cur = nb;
+        m->tbl_cur_cap = nc;
+    }
+    m->tbl_cur[m->tbl_cur_len++] = c;
+    m->tbl_cur[m->tbl_cur_len]   = '\0';
+}
+
+static void md_tbl_commit_line(sc_md_stream_t *m) {
+    size_t n = m->tbl_cur_len;
+    while (n > 0U && (m->tbl_cur[n - 1U] == ' ' || m->tbl_cur[n - 1U] == '\t' || m->tbl_cur[n - 1U] == '\r')) {
+        n--;
+    }
+    if (m->tbl_n_rows == m->tbl_cap_rows) {
+        size_t nc = m->tbl_cap_rows ? (m->tbl_cap_rows * 2U) : 16U;
+        char **na = (char **)realloc(m->tbl_rows, nc * sizeof(char *));
+        if (!na) { m->tbl_cur_len = 0U; m->in_table_line = false; return; }
+        m->tbl_rows = na;
+        m->tbl_cap_rows = nc;
+    }
+    char *copy = (char *)malloc(n + 1U);
+    if (copy) {
+        if (n > 0U && m->tbl_cur) memcpy(copy, m->tbl_cur, n);
+        copy[n] = '\0';
+        m->tbl_rows[m->tbl_n_rows++] = copy;
+    }
+    m->tbl_cur_len   = 0U;
+    m->in_table_line = false;
+    m->at_line_start = true;
+    m->col           = 0;
+}
+
+typedef struct {
+    char         *plain;
+    uint8_t      *sty;
+    size_t        plen;
+    sc_ui_line_t *lines;
+    size_t        n_lines;
+} sc_md_cell_t;
+
+static int md_split_table_row(const char *row, sc_ui_line_t out[SC_MD_TBL_MAX_COLS]) {
+    const char *p = row;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t len = strlen(p);
+    while (len > 0U && (p[len - 1U] == ' ' || p[len - 1U] == '\t')) len--;
+    if (len > 0U && p[0] == '|') { p++; len--; }
+    if (len > 0U && p[len - 1U] == '|' && !(len >= 2U && p[len - 2U] == '\\')) len--;
+
+    int nc = 0;
+    size_t cs = 0U;
+    bool in_code = false;
+    for (size_t i = 0U; i <= len; ++i) {
+        bool at_end = (i == len);
+        if (!at_end) {
+            if (p[i] == '\\' && i + 1U < len) { i++; continue; }
+            if (p[i] == '`') { in_code = !in_code; continue; }
+            if (in_code || p[i] != '|') continue;
+        }
+        size_t s = cs, e = i;
+        while (s < e && (p[s] == ' ' || p[s] == '\t')) s++;
+        while (e > s && (p[e - 1U] == ' ' || p[e - 1U] == '\t')) e--;
+        if (nc < SC_MD_TBL_MAX_COLS) {
+            out[nc++] = (sc_ui_line_t){ p + s, e - s };
+        }
+        cs = i + 1U;
+        if (nc == SC_MD_TBL_MAX_COLS && !at_end) {
+            size_t tail_s = cs, tail_e = len;
+            while (tail_s < tail_e && (p[tail_s] == ' ' || p[tail_s] == '\t')) tail_s++;
+            while (tail_e > tail_s && (p[tail_e - 1U] == ' ' || p[tail_e - 1U] == '\t')) tail_e--;
+            out[SC_MD_TBL_MAX_COLS - 1].len = (size_t)((p + tail_e) - out[SC_MD_TBL_MAX_COLS - 1].ptr);
+            break;
+        }
+    }
+    return nc;
+}
+
+static bool md_is_table_sep(const sc_ui_line_t *cells, int nc, uint8_t align[SC_MD_TBL_MAX_COLS]) {
+    if (nc <= 0) return false;
+    for (int c = 0; c < nc; ++c) {
+        if (cells[c].len == 0U) return false;
+        size_t dashes = 0U;
+        for (size_t k = 0U; k < cells[c].len; ++k) {
+            char ch = cells[c].ptr[k];
+            if (ch == '-') dashes++;
+            else if (ch != ':') return false;
+        }
+        if (dashes == 0U) return false;
+        if (align) {
+            bool lcol = (cells[c].ptr[0] == ':');
+            bool rcol = (cells[c].len > 1U && cells[c].ptr[cells[c].len - 1U] == ':');
+            align[c] = (lcol && rcol) ? 1U : (rcol ? 2U : 0U);
+        }
+    }
+    return true;
+}
+
+static void md_print_tbl_border(
+    int         n_cols,
+    const int  *col_w,
+    const char *l,
+    const char *mid,
+    const char *r
+) {
+    fputs("  \x1b[38;2;71;85;105m", stdout);
+    fputs(l, stdout);
+    for (int c = 0; c < n_cols; ++c) {
+        for (int k = 0; k < col_w[c] + 2; ++k) fputs("\xe2\x94\x80", stdout);
+        fputs((c + 1 < n_cols) ? mid : r, stdout);
+    }
+    fputs("\x1b[0m\n", stdout);
+}
+
+static void md_flush_table(sc_md_stream_t *m) {
+    if (m->tbl_n_rows == 0U) return;
+    if (!m->use_ansi) {
+        for (size_t r = 0U; r < m->tbl_n_rows; ++r) printf("%s\n", m->tbl_rows[r]);
+        md_table_reset(m);
+        return;
+    }
+
+    size_t nr = m->tbl_n_rows;
+    bool         *is_sep   = (bool *)calloc(nr, sizeof(bool));
+    sc_ui_line_t *raw_grid = (sc_ui_line_t *)calloc(nr * SC_MD_TBL_MAX_COLS, sizeof(sc_ui_line_t));
+    int          *row_nc   = (int *)calloc(nr, sizeof(int));
+    sc_md_cell_t *parsed   = (sc_md_cell_t *)calloc(nr * SC_MD_TBL_MAX_COLS, sizeof(sc_md_cell_t));
+    if (!is_sep || !raw_grid || !row_nc || !parsed) {
+        free(is_sep); free(raw_grid); free(row_nc); free(parsed);
+        for (size_t r = 0U; r < nr; ++r) printf("  %s\n", m->tbl_rows[r]);
+        md_table_reset(m);
+        return;
+    }
+
+    int n_cols = 0;
+    uint8_t col_align[SC_MD_TBL_MAX_COLS] = { 0 };
+    bool has_sep = false;
+    size_t sep_row = SIZE_MAX;
+
+    for (size_t r = 0U; r < nr; ++r) {
+        sc_ui_line_t *rc = raw_grid + r * SC_MD_TBL_MAX_COLS;
+        int nc = md_split_table_row(m->tbl_rows[r], rc);
+        row_nc[r] = nc;
+        if (nc > n_cols) n_cols = nc;
+        uint8_t al_tmp[SC_MD_TBL_MAX_COLS] = { 0 };
+        if (md_is_table_sep(rc, nc, al_tmp)) {
+            is_sep[r] = true;
+            if (!has_sep) {
+                has_sep = true;
+                sep_row = r;
+                memcpy(col_align, al_tmp, sizeof(col_align));
+            }
+        }
+    }
+
+    /* Single malformed non-table pipe line -> print cleanly as prose */
+    if (n_cols <= 0 || (!has_sep && nr == 1U && n_cols < 2)) {
+        free(is_sep); free(raw_grid); free(row_nc); free(parsed);
+        char *single = m->tbl_rows[0];
+        m->tbl_rows[0] = NULL;
+        size_t sl = strlen(single);
+        md_table_reset(m);
+        md_emit_line_prefix(m);
+        char   pl[512];
+        uint8_t ps[512];
+        uint8_t st = 0U, cst = 0U;
+        size_t pn = md_parse_inline(single, sl, &st, pl, ps, sizeof(pl) - 1U, true);
+        md_emit_styled_slice(m->is_think, m->in_blockquote, false, pl, ps, pn, &cst);
+        fputs("\x1b[0m\n", stdout);
+        m->at_line_start = true;
+        m->col = 0;
+        free(single);
+        return;
+    }
+
+    int nat_w[SC_MD_TBL_MAX_COLS];
+    int col_w[SC_MD_TBL_MAX_COLS];
+    for (int c = 0; c < n_cols; ++c) nat_w[c] = 1;
+
+    for (size_t r = 0U; r < nr; ++r) {
+        if (is_sep[r]) continue;
+        for (int c = 0; c < n_cols; ++c) {
+            sc_ui_line_t raw = (c < row_nc[r]) ? raw_grid[r * SC_MD_TBL_MAX_COLS + c] : (sc_ui_line_t){ "", 0U };
+            sc_md_cell_t *cell = &parsed[r * SC_MD_TBL_MAX_COLS + c];
+            cell->plain = (char *)malloc(raw.len + 1U);
+            cell->sty   = (uint8_t *)malloc(raw.len + 1U);
+            if (cell->plain && cell->sty) {
+                uint8_t st = 0U;
+                cell->plen = md_parse_inline(raw.ptr, raw.len, &st, cell->plain, cell->sty, raw.len, true);
+                cell->plain[cell->plen] = '\0';
+                int vw = md_utf8_vis_len(cell->plain, cell->plen);
+                if (vw > nat_w[c]) nat_w[c] = vw;
+            }
+        }
+    }
+
+    for (int c = 0; c < n_cols; ++c) col_w[c] = nat_w[c];
+    int budget = (m->term_cols > 24) ? (m->term_cols - 4) : 20;
+    int max_sum = budget - (3 + 3 * n_cols);
+    if (max_sum < n_cols * 4) max_sum = n_cols * 4;
+    for (;;) {
+        int sum = 0;
+        for (int c = 0; c < n_cols; ++c) sum += col_w[c];
+        if (sum <= max_sum) break;
+        int best = -1, best_over = -1;
+        for (int c = 0; c < n_cols; ++c) {
+            int min_c = (nat_w[c] < 6) ? nat_w[c] : 6;
+            int over  = col_w[c] - min_c;
+            if (over > best_over) { best_over = over; best = c; }
+        }
+        if (best >= 0 && best_over > 0) {
+            col_w[best]--;
+            continue;
+        }
+        int widest = 0;
+        for (int c = 1; c < n_cols; ++c) {
+            if (col_w[c] > col_w[widest]) widest = c;
+        }
+        if (col_w[widest] <= 2) break;
+        col_w[widest]--;
+    }
+
+    bool any_multi_data = false;
+    size_t *row_h = (size_t *)calloc(nr, sizeof(size_t));
+    for (size_t r = 0U; r < nr; ++r) {
+        if (is_sep[r] || !row_h) continue;
+        size_t mh = 1U;
+        for (int c = 0; c < n_cols; ++c) {
+            sc_md_cell_t *cell = &parsed[r * SC_MD_TBL_MAX_COLS + c];
+            cell->n_lines = ui_wrap_lines_minw(cell->plain, cell->plen, col_w[c], 1, &cell->lines);
+            if (cell->n_lines > mh) mh = cell->n_lines;
+        }
+        row_h[r] = mh;
+        if (mh > 1U && (!has_sep || r > sep_row)) any_multi_data = true;
+    }
+
+    md_print_tbl_border(n_cols, col_w, "\xe2\x94\x8c", "\xe2\x94\xac", "\xe2\x94\x90");
+    bool drew_content = false;
+    for (size_t r = 0U; r < nr; ++r) {
+        if (is_sep[r]) {
+            if (drew_content) {
+                md_print_tbl_border(n_cols, col_w, "\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4");
+            }
+            continue;
+        }
+        if (drew_content && any_multi_data && (!has_sep || r > sep_row + 1U)) {
+            md_print_tbl_border(n_cols, col_w, "\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4");
+        }
+        bool is_hdr = has_sep && (r < sep_row);
+        size_t rh = row_h ? row_h[r] : 1U;
+        for (size_t li = 0U; li < rh; ++li) {
+            fputs("  \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m", stdout);
+            for (int c = 0; c < n_cols; ++c) {
+                putchar(' ');
+                const sc_md_cell_t *cell = &parsed[r * SC_MD_TBL_MAX_COLS + c];
+                const char *sp = "";
+                size_t sl = 0U;
+                size_t off = 0U;
+                if (li < cell->n_lines && cell->lines) {
+                    sp = cell->lines[li].ptr;
+                    sl = cell->lines[li].len;
+                    while (sl > 0U && sp[sl - 1U] == ' ') sl--;
+                    if (cell->plain && sp >= cell->plain) off = (size_t)(sp - cell->plain);
+                }
+                int vis = md_utf8_vis_len(sp, sl);
+                int pad = (col_w[c] > vis) ? (col_w[c] - vis) : 0;
+                int lpad = (col_align[c] == 1U) ? (pad / 2)
+                         : (col_align[c] == 2U) ? pad : 0;
+                int rpad = pad - lpad;
+                for (int k = 0; k < lpad; ++k) putchar(' ');
+                if (sl > 0U) {
+                    if (is_hdr) {
+                        fputs("\x1b[1;38;2;125;211;252m", stdout);
+                        fwrite(sp, 1U, sl, stdout);
+                        fputs("\x1b[0m", stdout);
+                    } else {
+                        uint8_t cur_st = 255U;
+                        md_emit_styled_slice(m->is_think, false, false, sp, cell->sty + off, sl, &cur_st);
+                        fputs("\x1b[0m", stdout);
+                    }
+                }
+                for (int k = 0; k < rpad; ++k) putchar(' ');
+                fputs(" \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m", stdout);
+            }
+            putchar('\n');
+        }
+        drew_content = true;
+    }
+    md_print_tbl_border(n_cols, col_w, "\xe2\x94\x94", "\xe2\x94\xb4", "\xe2\x94\x98");
+
+    for (size_t i = 0U; i < nr * SC_MD_TBL_MAX_COLS; ++i) {
+        free(parsed[i].plain);
+        free(parsed[i].sty);
+        free(parsed[i].lines);
+    }
+    free(row_h);
+    free(is_sep);
+    free(raw_grid);
+    free(row_nc);
+    free(parsed);
+    md_table_reset(m);
+    m->at_line_start = true;
+    m->col = 0;
+}
+
+static void md_flush_line_head(sc_md_stream_t *m) {
+    size_t hl = m->line_head_len;
+    m->line_head_len = 0U;
+    md_emit_line_prefix(m);
+    for (size_t k = 0U; k < hl; ++k) {
+        char hc = m->line_head[k];
+        if (hc == ' ' || hc == '\t') {
+            md_flush_word(m);
+            int lim = m->in_code_block ? m->code_max_w : m->max_w;
+            if ((m->in_code_block || m->col > m->indent) && m->col < lim) {
+                putchar(' ');
+                m->col++;
+            }
+        } else if (m->word_len + 1U < sizeof(m->word)) {
+            m->word[m->word_len++] = hc;
+        }
+    }
+}
+
+static bool md_is_hr_line(const char *s, size_t n) {
+    while (n > 0U && s[n - 1U] == ' ') n--;
+    if (n < 3U) return false;
+    char ch = s[0];
+    if (ch != '-' && ch != '*' && ch != '_') return false;
+    for (size_t i = 1U; i < n; ++i) {
+        if (s[i] != ch) return false;
+    }
+    return true;
 }
 
 static void md_stream_feed(sc_md_stream_t *m, const char *s, size_t n) {
@@ -847,6 +1371,16 @@ static void md_stream_feed(sc_md_stream_t *m, const char *s, size_t n) {
     for (size_t i = 0U; i < n; ++i) {
         char c = s[i];
         if (c == '\r') continue;
+
+        if (m->in_table_line) {
+            if (c == '\n') {
+                md_tbl_commit_line(m);
+                if (m->tbl_n_rows >= 64U) md_flush_table(m);
+            } else {
+                md_tbl_append_char(m, c);
+            }
+            continue;
+        }
 
         if (m->in_fence_hdr) {
             if (c == '\n') {
@@ -872,24 +1406,31 @@ static void md_stream_feed(sc_md_stream_t *m, const char *s, size_t n) {
         }
 
         if (c == '\n') {
+            if (m->tbl_n_rows > 0U) md_flush_table(m);
             if (m->at_line_start && m->line_head_len > 0U) {
-                if (m->line_head_len == 3U && memcmp(m->line_head, "---", 3U) == 0 && !m->in_code_block) {
+                if (!m->in_code_block && !m->is_think &&
+                    md_is_hr_line(m->line_head, m->line_head_len)) {
                     ui_print_rule(m->max_w + 2, "\x1b[38;2;71;85;105m");
                     m->line_head_len = 0U;
                     m->at_line_start = true;
                     m->col = 0;
                     continue;
                 }
-                md_emit_line_prefix(m);
-                fwrite(m->line_head, 1U, m->line_head_len, stdout);
-                m->col += (int)m->line_head_len;
-                m->line_head_len = 0U;
+                if (!m->in_code_block && !m->is_think &&
+                    m->line_head_len == 1U && m->line_head[0] == '>') {
+                    m->in_blockquote = true;
+                    m->line_head_len = 0U;
+                    md_emit_line_prefix(m);
+                } else {
+                    md_flush_line_head(m);
+                }
             }
             md_flush_word(m);
-            m->in_bold = false;
-            m->in_italic = false;
+            m->in_bold        = false;
+            m->in_italic      = false;
             m->in_inline_code = false;
-            m->in_heading = false;
+            m->heading_lvl    = 0U;
+            m->in_blockquote  = false;
             if (!m->in_code_block) m->indent = m->is_think ? 4 : 2;
             fputs("\x1b[0m\n", stdout);
             m->at_line_start = true;
@@ -898,9 +1439,25 @@ static void md_stream_feed(sc_md_stream_t *m, const char *s, size_t n) {
         }
 
         if (m->at_line_start) {
-            if (m->line_head_len < 5U) {
+            if (!m->is_think && !m->in_code_block && c == '|') {
+                bool only_sp = (m->line_head_len <= 3U);
+                for (size_t k = 0U; k < m->line_head_len && only_sp; ++k) {
+                    if (m->line_head[k] != ' ') only_sp = false;
+                }
+                if (only_sp) {
+                    m->line_head_len = 0U;
+                    m->in_table_line = true;
+                    md_tbl_append_char(m, '|');
+                    continue;
+                }
+            }
+
+            if (m->tbl_n_rows > 0U && c != ' ') md_flush_table(m);
+
+            if (m->line_head_len + 1U < sizeof(m->line_head)) {
                 m->line_head[m->line_head_len++] = c;
                 if (m->line_head_len == 3U && memcmp(m->line_head, "```", 3U) == 0) {
+                    if (m->tbl_n_rows > 0U) md_flush_table(m);
                     m->fence_closing  = m->in_code_block;
                     m->in_fence_hdr   = true;
                     m->fence_lang_len = 0U;
@@ -915,51 +1472,111 @@ static void md_stream_feed(sc_md_stream_t *m, const char *s, size_t n) {
                     if (all_ticks) continue;
                 }
                 if (!m->is_think && !m->in_code_block) {
-                    if (m->line_head_len == 2U && (memcmp(m->line_head, "- ", 2U) == 0 || memcmp(m->line_head, "* ", 2U) == 0)) {
+                    size_t lead = 0U;
+                    while (lead < m->line_head_len && m->line_head[lead] == ' ') lead++;
+                    size_t rem = m->line_head_len - lead;
+
+                    /* Blockquote: optional <=3 leading spaces then "> " */
+                    if (lead <= 3U && rem == 2U && m->line_head[lead] == '>' && m->line_head[lead + 1U] == ' ') {
+                        if (m->tbl_n_rows > 0U) md_flush_table(m);
+                        m->in_blockquote = true;
                         m->indent = 4;
                         md_emit_line_prefix(m);
-                        fputs("\x1b[38;2;251;146;60m\xe2\x80\xa2\x1b[0m ", stdout);
-                        md_apply_style(m);
-                        m->col = 4;
                         m->line_head_len = 0U;
                         continue;
                     }
-                    if (c == ' ' && m->line_head_len >= 2U && m->line_head[0] == '#') {
+                    /* Bullets: optional 0..4 leading spaces then "- " or "* " */
+                    if (lead <= 4U && rem == 2U &&
+                        (m->line_head[lead] == '-' || m->line_head[lead] == '*') &&
+                        m->line_head[lead + 1U] == ' ') {
+                        if (m->tbl_n_rows > 0U) md_flush_table(m);
+                        bool sub = (lead >= 2U);
+                        m->at_line_start = false;
+                        m->indent = sub ? 6 : 4;
+                        if (sub) {
+                            fputs("    \x1b[38;2;251;191;36m\xe2\x97\xa6\x1b[0m ", stdout);
+                        } else {
+                            fputs("  \x1b[38;2;251;146;60m\xe2\x80\xa2\x1b[0m ", stdout);
+                        }
+                        md_apply_style(m);
+                        m->col = m->indent;
+                        m->line_head_len = 0U;
+                        continue;
+                    }
+                    /* Numbered list: optional 0..4 leading spaces, 1..3 digits, ". " */
+                    if (lead <= 4U && rem >= 3U && rem <= 5U &&
+                        m->line_head[m->line_head_len - 2U] == '.' &&
+                        m->line_head[m->line_head_len - 1U] == ' ') {
+                        bool all_dig = true;
+                        for (size_t k = lead; k < m->line_head_len - 2U; ++k) {
+                            if (m->line_head[k] < '0' || m->line_head[k] > '9') { all_dig = false; break; }
+                        }
+                        if (all_dig) {
+                            if (m->tbl_n_rows > 0U) md_flush_table(m);
+                            int base = (lead >= 2U) ? 4 : 2;
+                            size_t ndig = rem - 2U;
+                            m->indent = base + (int)ndig + 2;
+                            m->at_line_start = false;
+                            for (int k = 0; k < base; ++k) putchar(' ');
+                            fputs("\x1b[38;2;251;146;60m", stdout);
+                            fwrite(m->line_head + lead, 1U, ndig + 1U, stdout);
+                            fputs("\x1b[0m ", stdout);
+                            md_apply_style(m);
+                            m->col = m->indent;
+                            m->line_head_len = 0U;
+                            continue;
+                        }
+                    }
+                    /* Headings: "# " through "###### " */
+                    if (lead == 0U && rem >= 2U && rem <= 7U &&
+                        m->line_head[0] == '#' && m->line_head[rem - 1U] == ' ') {
                         bool all_hash = true;
-                        for (size_t k = 0U; k < m->line_head_len - 1U; ++k) {
+                        for (size_t k = 0U; k < rem - 1U; ++k) {
                             if (m->line_head[k] != '#') { all_hash = false; break; }
                         }
                         if (all_hash) {
-                            m->in_heading = true;
+                            if (m->tbl_n_rows > 0U) md_flush_table(m);
+                            m->heading_lvl = (uint8_t)(rem - 1U);
                             m->indent = 2;
                             md_emit_line_prefix(m);
                             m->line_head_len = 0U;
                             continue;
                         }
                     }
-                    if ((c == '#' || c == '-' || c == '*') && m->line_head_len < 4U) {
-                        continue;
-                    }
-                }
-                /* Flush unmatched line_head */
-                size_t hl = m->line_head_len;
-                m->line_head_len = 0U;
-                md_emit_line_prefix(m);
-                for (size_t k = 0U; k < hl; ++k) {
-                    char hc = m->line_head[k];
-                    if (hc == ' ' || hc == '\t') {
-                        md_flush_word(m);
-                        int lim = m->in_code_block ? m->code_max_w : m->max_w;
-                        if ((m->in_code_block || m->col > m->indent) && m->col < lim) {
-                            putchar(' ');
-                            m->col++;
+                    /* Keep buffering partial prefixes up to limit */
+                    bool keep_buf = false;
+                    if (m->line_head_len <= 4U && lead == m->line_head_len) {
+                        keep_buf = true;
+                    } else if (lead <= 4U && rem == 1U &&
+                               (m->line_head[lead] == '-' || m->line_head[lead] == '*' || m->line_head[lead] == '>')) {
+                        keep_buf = true;
+                    } else if (lead <= 4U && rem >= 1U && rem <= 4U) {
+                        bool dig_or_dot = true;
+                        size_t end_d = rem;
+                        if (m->line_head[lead + rem - 1U] == '.' && rem >= 2U) end_d = rem - 1U;
+                        for (size_t k = lead; k < lead + end_d; ++k) {
+                            if (m->line_head[k] < '0' || m->line_head[k] > '9') { dig_or_dot = false; break; }
                         }
-                    } else if (m->word_len + 1U < sizeof(m->word)) {
-                        m->word[m->word_len++] = hc;
+                        if (dig_or_dot) keep_buf = true;
                     }
+                    if (lead == 0U && m->line_head_len < 7U) {
+                        bool all_h = true, all_r = true;
+                        char rch = m->line_head[0];
+                        if (rch != '-' && rch != '*' && rch != '_') all_r = false;
+                        for (size_t k = 0U; k < m->line_head_len; ++k) {
+                            if (m->line_head[k] != '#') all_h = false;
+                            if (all_r && m->line_head[k] != rch) all_r = false;
+                        }
+                        if ((all_h && m->line_head_len <= 6U) || all_r) keep_buf = true;
+                    }
+                    if (keep_buf) continue;
                 }
+                if (m->tbl_n_rows > 0U) md_flush_table(m);
+                md_flush_line_head(m);
                 continue;
             }
+            if (m->tbl_n_rows > 0U) md_flush_table(m);
+            md_flush_line_head(m);
         }
 
         if (c == ' ' || c == '\t') {
@@ -986,11 +1603,10 @@ static void md_stream_feed(sc_md_stream_t *m, const char *s, size_t n) {
 }
 
 static void md_stream_end(sc_md_stream_t *m) {
+    if (m->in_table_line && m->tbl_cur_len > 0U) md_tbl_commit_line(m);
+    if (m->tbl_n_rows > 0U) md_flush_table(m);
     if (m->use_ansi && m->at_line_start && m->line_head_len > 0U) {
-        md_emit_line_prefix(m);
-        fwrite(m->line_head, 1U, m->line_head_len, stdout);
-        m->col += (int)m->line_head_len;
-        m->line_head_len = 0U;
+        md_flush_line_head(m);
     }
     md_flush_word(m);
     if (m->use_ansi && m->in_code_block) {
@@ -998,58 +1614,101 @@ static void md_stream_end(sc_md_stream_t *m) {
         m->in_code_block = false;
     }
     if (m->use_ansi) fputs("\x1b[0m", stdout);
+    md_table_reset(m);
 }
 
-static void think_ui_draw_status(sc_think_ui_t *ui, bool force) {
-    if (!ui->use_ansi || ui->live_show) return;
+static void ui_erase_live_box(sc_think_ui_t *ui) {
+    if (!ui || !ui->use_ansi || ui->live_drawn_rows <= 0) return;
+    if (ui->live_drawn_rows > 1) {
+        printf("\r\x1b[%dA\x1b[0J", ui->live_drawn_rows - 1);
+    } else {
+        printf("\r\x1b[2K\x1b[0J");
+    }
+    ui->live_drawn_rows = 0;
+}
+
+static void ui_render_live_think(sc_think_ui_t *ui, bool force) {
+    if (!ui) return;
+    size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
+    size_t safe_len = (ui->thought_len > hold) ? (ui->thought_len - hold) : 0U;
+
+    if (!ui->use_ansi) {
+        if (!ui->live_show) return;
+        if (ui->live_drawn_rows == 0) {
+            printf("\n--- [Thinking] ---\n");
+            ui->live_drawn_rows = 1;
+        }
+        if (safe_len > ui->printed_len && ui->thought_buf) {
+            fwrite(ui->thought_buf + ui->printed_len, 1U, safe_len - ui->printed_len, stdout);
+            ui->printed_len = safe_len;
+            fflush(stdout);
+        }
+        return;
+    }
+
     ULONGLONG now = GetTickCount64();
-    if (!force && (now - ui->last_draw_ms) < 90ULL) return;
+    ULONGLONG min_dt = ui->live_show ? 70ULL : 90ULL;
+    if (!force && (now - ui->last_draw_ms) < min_dt) return;
     ui->last_draw_ms = now;
+
     LARGE_INTEGER t1;
     QueryPerformanceCounter(&t1);
     double secs = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
                   (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
-    static const char *const spin[8] = {
-        "\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8",
-        "\xe2\xa0\xbc", "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7"
-    };
-    const char *sp = spin[(ui->thought_toks >> 1U) & 7U];
-    printf("\r\x1b[2K  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[38;2;56;189;248m%s Thinking\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %u tok \xc2\xb7 %.1fs\x1b[0m  \x1b[38;2;100;116;139m[T peek \xc2\xb7 Esc stop]\x1b[0m",
-           sp, ui->thought_toks, secs);
-    fflush(stdout);
-}
 
-static void ui_draw_live_expanded_hdr(sc_think_ui_t *ui) {
-    if (ui->use_ansi) {
-        if (ui_can_redraw_safely(ui)) {
-            ui_clear_from_row(ui, ui->turn_start_row);
-        } else {
-            printf("\r\x1b[2K\n");
-        }
-        printf("  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[1;38;2;56;189;248m\xe2\x97\x88 Thinking\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 live\x1b[0m  \x1b[48;2;30;41;59;1;38;2;251;191;36m T hide \xc2\xb7 Esc stop \x1b[0m\n");
+    fputs("\x1b[?2026h", stdout);
+    ui_erase_live_box(ui);
+
+    if (!ui->live_show) {
+        static const char *const spin[8] = {
+            "\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8",
+            "\xe2\xa0\xbc", "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7"
+        };
+        const char *sp = spin[(ui->thought_toks >> 1U) & 7U];
+        printf("  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[38;2;56;189;248m%s Thinking\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %u tok \xc2\xb7 %.1fs\x1b[0m  \x1b[38;2;100;116;139m[T peek \xc2\xb7 Esc stop]\x1b[0m",
+               sp, ui->thought_toks, secs);
+        ui->live_drawn_rows = 1;
     } else {
-        printf("\n--- [Thinking] ---\n");
+        int cols = ui_term_cols(ui);
+        int max_w = (cols > 8) ? (cols - 8) : 32;
+        if (max_w < 32) max_w = 32;
+        if (max_w > 110) max_w = 110;
+        int term_h = ui_term_rows(ui);
+        int max_body = term_h - 8;
+        if (max_body > 14) max_body = 14;
+        if (max_body < 4) max_body = (term_h > 6) ? (term_h - 5) : 3;
+
+        sc_ui_line_t *lines = NULL;
+        size_t n_lines = ui_wrap_thought_lines(ui->thought_buf, safe_len, max_w, &lines);
+        int rows = 1;
+        printf("  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[1;38;2;56;189;248m\xe2\x97\x88 Thinking\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 live \xc2\xb7 %u tok \xc2\xb7 %.1fs\x1b[0m  \x1b[48;2;30;41;59;1;38;2;251;191;36m T hide \xc2\xb7 Esc stop \x1b[0m\n",
+               ui->thought_toks, secs);
+        size_t start = 0U;
+        if (n_lines > (size_t)max_body) {
+            start = n_lines - (size_t)max_body;
+            printf("  \x1b[38;2;71;85;105m\xe2\x94\x82 \xe2\x80\xa6 (%zu earlier lines \xc2\xb7 Tab /v for full after answer)\x1b[0m\n", start);
+            rows++;
+        }
+        for (size_t i = start; i < n_lines; ++i) {
+            fputs("  \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m \x1b[38;2;148;163;184m", stdout);
+            ui_print_line_sanitized(lines[i].ptr, lines[i].len);
+            fputs("\x1b[0m\n", stdout);
+            rows++;
+        }
+        fputs("  \x1b[38;2;100;116;139m\xe2\x95\xb5\x1b[0m", stdout);
+        rows++;
+        ui->live_drawn_rows = rows;
+        ui->printed_len = safe_len;
+        free(lines);
     }
-    md_stream_init(&ui->md, ui, true);
-    size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
-    size_t safe_len = ui->thought_len - hold;
-    if (safe_len > 0U) md_stream_feed(&ui->md, ui->thought_buf, safe_len);
-    ui->printed_len = safe_len;
+
+    fputs("\x1b[?2026l", stdout);
     fflush(stdout);
 }
 
 static void ui_toggle_live(sc_think_ui_t *ui) {
     ui->live_show = !ui->live_show;
-    if (ui->live_show) {
-        ui_draw_live_expanded_hdr(ui);
-    } else {
-        if (ui->use_ansi && ui_can_redraw_safely(ui)) {
-            ui_clear_from_row(ui, ui->turn_start_row);
-        } else {
-            printf("\n");
-        }
-        think_ui_draw_status(ui, true);
-    }
+    ui_render_live_think(ui, true);
 }
 
 static void think_ui_poll_key(sc_think_ui_t *ui) {
@@ -1124,11 +1783,7 @@ static void ui_print_footer_bar(const sc_think_ui_t *ui) {
     printf("\n  \x1b[38;2;71;85;105m\xe2\x94\x80\xe2\x94\x80\x1b[0m \x1b[38;2;56;189;248m\xe2\x9a\xa1\x1b[0m \x1b[38;2;148;163;184m%d tok \xc2\xb7 \x1b[1;38;2;52;211;153m%.2f tok/s\x1b[0;38;2;148;163;184m \xc2\xb7 ctx %zu/%u\x1b[0m",
            ui->stat_toks, ui->stat_toks_s, ui->stat_ctx_used, ui->stat_ctx_max);
     if (ui->thought_len > 0U && ui->thought_toks > 0U) {
-        if (ui->expanded) {
-            printf("  \x1b[48;2;30;41;59;1;38;2;56;189;248m \xe2\x96\xbe Hide think \xc2\xb7 Tab /v \x1b[0m");
-        } else {
-            printf("  \x1b[48;2;30;41;59;1;38;2;251;191;36m \xe2\x96\xb8 Show think \xc2\xb7 Tab /v \x1b[0m");
-        }
+        printf("  \x1b[48;2;30;41;59;1;38;2;251;191;36m \xe2\x96\xb8 Think \xc2\xb7 Tab /v \x1b[0m");
     }
     if (ui->answer_len > 0U) {
         printf("  \x1b[48;2;30;41;59;38;2;148;163;184m /copy \xc2\xb7 /save \x1b[0m");
@@ -1153,18 +1808,8 @@ static void ui_render_thought_card(const sc_think_ui_t *ui) {
         return;
     }
 
-    if (ui->expanded && ui->thought_len > 0U && ui->thought_buf) {
-        printf("  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[1;38;2;56;189;248m\xe2\x97\x88 Thinking\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %s\x1b[0m  \x1b[48;2;30;41;59;1;38;2;56;189;248m \xe2\x96\xbe Hide \xc2\xb7 Tab /v \x1b[0m\n",
-               meta);
-        sc_md_stream_t tm;
-        md_stream_init(&tm, ui, true);
-        md_stream_feed(&tm, ui->thought_buf, ui->thought_len);
-        md_stream_end(&tm);
-        printf("\n  \x1b[38;2;100;116;139m\xe2\x95\xb5\x1b[0m\n");
-    } else {
-        printf("  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[38;2;251;146;60m\xe2\x97\x88 Thought\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %s\x1b[0m  \x1b[48;2;30;41;59;1;38;2;251;191;36m \xe2\x96\xb8 Show \xc2\xb7 Tab /v \x1b[0m\n",
-               meta);
-    }
+    printf("  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[38;2;251;146;60m\xe2\x97\x88 Thought\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %s\x1b[0m  \x1b[48;2;30;41;59;1;38;2;251;191;36m \xe2\x96\xb8 Show \xc2\xb7 Tab /v \x1b[0m\n",
+           meta);
 }
 
 static void ui_print_scoria_badge(const sc_think_ui_t *ui) {
@@ -1177,46 +1822,129 @@ static void ui_print_scoria_badge(const sc_think_ui_t *ui) {
 
 static void think_ui_print_full(const sc_think_ui_t *ui);
 
-static void think_ui_redraw_turn(sc_think_ui_t *ui, const char *input_buf, size_t cur_byte, bool draw_prompt) {
-    if (!ui->use_ansi) return;
-    if (!ui_can_redraw_safely(ui)) {
-        printf("\n");
+static void ui_open_thought_overlay(const sc_think_ui_t *ui) {
+    if (!ui || ui->thought_len == 0U || !ui->thought_buf) {
         think_ui_print_full(ui);
-    } else {
-        ui_clear_from_row(ui, ui->turn_start_row);
-        if (ui->thought_toks > 0U && ui->thought_len > 0U) {
-            ui_render_thought_card(ui);
-        }
-        if (ui->answer_started) {
-            ui_print_scoria_badge(ui);
-            if (ui->answer_buf && ui->answer_len > 0U) {
-                sc_md_stream_t am;
-                md_stream_init(&am, ui, false);
-                md_stream_feed(&am, ui->answer_buf, ui->answer_len);
-                md_stream_end(&am);
-            }
-            putchar('\n');
-        }
-        ui_print_footer_bar(ui);
+        return;
     }
-    if (draw_prompt) {
-        printf("\n  \x1b[1;38;2;52;211;153m\xe2\x94\x83\x1b[0m \x1b[1;38;2;226;232;240mYou \xe2\x80\xba \x1b[0m");
-        if (input_buf) fwrite(input_buf, 1U, strlen(input_buf), stdout);
-        if (input_buf) {
-            size_t total_len = strlen(input_buf);
-            if (cur_byte < total_len) {
-                int back = md_utf8_vis_len(input_buf + cur_byte, total_len - cur_byte);
-                if (back > 0) printf("\x1b[%dD", back);
-            }
-        }
+    if (!ui->use_ansi || !ui->is_tty_in || !ui->raw_in_set || ui->h_in == INVALID_HANDLE_VALUE) {
+        think_ui_print_full(ui);
+        return;
     }
+
+    const char *tag = ui->thought_aborted ? " \xc2\xb7 stopped" : (ui->thought_forced ? " \xc2\xb7 budget" : "");
+    sc_ui_line_t *lines = NULL;
+    size_t n_lines = 0U;
+    int wrap_cols = -1;
+    size_t top = 0U;
+    bool copied_flash = false;
+
+    fputs("\x1b[?1049h\x1b[?25l", stdout);
     fflush(stdout);
+
+    for (;;) {
+        int cols = ui_term_cols(ui);
+        int rows = ui_term_rows(ui);
+        if (cols != wrap_cols) {
+            int max_w = (cols > 8) ? (cols - 8) : 32;
+            if (max_w < 32) max_w = 32;
+            if (max_w > 110) max_w = 110;
+            free(lines);
+            n_lines = ui_wrap_thought_lines(ui->thought_buf, ui->thought_len, max_w, &lines);
+            wrap_cols = cols;
+        }
+        int body_h = (rows > 6) ? (rows - 4) : 3;
+        size_t max_top = (n_lines > (size_t)body_h) ? (n_lines - (size_t)body_h) : 0U;
+        if (top > max_top) top = max_top;
+        size_t end_l = (top + (size_t)body_h < n_lines) ? (top + (size_t)body_h) : n_lines;
+
+        fputs("\x1b[?2026h\x1b[H\x1b[2J", stdout);
+        printf("  \x1b[38;2;100;116;139m\xe2\x94\x82\x1b[0m \x1b[1;38;2;56;189;248m\xe2\x97\x88 Thinking\x1b[0m \x1b[38;2;148;163;184m\xc2\xb7 %u tok \xc2\xb7 %.1fs%s  (%zu\xe2\x80\x93%zu / %zu lines)\x1b[0m\n",
+               ui->thought_toks, ui->thought_secs, tag,
+               n_lines ? (top + 1U) : 0U, end_l, n_lines);
+        ui_print_rule(cols, "\x1b[38;2;51;65;85m");
+
+        for (int r = 0; r < body_h; ++r) {
+            size_t li = top + (size_t)r;
+            if (li < n_lines) {
+                fputs("  \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m \x1b[38;2;148;163;184m", stdout);
+                ui_print_line_sanitized(lines[li].ptr, lines[li].len);
+                fputs("\x1b[0m\n", stdout);
+            } else {
+                fputs("  \x1b[38;2;71;85;105m\xe2\x94\x82\x1b[0m\n", stdout);
+            }
+        }
+
+        const char *flash = copied_flash ? "  \x1b[38;2;52;211;153m\xc2\xb7 Copied!\x1b[0m" : "";
+        printf("  \x1b[38;2;100;116;139m\xe2\x95\xb0\xe2\x94\x80\x1b[0m \x1b[48;2;30;41;59;1;38;2;251;191;36m \xe2\x86\x91/\xe2\x86\x93 Scroll \xc2\xb7 PgUp/PgDn \xc2\xb7 Home/End \xc2\xb7 C Copy \xc2\xb7 Tab/Esc/Q Close \x1b[0m%s",
+               flash);
+        fputs("\x1b[?2026l", stdout);
+        fflush(stdout);
+        copied_flash = false;
+
+        bool exit_overlay = false;
+        for (;;) {
+            INPUT_RECORD ir;
+            DWORD rd = 0;
+            if (!ReadConsoleInputW(ui->h_in, &ir, 1U, &rd) || rd == 0U) {
+                exit_overlay = true;
+                break;
+            }
+            if (ir.EventType == WINDOW_BUFFER_SIZE_EVENT) break;
+            if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown) continue;
+            const KEY_EVENT_RECORD *ke = &ir.Event.KeyEvent;
+            WORD vk = ke->wVirtualKeyCode;
+            WCHAR wc = ke->uChar.UnicodeChar;
+            if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) continue;
+
+            size_t page = (body_h > 2) ? (size_t)(body_h - 2) : 1U;
+            if (vk == VK_UP || wc == L'k' || wc == L'K') {
+                if (top > 0U) top--;
+                break;
+            }
+            if (vk == VK_DOWN || wc == L'j' || wc == L'J') {
+                if (top < max_top) top++;
+                break;
+            }
+            if (vk == VK_PRIOR) {
+                top = (top > page) ? (top - page) : 0U;
+                break;
+            }
+            if (vk == VK_NEXT || wc == L' ') {
+                top = (top + page < max_top) ? (top + page) : max_top;
+                break;
+            }
+            if (vk == VK_HOME || wc == L'g') {
+                top = 0U;
+                break;
+            }
+            if (vk == VK_END || wc == L'G') {
+                top = max_top;
+                break;
+            }
+            if (wc == L'c' || wc == L'C') {
+                copied_flash = ui_copy_text_clipboard(ui->thought_buf);
+                break;
+            }
+            if (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_RETURN ||
+                wc == 3 || wc == 20 || wc == 27 ||
+                wc == L'q' || wc == L'Q' || wc == L't' || wc == L'T') {
+                exit_overlay = true;
+                break;
+            }
+        }
+        if (exit_overlay) break;
+    }
+
+    fputs("\x1b[?25h\x1b[?1049l", stdout);
+    fflush(stdout);
+    free(lines);
 }
 
 static void think_ui_begin_turn(sc_think_ui_t *ui, bool no_think) {
     ui->stage           = SC_UI_INIT;
     ui->live_show       = false;
-    ui->expanded        = false;
+    ui->live_drawn_rows = 0;
     ui->thought_len     = 0U;
     ui->printed_len     = 0U;
     ui->answer_len      = 0U;
@@ -1235,8 +1963,6 @@ static void think_ui_begin_turn(sc_think_ui_t *ui, bool no_think) {
     if (ui->use_ansi) {
         ui_print_rule(ui_term_cols(ui), "\x1b[38;2;51;65;85m");
     }
-    ui->turn_start_row = ui->use_ansi ? ui_cursor_y(ui) : -1;
-    ui->can_redraw     = (ui->use_ansi && ui->turn_start_row >= 0);
 
     if (no_think) {
         ui->stage = SC_UI_ANSWER;
@@ -1278,7 +2004,6 @@ static void think_ui_finish_think(sc_think_ui_t *ui, size_t close_pos, bool forc
     ui->thought_secs   = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
                          (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
     ui->thought_forced = forced;
-    ui->expanded       = ui->live_show;
 
     while (close_pos > 0U && ui->thought_buf &&
            (ui->thought_buf[close_pos - 1U] == '\n' || ui->thought_buf[close_pos - 1U] == '\r')) {
@@ -1288,13 +2013,9 @@ static void think_ui_finish_think(sc_think_ui_t *ui, size_t close_pos, bool forc
     if (ui->thought_buf) ui->thought_buf[ui->thought_len] = '\0';
 
     if (ui->use_ansi) {
-        if (!ui->live_show) {
-            printf("\r\x1b[2K");
-        } else if (ui_can_redraw_safely(ui)) {
-            ui_clear_from_row(ui, ui->turn_start_row);
-        } else {
-            printf("\n  \x1b[38;2;100;116;139m\xe2\x95\xb5\x1b[0m\n");
-        }
+        fputs("\x1b[?2026h", stdout);
+        ui_erase_live_box(ui);
+        fputs("\x1b[?2026l", stdout);
     } else if (ui->live_show) {
         printf("\n");
     }
@@ -1349,11 +2070,6 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
         if (rem >= 7U && memcmp(ui->pending + ws, open_tag, 7U) == 0) {
             ui->stage = SC_UI_THINK;
             QueryPerformanceCounter(&ui->t_think0);
-            if (ui->live_show) {
-                ui_draw_live_expanded_hdr(ui);
-            } else {
-                think_ui_draw_status(ui, true);
-            }
             size_t after = ws + 7U;
             if (after < ui->pending_len && ui->pending[after] == '\n') after++;
             if (after < ui->pending_len) {
@@ -1365,6 +2081,7 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
                               buf + copy_n, len - copy_n);
             }
             ui->pending_len = 0U;
+            ui_render_live_think(ui, true);
             return;
         }
         if (rem == 0U || (rem < 7U && memcmp(ui->pending + ws, open_tag, rem) == 0 &&
@@ -1419,17 +2136,7 @@ static void think_ui_feed_tok(sc_think_ui_t *ui, sc_app_t *app, int32_t tid) {
         return;
     }
 
-    if (ui->live_show) {
-        size_t hold = think_suffix_partial_close(ui->thought_buf, ui->thought_len);
-        size_t safe_len = ui->thought_len - hold;
-        if (safe_len > ui->printed_len) {
-            md_stream_feed(&ui->md, ui->thought_buf + ui->printed_len, safe_len - ui->printed_len);
-            fflush(stdout);
-            ui->printed_len = safe_len;
-        }
-    } else {
-        think_ui_draw_status(ui, false);
-    }
+    ui_render_live_think(ui, false);
 }
 
 static void think_ui_force_close(sc_think_ui_t *ui) {
@@ -1456,15 +2163,10 @@ static void think_ui_end_turn(sc_think_ui_t *ui) {
         ui->thought_secs    = (double)(t1.QuadPart - ui->t_think0.QuadPart) /
                               (double)(ui->freq.QuadPart ? ui->freq.QuadPart : 1LL);
         ui->thought_aborted = true;
-        ui->expanded        = ui->live_show;
         if (ui->use_ansi) {
-            if (!ui->live_show) {
-                printf("\r\x1b[2K");
-            } else if (ui_can_redraw_safely(ui)) {
-                ui_clear_from_row(ui, ui->turn_start_row);
-            } else {
-                printf("\n  \x1b[38;2;100;116;139m\xe2\x95\xb5\x1b[0m\n");
-            }
+            fputs("\x1b[?2026h", stdout);
+            ui_erase_live_box(ui);
+            fputs("\x1b[?2026l", stdout);
         } else if (ui->live_show) {
             printf("\n");
         }
@@ -1567,11 +2269,10 @@ static bool tui_read_line(sc_think_ui_t *ui, char *buf, size_t cap) {
         if (wc == 20 ||
             (vk == 'T' && (ke->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED |
                                                     LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED))) ||
-            (vk == VK_TAB && len == 0U)) { /* Ctrl+T / Alt+T / Tab (empty line) toggles thinking */
+            (vk == VK_TAB && len == 0U)) { /* Ctrl+T / Alt+T / Tab (empty line) opens thinking overlay */
             if (ui->thought_len > 0U) {
-                ui->expanded = !ui->expanded;
-                think_ui_redraw_turn(ui, buf, cur, true);
-                prompt_row = ui_cursor_y(ui);
+                ui_open_thought_overlay(ui);
+                tui_redraw_prompt_line(ui, prompt_row, buf, cur);
             }
             continue;
         }
@@ -2128,12 +2829,7 @@ int main(int argc, char **argv) {
             if (strcmp(line, "/exit") == 0 || strcmp(line, "/quit") == 0) break;
             if (strcmp(line, "/v") == 0 || strcmp(line, "/view") == 0 ||
                 strcmp(line, "/thought") == 0 || strcmp(line, "/thoughts") == 0) {
-                if (tui.use_ansi && ui_can_redraw_safely(&tui) && tui.thought_len > 0U) {
-                    tui.expanded = !tui.expanded;
-                    think_ui_redraw_turn(&tui, "", 0U, false);
-                } else {
-                    think_ui_print_full(&tui);
-                }
+                ui_open_thought_overlay(&tui);
                 continue;
             }
             if (strncmp(line, "/copy", 5) == 0 && (line[5] == '\0' || line[5] == ' ')) {
@@ -2230,7 +2926,6 @@ int main(int argc, char **argv) {
                 tui.thought_len = 0U;
                 tui.answer_len  = 0U;
                 tui.has_stats   = false;
-                tui.can_redraw  = false;
                 if (tui.use_ansi) {
                     printf("  \x1b[38;2;56;189;248m\xe2\x9c\xa6\x1b[0m \x1b[38;2;148;163;184mConversation reset.\x1b[0m\n");
                 } else {
