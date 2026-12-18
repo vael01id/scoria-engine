@@ -13,9 +13,7 @@ if not exist ".\build\scoria.exe" (
 
 set "MODEL_DIR=%SCORIA_MODEL_DIR%"
 if not defined MODEL_DIR (
-    if exist ".\models\reap160_shard1.gguf" (
-        set "MODEL_DIR=.\models"
-    ) else if exist ".\models\*-00001-of-00002.gguf" (
+    if exist ".\models\*-00001-of-00002.gguf" (
         set "MODEL_DIR=.\models"
     ) else if exist "C:\models\qwen4-35b-a3b" (
         set "MODEL_DIR=C:\models\qwen4-35b-a3b"
@@ -40,7 +38,7 @@ for %%F in ("%MODEL_DIR%\*-00002-of-00002.gguf") do set "SHARD2=%%~fF"
 
 set "PREFIX=experts"
 set "HOT_CACHE=.\hot_experts.bin"
-if not "%SCORIA_FORCE_BASE%"=="1" (
+if "%SCORIA_USE_REAP160%"=="1" (
     if exist "%MODEL_DIR%\reap160_shard1.gguf" (
         for %%F in ("%MODEL_DIR%\reap160_shard1.gguf") do set "SHARD1=%%~fF"
         set "PREFIX=reap160"
@@ -63,9 +61,15 @@ if exist "%MODEL_DIR%\%PREFIX%_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_odd.s
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\%PREFIX%_even.scpack" "%CACHE_DIR%\%PREFIX%_odd.scpack""
 )
 set "SHADOW_PACK=none"
-if not "%SCORIA_USE_Q2K%"=="1" (
+if not "%SCORIA_USE_KBVQ%"=="1" if not "%SCORIA_USE_Q2K%"=="1" (
+    if exist "%MODEL_DIR%\%PREFIX%_q3s_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_q3s_odd.scpack" (
+        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --q3s "%MODEL_DIR%\%PREFIX%_q3s_even.scpack" "%CACHE_DIR%\%PREFIX%_q3s_odd.scpack" --pool-b-q3s --hobbit-thresh 0.0 --prefill-shadow-max-cnt 512 --prefill-shadow-thresh 0.0"
+        set "SHADOW_PACK=Q3_S 3.50-bpw (+PoolB)"
+    )
+)
+if "%SHADOW_PACK%"=="none" if not "%SCORIA_USE_Q2K%"=="1" (
     if exist "%MODEL_DIR%\%PREFIX%_kbvq_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_kbvq_odd.scpack" (
-        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --kbvq "%MODEL_DIR%\%PREFIX%_kbvq_even.scpack" "%CACHE_DIR%\%PREFIX%_kbvq_odd.scpack""
+        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --kbvq "%MODEL_DIR%\%PREFIX%_kbvq_even.scpack" "%CACHE_DIR%\%PREFIX%_kbvq_odd.scpack" --hobbit-thresh 0.20"
         set "SHADOW_PACK=KBVQ-MoE 2.50-bpw"
     )
 )
@@ -74,9 +78,6 @@ if "%SHADOW_PACK%"=="none" (
         set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --hobbit-q2k "%MODEL_DIR%\%PREFIX%_q2k_even.scpack" "%CACHE_DIR%\%PREFIX%_q2k_odd.scpack""
         set "SHADOW_PACK=HOBBIT Q2_K"
     )
-)
-if exist "%MODEL_DIR%\reap_30k.reap" (
-    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --ace-proxy "%MODEL_DIR%\reap_30k.reap""
 )
 
 echo [Scoria] %SCORIA_BANNER%
