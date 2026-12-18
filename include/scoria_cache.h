@@ -211,6 +211,7 @@ void sc_cache_get_stats(const sc_cache_t *cache, sc_cache_stats_t *out);
 void sc_cache_reset_stats(sc_cache_t *cache);
 void sc_cache_tick(sc_cache_t *cache);
 void sc_cache_record_weight(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, float router_weight);
+void sc_cache_set_prefill_mode(sc_cache_t *cache, bool in_prefill);
 
 /* Access embedded hot token_embd row cache (NULL if enable_embd_cache was false). */
 sc_embd_cache_t *sc_cache_embd(sc_cache_t *cache);

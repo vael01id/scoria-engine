@@ -1695,14 +1695,13 @@ int sc_spec_step(
 
     /* 2c. P7-1 EVICT cost-aware multi-step draft truncation before forward_batch */
     bool evict_trimmed_mtp = false;
-    if (ctx->cfg.evict_miss_penalty > 0.0f && k_drafted > 1U) {
-        uint32_t min_k = (draft_source == SC_DRAFT_MTP) ? 1U : 0U;
+    if (ctx->cfg.evict_miss_penalty > 0.0f && k_drafted > 1U && k_drafted > k_pld) {
+        uint32_t min_k = (k_pld > 0U) ? k_pld : ((draft_source == SC_DRAFT_MTP) ? 1U : 0U);
         uint32_t k_opt = evict_select_k(draft_conf, k_drafted, min_k, ctx->cfg.evict_miss_penalty);
         if (k_opt < k_drafted) {
             if (k_mtp_ran > 0U) evict_trimmed_mtp = true;
             ctx->evict_truncated += (uint64_t)(k_drafted - k_opt);
             k_drafted = k_opt;
-            if (k_pld > k_drafted) k_pld = k_drafted;
         }
     }
 

@@ -1809,10 +1809,31 @@ static void test_p7_1_evict_truncation(void) {
     for (uint32_t i = 0U; i < 16U; ++i) {
         CHECK(seq0[i] == seq1[i], "p7-1 greedy lossless mismatch at %u: %d vs %d", i, seq0[i], seq1[i]);
     }
+    /* 4. Pure PLD (k_pld=8) must NOT be truncated by EVICT under evict_miss_penalty=0.35 */
+    evict_mock_t em_pld = { 16U, 15U, 0.1f };
+    sc_spec_backend_t be_pld = be;
+    be_pld.ctx = &em_pld;
+    sc_spec_config_t cfg_pld = sc_spec_default_config();
+    cfg_pld.max_draft_k = 0U;
+    cfg_pld.enable_prompt_lookup = true;
+    cfg_pld.pld_max_k = 8U;
+    cfg_pld.evict_miss_penalty = 0.35f;
+    sc_spec_ctx_t *s_pld = NULL;
+    CHECK(sc_spec_create(&s_pld, &be_pld, &cfg_pld) == 0, "p7-1 pld create");
+    int32_t pld_prompt[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1, 2, 3 };
+    CHECK(sc_spec_reset(s_pld, pld_prompt, 16U, 16U, NULL) == 0, "p7-1 pld reset");
+    sc_spec_reset_stats(s_pld);
+    int n_pld = sc_spec_step(s_pld, 4, &sp, out, &info);
+    sc_spec_get_stats(s_pld, &st);
+    CHECK(n_pld == 9 && info.draft_source == SC_DRAFT_PLD && info.k_drafted == 8U && st.evict_truncated == 0ULL,
+          "p7-1 pure PLD k=8 must not be truncated by EVICT (n=%d src=%d kd=%u trunc=%llu)",
+          n_pld, (int)info.draft_source, info.k_drafted, (unsigned long long)st.evict_truncated);
+    sc_spec_free(s_pld);
+
     sc_spec_free(s_k0);
     sc_spec_free(s_ev);
     sc_spec_free(spec);
-    printf("PASS: P7-1 EVICT cost-aware draft truncation (high-margin K=3, low-margin K=1, lossless)\n");
+    printf("PASS: P7-1 EVICT cost-aware draft truncation (high-margin K=3, low-margin K=1, PLD k=8 preserved, lossless)\n");
 }
 
 static int self_mock_fb_greedy(void *c, const int32_t *tokens, uint32_t n, int32_t *out_ids) {

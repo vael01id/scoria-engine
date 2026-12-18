@@ -8686,35 +8686,39 @@ int sc_engine_prefill(
     eng->in_mtp_draft = false;
 
     double t0 = now_ms(eng);
+    if (eng->cache) sc_cache_set_prefill_mode(eng->cache, true);
+    int rc = 0;
     uint32_t done = 0;
     while (done < n_tokens) {
         uint32_t remain = n_tokens - done;
         if (remain > SC_MAX_BATCH_GPU) {
             uint32_t chunk = (remain > SC_PREFILL_MAX_P) ? SC_PREFILL_MAX_P : remain;
             bool is_last = (done + chunk == n_tokens);
-            int rc = forward_prefill_chunk_gpu(eng, tokens + done, chunk,
-                                               false, is_last && (out_last_logits != NULL),
-                                               is_last ? out_last_logits : NULL,
-                                               NULL, false, NULL,
-                                               is_last ? out_last_h_nextn : NULL,
-                                               true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
-                                               false, false, 0U, 0U);
-            if (rc != 0) return rc;
+            rc = forward_prefill_chunk_gpu(eng, tokens + done, chunk,
+                                           false, is_last && (out_last_logits != NULL),
+                                           is_last ? out_last_logits : NULL,
+                                           NULL, false, NULL,
+                                           is_last ? out_last_h_nextn : NULL,
+                                           true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
+                                           false, false, 0U, 0U);
+            if (rc != 0) break;
             done += chunk;
         } else {
             uint32_t chunk = remain;
             bool is_last = (done + chunk == n_tokens);
-            int rc = forward_chunk_gpu(eng, tokens + done, chunk,
-                                       false, is_last && (out_last_logits != NULL),
-                                       is_last ? out_last_logits : NULL,
-                                       NULL, false, NULL,
-                                       is_last ? out_last_h_nextn : NULL,
-                                       true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
-                                       false, 0U, 0U, 0U);
-            if (rc != 0) return rc;
+            rc = forward_chunk_gpu(eng, tokens + done, chunk,
+                                   false, is_last && (out_last_logits != NULL),
+                                   is_last ? out_last_logits : NULL,
+                                   NULL, false, NULL,
+                                   is_last ? out_last_h_nextn : NULL,
+                                   true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
+                                   false, 0U, 0U, 0U);
+            if (rc != 0) break;
             done += chunk;
         }
     }
+    if (eng->cache) sc_cache_set_prefill_mode(eng->cache, false);
+    if (rc != 0) return rc;
 
     double elapsed = now_ms(eng) - t0;
     eng->prefill_tokens += n_tokens;

@@ -158,6 +158,7 @@ struct sc_cache {
     sc_embd_cache_t  *embd;
     bool              prefer_free_slot_on_evict;
     sc_cache_policy_t policy;
+    bool              in_prefill;
     uint32_t          access_step;
     uint32_t          layer_res[SC_N_LAYERS];
     uint32_t          layer_floor[SC_N_LAYERS];
@@ -458,7 +459,7 @@ static void rebalance_layer_floors(sc_cache_t *c, uint32_t p) {
 }
 
 static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p) {
-    if (c->policy == SC_CACHE_POLICY_S3FIFO) {
+    if (c->policy == SC_CACHE_POLICY_S3FIFO || c->in_prefill) {
         return s3_evict(&c->s3[p], c->ents, &c->st.promotions);
     }
     s3_t *s = &c->s3[p];
@@ -531,9 +532,11 @@ bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_sl
     if (e->freq < 3) e->freq++;
     e->ref = 1;
     e->last_step = ++c->access_step;
-    c->layer_hits[layer]++;
-    if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 0ULL)) {
-        rebalance_layer_floors(c, sc_cache_pool_for_layer(layer));
+    if (!c->in_prefill) {
+        c->layer_hits[layer]++;
+        if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 0ULL)) {
+            rebalance_layer_floors(c, sc_cache_pool_for_layer(layer));
+        }
     }
     if (e->tier == SC_TIER_1A)      c->st.tier1a_hits++;
     else if (e->tier == SC_TIER_1B) c->st.tier1b_hits++;
@@ -561,9 +564,11 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     int32_t ex = c->lookup[layer][expert];
     if (ex >= 0) { pl->target_slot = slot_desc(c, c->ents[ex].tier, p, c->ents[ex].slot, &c->ents[ex]); return 0; }
     if (!c->sz.pool_slots[p]) return -1;
-    c->layer_misses[layer]++;
-    if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 1ULL)) {
-        rebalance_layer_floors(c, p);
+    if (!c->in_prefill) {
+        c->layer_misses[layer]++;
+        if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 1ULL)) {
+            rebalance_layer_floors(c, p);
+        }
     }
     int evicted_tier = -1;
     if (!c->ent_free_n[p]) {
@@ -756,8 +761,9 @@ int sc_cache_unpin(sc_cache_t *c, uint32_t layer, uint32_t expert) {
 void sc_cache_get_stats(const sc_cache_t *c, sc_cache_stats_t *o) { if (c && o) *o = c->st; }
 void sc_cache_reset_stats(sc_cache_t *c) { if (c) memset(&c->st, 0, sizeof(c->st)); }
 void sc_cache_tick(sc_cache_t *c) { if (c) c->access_step++; }
+void sc_cache_set_prefill_mode(sc_cache_t *c, bool in_prefill) { if (c) c->in_prefill = in_prefill; }
 void sc_cache_record_weight(sc_cache_t *c, uint32_t layer, uint32_t expert, float router_weight) {
-    if (!c || !key_ok(layer, expert) || router_weight <= 0.0f) return;
+    if (!c || c->in_prefill || !key_ok(layer, expert) || router_weight <= 0.0f) return;
     int32_t ei = c->lookup[layer][expert];
     if (ei < 0) return;
     ent_t *e = &c->ents[ei];

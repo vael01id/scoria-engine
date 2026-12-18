@@ -439,6 +439,57 @@ static void test_p7_least_stale_skewed_trace(void) {
     CHECK(miss_ls * 100ULL <= miss_s3 * 90ULL, "Least-Stale must reduce NVMe misses >= 10%% (got %.2f%%)", red_pct);
 }
 
+static void test_p7_prefill_mode_bypass(void) {
+    printf("[P7-3 prefill mode bypass -> pure S3-FIFO]\n");
+    sc_cache_config_t cfg_s3, cfg_ls;
+    memset(&cfg_s3, 0, sizeof(cfg_s3));
+    cfg_s3.explicit_slots[0][SC_POOL_A] = 64U;
+    cfg_s3.eviction_policy = SC_CACHE_POLICY_S3FIFO;
+    cfg_ls = cfg_s3;
+    cfg_ls.eviction_policy = SC_CACHE_POLICY_LEAST_STALE;
+
+    sc_cache_t *c_s3 = NULL, *c_ls = NULL;
+    CHECK(sc_cache_create(&c_s3, &cfg_s3) == 0 && sc_cache_create(&c_ls, &cfg_ls) == 0, "create bypass caches");
+    if (!c_s3 || !c_ls) {
+        sc_cache_destroy(c_s3);
+        sc_cache_destroy(c_ls);
+        return;
+    }
+    sc_cache_set_prefill_mode(c_ls, true);
+
+    /* Warm hot working set + scan-heavy burst with high rw_ema on scanned keys */
+    for (uint32_t pass = 0U; pass < 3U; ++pass) {
+        for (uint32_t e = 0U; e < 40U; ++e) {
+            uint32_t L = 3U + (e % 4U);
+            if (!sc_cache_lookup(c_s3, L, e, NULL)) sc_cache_insert(c_s3, L, e, NULL);
+            if (!sc_cache_lookup(c_ls, L, e, NULL)) sc_cache_insert(c_ls, L, e, NULL);
+        }
+    }
+    for (uint32_t e = 100U; e < 220U; ++e) {
+        uint32_t L = 10U + (e % 6U);
+        if (!sc_cache_lookup(c_s3, L, e, NULL)) sc_cache_insert(c_s3, L, e, NULL);
+        if (!sc_cache_lookup(c_ls, L, e, NULL)) sc_cache_insert(c_ls, L, e, NULL);
+        sc_cache_record_weight(c_s3, L, e, 0.35f);
+        sc_cache_record_weight(c_ls, L, e, 0.35f);
+    }
+
+    sc_cache_stats_t st_s3, st_ls;
+    sc_cache_get_stats(c_s3, &st_s3);
+    sc_cache_get_stats(c_ls, &st_ls);
+    CHECK(st_ls.nvme_misses == st_s3.nvme_misses &&
+          st_ls.evictions == st_s3.evictions &&
+          st_ls.promotions == st_s3.promotions,
+          "prefill bypass mismatch: miss=%llu/%llu ev=%llu/%llu prom=%llu/%llu",
+          (unsigned long long)st_ls.nvme_misses, (unsigned long long)st_s3.nvme_misses,
+          (unsigned long long)st_ls.evictions, (unsigned long long)st_s3.evictions,
+          (unsigned long long)st_ls.promotions, (unsigned long long)st_s3.promotions);
+
+    sc_cache_set_prefill_mode(c_ls, false);
+    if (!sc_cache_lookup(c_ls, 3U, 0U, NULL)) sc_cache_insert(c_ls, 3U, 0U, NULL);
+    sc_cache_destroy(c_s3);
+    sc_cache_destroy(c_ls);
+}
+
 int main(void) {
     test_sizing();
     test_lookup_full();
@@ -447,6 +498,7 @@ int main(void) {
     test_scan_resistance();
     test_embd();
     test_p7_least_stale_skewed_trace();
+    test_p7_prefill_mode_bypass();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
