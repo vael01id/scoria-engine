@@ -2,9 +2,10 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common_bda.glsl"
 
-/* Zero-LDS Tiled M = 5..16 Hot Prefill MoE SwiGLU Shader (LL7).
- * Loads each expert's gate/up/down weight subblock ONCE across up to 16 tokens in a prefill chunk!
- * Uses LL1 32-bit VALU bitfieldExtract IQ4NL LUT, 2-rows/Wave32 Stage 1, bit-exact with M=4.
+/* LDS-Tiled M = 5..16 Hot Prefill MoE SwiGLU Shader (P7-8, 256 threads/WG).
+ * Loads each expert's weight subblock ONCE across up to 16 tokens while cooperatively caching
+ * M x 32 BlockQ8_1 activation tiles in bank-conflict-free LDS (stride 9 uints, 18.0 KiB),
+ * eliminating 8x..16x global X loads and inside-loop token unpacking.
  *
  *   EXP_CLASS = 0: Class A (L3..32)         gate=IQ4_XS, up=IQ4_XS, down=Q4_K
  *   EXP_CLASS = 1: Class B (L0..2, L33..39) gate=Q5_K,   up=Q5_K,   down=Q5_K
@@ -14,12 +15,13 @@
  *   EXP_CLASS = 5: KBVQ-MoE 2.25-bpw VQ     gate=KBVQ,   up=KBVQ,   down=KBVQ
  *   EXP_CLASS = 6: Q3_S 3.50-bpw shadow     gate=Q3_S,   up=Q3_S,   down=Q3_S
  */
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint EXP_CLASS = 0u;
 layout(constant_id = 1) const uint STAGE     = 0u;
 
 shared uint s_cb[1024];
+shared uint s_x[16 * 32 * 9]; /* 18.0 KiB LDS: 16 tokens x 32 subblocks x 9 uints (stride 9 = 0 bank conflicts) */
 
 struct PfGemmDesc {
     uint64_t gate_bda;
@@ -51,9 +53,33 @@ uint unpack_tok(uint tp0, uint tp1, uint tp2, uint tp3, uint m) {
     return (w >> ((m & 3u) << 3u)) & 0xFFu;
 }
 
+void load_x_tile_packed(U32Buf X32, uint n_sb, uint sb0, uint sb_cnt, uint M, uint tp0, uint tp1, uint tp2, uint tp3) {
+    uint n_tot = M * sb_cnt;
+    for (uint idx = gl_LocalInvocationID.x; idx < n_tot; idx += 256u) {
+        uint m    = idx / sb_cnt;
+        uint l_sb = idx - m * sb_cnt;
+        uint tm   = unpack_tok(tp0, tp1, tp2, tp3, m);
+        uint src  = (tm * n_sb + sb0 + l_sb) * 9u;
+        uint dst  = (m * 32u + l_sb) * 9u;
+        for (uint k = 0u; k < 9u; ++k) s_x[dst + k] = X32.d[src + k];
+    }
+    barrier();
+}
+
+void load_x_tile_seq(U32Buf X32, uint n_sb, uint sb0, uint sb_cnt, uint M) {
+    uint n_tot = M * sb_cnt;
+    for (uint idx = gl_LocalInvocationID.x; idx < n_tot; idx += 256u) {
+        uint m    = idx / sb_cnt;
+        uint l_sb = idx - m * sb_cnt;
+        uint src  = (m * n_sb + sb0 + l_sb) * 9u;
+        uint dst  = (m * 32u + l_sb) * 9u;
+        for (uint k = 0u; k < 9u; ++k) s_x[dst + k] = X32.d[src + k];
+    }
+    barrier();
+}
+
 void dot_q4k_m16(
-    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
-    BlockQ8_1Buf X, bool use_pack, uint tp0, uint tp1, uint tp2, uint tp3,
+    uint64_t w_bda, uint row, uint sb, uint l_sb, uint n_blk, uint M,
     inout float acc[16]
 ) {
     BlockQ4_KBuf W  = BlockQ4_KBuf(w_bda);
@@ -73,19 +99,18 @@ void dot_q4k_m16(
     uvec4 r1 = (W4.d[q4_idx + 1u] >> nsh) & uvec4(0x0F0F0F0Fu);
 
     for (uint m = 0u; m < M; ++m) {
-        uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
-        BlockQ8_1 xm = X.b[tm * n_sb + sb];
-        int dm = dotPacked4x8EXT(int(r0.x), int(xm.qs[0])) + dotPacked4x8EXT(int(r0.y), int(xm.qs[1]))
-               + dotPacked4x8EXT(int(r0.z), int(xm.qs[2])) + dotPacked4x8EXT(int(r0.w), int(xm.qs[3]))
-               + dotPacked4x8EXT(int(r1.x), int(xm.qs[4])) + dotPacked4x8EXT(int(r1.y), int(xm.qs[5]))
-               + dotPacked4x8EXT(int(r1.z), int(xm.qs[6])) + dotPacked4x8EXT(int(r1.w), int(xm.qs[7]));
-        acc[m] += ds * float(xm.d) * float(dm) - ms * float(xm.s);
+        uint xb   = (m * 32u + l_sb) * 9u;
+        vec2 ds_x = unpackHalf2x16(s_x[xb]);
+        int dm = dotPacked4x8EXT(int(r0.x), int(s_x[xb + 1u])) + dotPacked4x8EXT(int(r0.y), int(s_x[xb + 2u]))
+               + dotPacked4x8EXT(int(r0.z), int(s_x[xb + 3u])) + dotPacked4x8EXT(int(r0.w), int(s_x[xb + 4u]))
+               + dotPacked4x8EXT(int(r1.x), int(s_x[xb + 5u])) + dotPacked4x8EXT(int(r1.y), int(s_x[xb + 6u]))
+               + dotPacked4x8EXT(int(r1.z), int(s_x[xb + 7u])) + dotPacked4x8EXT(int(r1.w), int(s_x[xb + 8u]));
+        acc[m] += ds * ds_x.x * float(dm) - ms * ds_x.y;
     }
 }
 
 void dot_q2k_m16(
-    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
-    BlockQ8_1Buf X, bool use_pack, uint tp0, uint tp1, uint tp2, uint tp3,
+    uint64_t w_bda, uint row, uint sb, uint l_sb, uint n_blk, uint M,
     inout float acc[16]
 ) {
     U32Buf W32 = U32Buf(w_bda);
@@ -112,23 +137,24 @@ void dot_q2k_m16(
     uint q7 = (W32.d[qbase + 7u] >> nsh) & 0x03030303u;
 
     for (uint m = 0u; m < M; ++m) {
-        uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
-        BlockQ8_1 xm = X.b[tm * n_sb + sb];
-        int d0 = dotPacked4x8EXT(int(q0), int(xm.qs[0])) + dotPacked4x8EXT(int(q1), int(xm.qs[1]))
-               + dotPacked4x8EXT(int(q2), int(xm.qs[2])) + dotPacked4x8EXT(int(q3), int(xm.qs[3]));
-        int d1 = dotPacked4x8EXT(int(q4), int(xm.qs[4])) + dotPacked4x8EXT(int(q5), int(xm.qs[5]))
-               + dotPacked4x8EXT(int(q6), int(xm.qs[6])) + dotPacked4x8EXT(int(q7), int(xm.qs[7]));
-        int s0 = dotPacked4x8EXT(0x01010101, int(xm.qs[0])) + dotPacked4x8EXT(0x01010101, int(xm.qs[1]))
-               + dotPacked4x8EXT(0x01010101, int(xm.qs[2])) + dotPacked4x8EXT(0x01010101, int(xm.qs[3]));
-        int s1 = dotPacked4x8EXT(0x01010101, int(xm.qs[4])) + dotPacked4x8EXT(0x01010101, int(xm.qs[5]))
-               + dotPacked4x8EXT(0x01010101, int(xm.qs[6])) + dotPacked4x8EXT(0x01010101, int(xm.qs[7]));
-        acc[m] += float(xm.d) * ((ds0 * float(d0) + ds1 * float(d1)) - (ms0 * float(s0) + ms1 * float(s1)));
+        uint xb   = (m * 32u + l_sb) * 9u;
+        float xd  = unpackHalf2x16(s_x[xb]).x;
+        uint xm0 = s_x[xb + 1u], xm1 = s_x[xb + 2u], xm2 = s_x[xb + 3u], xm3 = s_x[xb + 4u];
+        uint xm4 = s_x[xb + 5u], xm5 = s_x[xb + 6u], xm6 = s_x[xb + 7u], xm7 = s_x[xb + 8u];
+        int d0 = dotPacked4x8EXT(int(q0), int(xm0)) + dotPacked4x8EXT(int(q1), int(xm1))
+               + dotPacked4x8EXT(int(q2), int(xm2)) + dotPacked4x8EXT(int(q3), int(xm3));
+        int d1 = dotPacked4x8EXT(int(q4), int(xm4)) + dotPacked4x8EXT(int(q5), int(xm5))
+               + dotPacked4x8EXT(int(q6), int(xm6)) + dotPacked4x8EXT(int(q7), int(xm7));
+        int s0 = dotPacked4x8EXT(0x01010101, int(xm0)) + dotPacked4x8EXT(0x01010101, int(xm1))
+               + dotPacked4x8EXT(0x01010101, int(xm2)) + dotPacked4x8EXT(0x01010101, int(xm3));
+        int s1 = dotPacked4x8EXT(0x01010101, int(xm4)) + dotPacked4x8EXT(0x01010101, int(xm5))
+               + dotPacked4x8EXT(0x01010101, int(xm6)) + dotPacked4x8EXT(0x01010101, int(xm7));
+        acc[m] += xd * ((ds0 * float(d0) + ds1 * float(d1)) - (ms0 * float(s0) + ms1 * float(s1)));
     }
 }
 
 void dot_kbvq_m16(
-    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
-    BlockQ8_1Buf X, bool use_pack, uint tp0, uint tp1, uint tp2, uint tp3,
+    uint64_t w_bda, uint row, uint sb, uint l_sb, uint n_blk, uint M,
     inout float acc[16]
 ) {
     U32Vec2Buf W2 = U32Vec2Buf(w_bda);
@@ -155,33 +181,34 @@ void dot_kbvq_m16(
     uint w7 = s_cb[cb_base + ((q2.y >> 24u)           | ((qhb & 128u) << 1u))];
 
     for (uint m = 0u; m < M; ++m) {
-        uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
-        BlockQ8_1 xm = X.b[tm * n_sb + sb];
-        int dm = dotPacked4x8EXT(int(w0), int(xm.qs[0])) + dotPacked4x8EXT(int(w1), int(xm.qs[1]))
-               + dotPacked4x8EXT(int(w2), int(xm.qs[2])) + dotPacked4x8EXT(int(w3), int(xm.qs[3]))
-               + dotPacked4x8EXT(int(w4), int(xm.qs[4])) + dotPacked4x8EXT(int(w5), int(xm.qs[5]))
-               + dotPacked4x8EXT(int(w6), int(xm.qs[6])) + dotPacked4x8EXT(int(w7), int(xm.qs[7]));
-        acc[m] += dl * float(xm.d) * float(dm);
+        uint xb  = (m * 32u + l_sb) * 9u;
+        float xd = unpackHalf2x16(s_x[xb]).x;
+        int dm = dotPacked4x8EXT(int(w0), int(s_x[xb + 1u])) + dotPacked4x8EXT(int(w1), int(s_x[xb + 2u]))
+               + dotPacked4x8EXT(int(w2), int(s_x[xb + 3u])) + dotPacked4x8EXT(int(w3), int(s_x[xb + 4u]))
+               + dotPacked4x8EXT(int(w4), int(s_x[xb + 5u])) + dotPacked4x8EXT(int(w5), int(s_x[xb + 6u]))
+               + dotPacked4x8EXT(int(w6), int(s_x[xb + 7u])) + dotPacked4x8EXT(int(w7), int(s_x[xb + 8u]));
+        acc[m] += dl * xd * float(dm);
     }
 }
 
 void dot_q3s_m16(
-    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
-    BlockQ8_1Buf X, bool use_pack, uint tp0, uint tp1, uint tp2, uint tp3,
+    uint64_t w_bda, uint row, uint sb, uint l_sb, uint n_blk, uint M,
     inout float acc[16]
 ) {
-    BlockQ3_SBuf W = BlockQ3_SBuf(w_bda);
+    U32Buf W32 = U32Buf(w_bda);
     uint blk  = row * n_blk + (sb >> 3u);
     uint ib   = sb & 7u;
-    float dw  = float(W.b[blk].d);
-    uint b_lo = uint(W.b[blk].scales[ib]);
-    uint b_hi = (uint(W.b[blk].scales[8u + (ib >> 1u)]) >> ((ib & 1u) * 4u)) & 0xFu;
+    uint b0   = blk * 28u;
+    float dw  = unpackHalf2x16(W32.d[b0]).x;
+    uint sc_l = W32.d[b0 + 1u + (ib >> 2u)];
+    uint b_lo = (sc_l >> ((ib & 3u) * 8u)) & 0xFFu;
+    uint b_hi = (W32.d[b0 + 3u] >> (ib * 4u)) & 0xFu;
     float ds0 = dw * float(int((b_lo & 0xFu) | ((b_hi & 3u) << 4u)) - 32);
     float ds1 = dw * float(int((b_lo >> 4u)  | ((b_hi >> 2u) << 4u)) - 32);
 
-    uint h32 = W.b[blk].qh[ib];
-    uint q0  = W.b[blk].qs[ib * 2u];
-    uint q1  = W.b[blk].qs[ib * 2u + 1u];
+    uint h32 = W32.d[b0 + 4u + ib];
+    uint q0  = W32.d[b0 + 12u + ib * 2u];
+    uint q1  = W32.d[b0 + 13u + ib * 2u];
 
     uint w0 = ( q0        & 0x03030303u) | ((~(h32)       & 0x01010101u) * 0xFCu);
     uint w1 = ((q0 >> 2u) & 0x03030303u) | ((~(h32 >> 1u) & 0x01010101u) * 0xFCu);
@@ -193,19 +220,18 @@ void dot_q3s_m16(
     uint w7 = ((q1 >> 6u) & 0x03030303u) | ((~(h32 >> 7u) & 0x01010101u) * 0xFCu);
 
     for (uint m = 0u; m < M; ++m) {
-        uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
-        BlockQ8_1 xm = X.b[tm * n_sb + sb];
-        int ca = dotPacked4x8EXT(int(w0), int(xm.qs[0])) + dotPacked4x8EXT(int(w1), int(xm.qs[1]))
-               + dotPacked4x8EXT(int(w2), int(xm.qs[2])) + dotPacked4x8EXT(int(w3), int(xm.qs[3]));
-        int cb = dotPacked4x8EXT(int(w4), int(xm.qs[4])) + dotPacked4x8EXT(int(w5), int(xm.qs[5]))
-               + dotPacked4x8EXT(int(w6), int(xm.qs[6])) + dotPacked4x8EXT(int(w7), int(xm.qs[7]));
-        acc[m] += float(xm.d) * (ds0 * float(ca) + ds1 * float(cb));
+        uint xb  = (m * 32u + l_sb) * 9u;
+        float xd = unpackHalf2x16(s_x[xb]).x;
+        int ca = dotPacked4x8EXT(int(w0), int(s_x[xb + 1u])) + dotPacked4x8EXT(int(w1), int(s_x[xb + 2u]))
+               + dotPacked4x8EXT(int(w2), int(s_x[xb + 3u])) + dotPacked4x8EXT(int(w3), int(s_x[xb + 4u]));
+        int cb = dotPacked4x8EXT(int(w4), int(s_x[xb + 5u])) + dotPacked4x8EXT(int(w5), int(s_x[xb + 6u]))
+               + dotPacked4x8EXT(int(w6), int(s_x[xb + 7u])) + dotPacked4x8EXT(int(w7), int(s_x[xb + 8u]));
+        acc[m] += xd * (ds0 * float(ca) + ds1 * float(cb));
     }
 }
 
 void dot_gate_up_m16(
-    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
-    BlockQ8_1Buf X, bool use_pack, uint tp0, uint tp1, uint tp2, uint tp3,
+    uint64_t w_bda, uint row, uint sb, uint l_sb, uint n_blk, uint M,
     inout float acc[16]
 ) {
     if (EXP_CLASS == 0u) {
@@ -235,14 +261,14 @@ void dot_gate_up_m16(
                     | (sc_iq4_b((qw >> 28u) & 0xFu) << 24u);
         }
         for (uint m = 0u; m < M; ++m) {
-            uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
-            BlockQ8_1 xm = X.b[tm * n_sb + sb];
+            uint xb  = (m * 32u + l_sb) * 9u;
+            float xd = unpackHalf2x16(s_x[xb]).x;
             int dm = 0;
             for (uint u = 0u; u < 4u; ++u) {
-                dm += dotPacked4x8EXT(int(w_lo[u]), int(xm.qs[u]))
-                    + dotPacked4x8EXT(int(w_hi[u]), int(xm.qs[4u + u]));
+                dm += dotPacked4x8EXT(int(w_lo[u]), int(s_x[xb + 1u + u]))
+                    + dotPacked4x8EXT(int(w_hi[u]), int(s_x[xb + 5u + u]));
             }
-            acc[m] += dl * float(xm.d) * float(dm);
+            acc[m] += dl * xd * float(dm);
         }
     } else if (EXP_CLASS == 1u) {
         BlockQ5_KBuf W  = BlockQ5_KBuf(w_bda);
@@ -263,22 +289,22 @@ void dot_gate_up_m16(
         uvec4 r1 = ((W4.d[q4_idx + 1u] >> nsh) & uvec4(0x0F0F0F0Fu)) | (((W4.d[h4_idx + 1u] >> is) & uvec4(0x01010101u)) << 4u);
 
         for (uint m = 0u; m < M; ++m) {
-            uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
-            BlockQ8_1 xm = X.b[tm * n_sb + sb];
-            int dm = dotPacked4x8EXT(int(r0.x), int(xm.qs[0])) + dotPacked4x8EXT(int(r0.y), int(xm.qs[1]))
-                   + dotPacked4x8EXT(int(r0.z), int(xm.qs[2])) + dotPacked4x8EXT(int(r0.w), int(xm.qs[3]))
-                   + dotPacked4x8EXT(int(r1.x), int(xm.qs[4])) + dotPacked4x8EXT(int(r1.y), int(xm.qs[5]))
-                   + dotPacked4x8EXT(int(r1.z), int(xm.qs[6])) + dotPacked4x8EXT(int(r1.w), int(xm.qs[7]));
-            acc[m] += ds * float(xm.d) * float(dm) - ms * float(xm.s);
+            uint xb   = (m * 32u + l_sb) * 9u;
+            vec2 ds_x = unpackHalf2x16(s_x[xb]);
+            int dm = dotPacked4x8EXT(int(r0.x), int(s_x[xb + 1u])) + dotPacked4x8EXT(int(r0.y), int(s_x[xb + 2u]))
+                   + dotPacked4x8EXT(int(r0.z), int(s_x[xb + 3u])) + dotPacked4x8EXT(int(r0.w), int(s_x[xb + 4u]))
+                   + dotPacked4x8EXT(int(r1.x), int(s_x[xb + 5u])) + dotPacked4x8EXT(int(r1.y), int(s_x[xb + 6u]))
+                   + dotPacked4x8EXT(int(r1.z), int(s_x[xb + 7u])) + dotPacked4x8EXT(int(r1.w), int(s_x[xb + 8u]));
+            acc[m] += ds * ds_x.x * float(dm) - ms * ds_x.y;
         }
     } else if (EXP_CLASS == 3u) {
-        dot_q4k_m16(w_bda, row, sb, n_blk, n_sb, M, X, use_pack, tp0, tp1, tp2, tp3, acc);
+        dot_q4k_m16(w_bda, row, sb, l_sb, n_blk, M, acc);
     } else if (EXP_CLASS == 4u) {
-        dot_q2k_m16(w_bda, row, sb, n_blk, n_sb, M, X, use_pack, tp0, tp1, tp2, tp3, acc);
+        dot_q2k_m16(w_bda, row, sb, l_sb, n_blk, M, acc);
     } else if (EXP_CLASS == 5u) {
-        dot_kbvq_m16(w_bda, row, sb, n_blk, n_sb, M, X, use_pack, tp0, tp1, tp2, tp3, acc);
+        dot_kbvq_m16(w_bda, row, sb, l_sb, n_blk, M, acc);
     } else if (EXP_CLASS == 6u) {
-        dot_q3s_m16(w_bda, row, sb, n_blk, n_sb, M, X, use_pack, tp0, tp1, tp2, tp3, acc);
+        dot_q3s_m16(w_bda, row, sb, l_sb, n_blk, M, acc);
     } else {
         uint nb32 = n_blk << 3u;
         BlockQ8_0 w = BlockQ8_0Buf(w_bda).b[row * nb32 + sb];
@@ -288,23 +314,23 @@ void dot_gate_up_m16(
             wq[u] = uint(w.qs[2u * u]) | (uint(w.qs[2u * u + 1u]) << 16u);
         }
         for (uint m = 0u; m < M; ++m) {
-            uint tm = use_pack ? unpack_tok(tp0, tp1, tp2, tp3, m) : m;
-            BlockQ8_1 xm = X.b[tm * n_sb + sb];
+            uint xb  = (m * 32u + l_sb) * 9u;
+            float xd = unpackHalf2x16(s_x[xb]).x;
             int dm = 0;
-            for (uint u = 0u; u < 8u; ++u) dm += dotPacked4x8EXT(int(wq[u]), int(xm.qs[u]));
-            acc[m] += dw * float(xm.d) * float(dm);
+            for (uint u = 0u; u < 8u; ++u) dm += dotPacked4x8EXT(int(wq[u]), int(s_x[xb + 1u + u]));
+            acc[m] += dw * xd * float(dm);
         }
     }
 }
 
 void dot_down_m16(
-    uint64_t w_bda, uint row, uint sb, uint n_blk, uint n_sb, uint M,
-    BlockQ8_1Buf X, inout float acc[16]
+    uint64_t w_bda, uint row, uint sb, uint l_sb, uint n_blk, uint M,
+    inout float acc[16]
 ) {
     if (EXP_CLASS == 0u || EXP_CLASS == 3u) {
-        dot_q4k_m16(w_bda, row, sb, n_blk, n_sb, M, X, false, 0u, 0u, 0u, 0u, acc);
+        dot_q4k_m16(w_bda, row, sb, l_sb, n_blk, M, acc);
     } else {
-        dot_gate_up_m16(w_bda, row, sb, n_blk, n_sb, M, X, false, 0u, 0u, 0u, 0u, acc);
+        dot_gate_up_m16(w_bda, row, sb, l_sb, n_blk, M, acc);
     }
 }
 
@@ -316,7 +342,7 @@ void main() {
 
     if (EXP_CLASS == 5u) {
         U32Buf CB = U32Buf(pc.cb_bda);
-        for (uint i = gl_LocalInvocationID.x; i < 1024u; i += 64u) {
+        for (uint i = gl_LocalInvocationID.x; i < 1024u; i += 256u) {
             s_cb[i] = CB.d[i];
         }
         barrier();
@@ -326,11 +352,11 @@ void main() {
     uint M = min(ed.M, 16u);
 
     if (STAGE == 0u) {
-        uint row = gl_WorkGroupID.x * num_sg + sg_id;
-        if (row >= pc.ff_dim) return;
+        uint row     = gl_WorkGroupID.x * num_sg + sg_id;
+        bool has_row = row < pc.ff_dim;
 
-        BlockQ8_1Buf X = BlockQ8_1Buf(ed.x_q8_bda);
-        F32Buf       O = F32Buf(ed.inter_bda);
+        U32Buf X32 = U32Buf(ed.x_q8_bda);
+        F32Buf O   = F32Buf(ed.inter_bda);
         uint n_sb  = pc.hidden >> 5u;
         uint n_blk = pc.hidden >> 8u;
         uint tp0 = ed.tok_pack[0], tp1 = ed.tok_pack[1], tp2 = ed.tok_pack[2], tp3 = ed.tok_pack[3];
@@ -338,10 +364,17 @@ void main() {
         float g[16], u[16];
         for (uint m = 0u; m < 16u; ++m) { g[m] = 0.0; u[m] = 0.0; }
 
-        for (uint sb = lane; sb < n_sb; sb += sg_sz) {
-            dot_gate_up_m16(ed.gate_bda, row, sb, n_blk, n_sb, M, X, true, tp0, tp1, tp2, tp3, g);
-            dot_gate_up_m16(ed.up_bda,   row, sb, n_blk, n_sb, M, X, true, tp0, tp1, tp2, tp3, u);
+        for (uint sb0 = 0u; sb0 < n_sb; sb0 += 32u) {
+            uint sb_cnt = min(32u, n_sb - sb0);
+            load_x_tile_packed(X32, n_sb, sb0, sb_cnt, M, tp0, tp1, tp2, tp3);
+            if (has_row && lane < sb_cnt) {
+                uint sb = sb0 + lane;
+                dot_gate_up_m16(ed.gate_bda, row, sb, lane, n_blk, M, g);
+                dot_gate_up_m16(ed.up_bda,   row, sb, lane, n_blk, M, u);
+            }
+            if (sb0 + 32u < n_sb) barrier();
         }
+        if (!has_row) return;
         for (uint m = 0u; m < M; ++m) {
             g[m] = subgroupAdd(g[m]);
             u[m] = subgroupAdd(u[m]);
@@ -355,12 +388,14 @@ void main() {
     }
 
     /* STAGE == 1u */
-    BlockQ8_1Buf X = BlockQ8_1Buf(ed.inter_q8_bda);
-    F32Buf       O = F32Buf(ed.out_bda);
+    U32Buf X32 = U32Buf(ed.inter_q8_bda);
+    F32Buf O   = F32Buf(ed.out_bda);
     uint n_sb  = pc.ff_dim >> 5u;
     uint n_blk = pc.ff_dim >> 8u;
 
     if (n_sb <= 16u && sg_sz == 32u) {
+        load_x_tile_seq(X32, n_sb, 0u, n_sb, M);
+
         uint half_id = lane >> 4u;
         uint sb      = lane & 15u;
         uint row     = gl_WorkGroupID.x * (num_sg * 2u) + sg_id * 2u + half_id;
@@ -369,7 +404,7 @@ void main() {
         for (uint m = 0u; m < 16u; ++m) d[m] = 0.0;
 
         if (row < pc.hidden && sb < n_sb) {
-            dot_down_m16(ed.down_bda, row, sb, n_blk, n_sb, M, X, d);
+            dot_down_m16(ed.down_bda, row, sb, sb, n_blk, M, d);
         }
         for (uint m = 0u; m < M; ++m) {
             d[m] += subgroupShuffleXor(d[m], 8u);
@@ -385,14 +420,20 @@ void main() {
         return;
     }
 
-    uint row = gl_WorkGroupID.x * num_sg + sg_id;
-    if (row >= pc.hidden) return;
+    uint row     = gl_WorkGroupID.x * num_sg + sg_id;
+    bool has_row = row < pc.hidden;
 
     float d[16];
     for (uint m = 0u; m < 16u; ++m) d[m] = 0.0;
-    for (uint sb = lane; sb < n_sb; sb += sg_sz) {
-        dot_down_m16(ed.down_bda, row, sb, n_blk, n_sb, M, X, d);
+    for (uint sb0 = 0u; sb0 < n_sb; sb0 += 32u) {
+        uint sb_cnt = min(32u, n_sb - sb0);
+        load_x_tile_seq(X32, n_sb, sb0, sb_cnt, M);
+        if (has_row && lane < sb_cnt) {
+            dot_down_m16(ed.down_bda, row, sb0 + lane, lane, n_blk, M, d);
+        }
+        if (sb0 + 32u < n_sb) barrier();
     }
+    if (!has_row) return;
     for (uint m = 0u; m < M; ++m) d[m] = subgroupAdd(d[m]);
     if (subgroupElect()) {
         for (uint m = 0u; m < M; ++m) {

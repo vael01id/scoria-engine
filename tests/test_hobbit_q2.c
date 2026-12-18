@@ -492,10 +492,12 @@ static void test_q2k_gpu_shaders(void) {
         pf_ptr->rw[m] = rw[m];
     }
     test_pc_pf_t ppf = { pf_bda, 0ULL, H, F };
-    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + 1U) / 2U, 1U, 1U), "m8 pf s0");
+    uint32_t rpw0 = 256U / (ppf0.subgroup_size ? ppf0.subgroup_size : 32U);
+    uint32_t rpw1 = 512U / (ppf1.subgroup_size ? ppf1.subgroup_size : 32U);
+    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + rpw0 - 1U) / rpw0, 1U, 1U), "m8 pf s0");
     test_pc_q8_t qi8 = { int_bda, intq_bda, F, 8U };
     CHECK(run_cmd_one(&vk, cmd, &pq81, &qi8, F / 32U, 8U, 1U), "m8 q");
-    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + 3U) / 4U, 1U, 1U), "m8 pf s1");
+    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + rpw1 - 1U) / rpw1, 1U, 1U), "m8 pf s1");
     float max_e8 = 0.0f;
     for (uint32_t i = 0; i < 8U * H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e8) max_e8 = d; }
     double cos8 = cosine_sim(out_ptr, ref_out, 8U * H);
@@ -794,10 +796,12 @@ static void test_kbvq_gpu_shaders(void) {
         pf_ptr->rw[m] = rw[m];
     }
     test_pc_pf_t ppf = { pf_bda, cb_bda, H, F };
-    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + 1U) / 2U, 1U, 1U), "kbvq m8 pf s0");
+    uint32_t rpw0 = 256U / (ppf0.subgroup_size ? ppf0.subgroup_size : 32U);
+    uint32_t rpw1 = 512U / (ppf1.subgroup_size ? ppf1.subgroup_size : 32U);
+    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + rpw0 - 1U) / rpw0, 1U, 1U), "kbvq m8 pf s0");
     test_pc_q8_t qi8 = { int_bda, intq_bda, F, 8U };
     CHECK(run_cmd_one(&vk, cmd, &pq81, &qi8, F / 32U, 8U, 1U), "kbvq m8 q");
-    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + 3U) / 4U, 1U, 1U), "kbvq m8 pf s1");
+    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + rpw1 - 1U) / rpw1, 1U, 1U), "kbvq m8 pf s1");
     float max_e8 = 0.0f;
     for (uint32_t i = 0; i < 8U * H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e8) max_e8 = d; }
     double cos8 = cosine_sim(out_ptr, ref_out, 8U * H);
@@ -942,10 +946,12 @@ static void test_q3s_gpu_shaders(void) {
         pf_ptr->rw[m] = rw[m];
     }
     test_pc_pf_t ppf = { pf_bda, 0ULL, H, F };
-    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + 1U) / 2U, 1U, 1U), "q3s m8 pf s0");
+    uint32_t rpw0 = 256U / (ppf0.subgroup_size ? ppf0.subgroup_size : 32U);
+    uint32_t rpw1 = 512U / (ppf1.subgroup_size ? ppf1.subgroup_size : 32U);
+    CHECK(run_cmd_one(&vk, cmd, &ppf0, &ppf, (F + rpw0 - 1U) / rpw0, 1U, 1U), "q3s m8 pf s0");
     test_pc_q8_t qi8 = { int_bda, intq_bda, F, 8U };
     CHECK(run_cmd_one(&vk, cmd, &pq81, &qi8, F / 32U, 8U, 1U), "q3s m8 q");
-    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + 3U) / 4U, 1U, 1U), "q3s m8 pf s1");
+    CHECK(run_cmd_one(&vk, cmd, &ppf1, &ppf, (H + rpw1 - 1U) / rpw1, 1U, 1U), "q3s m8 pf s1");
     float max_e8 = 0.0f;
     for (uint32_t i = 0; i < 8U * H; ++i) { float d = fabsf(out_ptr[i] - ref_out[i]); if (d > max_e8) max_e8 = d; }
     double cos8 = cosine_sim(out_ptr, ref_out, 8U * H);

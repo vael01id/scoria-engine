@@ -2126,7 +2126,8 @@ static void run_p6_bench(harness_t *h) {
                 for (uint32_t m = 0u; m < 16u; ++m) { dp[k].tok_pack[m >> 2u] |= (m & 0xFFu) << ((m & 3u) << 3u); dp[k].rw[m] = 0.25f; }
             }
             pf_pc_t pc = { desc_bda, 0ULL, 2048u, 512u };
-            uint32_t gx = (stg == 0u) ? (512u / 2u) : (2048u / 4u);
+            uint32_t sg = p.subgroup_size ? p.subgroup_size : 32u;
+            uint32_t gx = (stg == 0u) ? (512u / (256u / sg)) : (2048u / ((sg == 32u) ? 16u : (256u / sg)));
             double dt = bench_dispatch_ms(h, qp, &p, &pc, gx, cnt, 1u, 40u);
             printf("  moe_gemm_prefill Class0 stg=%u (8xM=16): %.4f ms\n", stg, dt);
             sc_vk_pipeline_destroy(&h->ctx, &p);

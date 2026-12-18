@@ -7490,8 +7490,8 @@ static void cmd_dispatch_pf_gemm_descs(
     const sc_vk_pipeline_t *p1 = &eng->p_moe_gemm_pf[exp_class][1];
     uint32_t sg0  = p0->subgroup_size ? p0->subgroup_size : 32U;
     uint32_t sg1  = p1->subgroup_size ? p1->subgroup_size : 32U;
-    uint32_t rpw0 = 64U / sg0;
-    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (128U / sg1) : (64U / sg1);
+    uint32_t rpw0 = 256U / sg0;
+    uint32_t rpw1 = ((F >> 5U) <= 16U && sg1 == 32U) ? (512U / sg1) : (256U / sg1);
     uint32_t gx0  = (F + rpw0 - 1U) / rpw0;
     uint32_t gx1  = (H + rpw1 - 1U) / rpw1;
 
