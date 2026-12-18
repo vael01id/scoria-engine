@@ -147,6 +147,8 @@ void main() {
                     if (did >= 0 && uint(did) < pc.vocab) {
                         F32Buf(pc.e_bda).d[pc.r0_len + m] = F32Buf(pc.d_bda).d[m * pc.vocab + uint(did)];
                     }
+                } else if (pc.d_bda == 0ul && pc.f_bda == 0ul && pc.r0_len > 0u) {
+                    F32Buf(pc.e_bda).d[pc.r0_len + m] = win.v1;
                 }
             }
         }

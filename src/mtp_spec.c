@@ -149,6 +149,7 @@ struct sc_spec_ctx {
     uint64_t tr_drafted;
     uint64_t tr_accepted;
     uint64_t asd_accepted;
+    uint64_t evict_truncated;
 };
 
 /* ---- Deterministic xorshift64* PRNG ---- */
@@ -1234,10 +1235,11 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->mtp_accepted   = 0ULL;
     ctx->pld_drafted    = 0ULL;
     ctx->pld_accepted   = 0ULL;
-    ctx->tr_drafted     = 0ULL;
-    ctx->tr_accepted    = 0ULL;
-    ctx->asd_accepted   = 0ULL;
-    ctx->ema_accept     = 0.6f;
+    ctx->tr_drafted      = 0ULL;
+    ctx->tr_accepted     = 0ULL;
+    ctx->asd_accepted    = 0ULL;
+    ctx->evict_truncated = 0ULL;
+    ctx->ema_accept      = 0.6f;
     ctx->pld_ema        = 0.7f;
     ctx->pld_cooldown   = 0U;
     ctx->cur_pld_k      = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
@@ -1307,9 +1309,10 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
     out_stats->pld_drafted    = ctx->pld_drafted;
     out_stats->pld_accepted   = ctx->pld_accepted;
     out_stats->tr_drafted     = ctx->tr_drafted;
-    out_stats->tr_accepted    = ctx->tr_accepted;
-    out_stats->asd_accepted   = ctx->asd_accepted;
-    out_stats->current_k      = ctx->cur_k;
+    out_stats->tr_accepted     = ctx->tr_accepted;
+    out_stats->asd_accepted    = ctx->asd_accepted;
+    out_stats->evict_truncated = ctx->evict_truncated;
+    out_stats->current_k       = ctx->cur_k;
     out_stats->ema_accept_rate = ctx->ema_accept;
     out_stats->mtp_accept_rate = ctx->mtp_drafted
         ? (double)ctx->mtp_accepted / (double)ctx->mtp_drafted : 0.0;
@@ -1445,6 +1448,42 @@ static bool try_asd_stochastic(
     return false;
 }
 
+static float greedy_margin_conf(const float *logits, uint32_t V) {
+    float m1 = -FLT_MAX, m2 = -FLT_MAX;
+    for (uint32_t i = 0U; i < V; ++i) {
+        float v = logits[i];
+        if (v > m1) { m2 = m1; m1 = v; }
+        else if (v > m2) { m2 = v; }
+    }
+    float margin = (m2 > -FLT_MAX * 0.5f) ? (m1 - m2) : 10.0f;
+    if (margin < 0.0f) margin = 0.0f;
+    return 1.0f / (1.0f + expf(-margin));
+}
+
+static uint32_t evict_select_k(
+    const float *conf,
+    uint32_t     k_drafted,
+    uint32_t     min_k,
+    float        miss_penalty
+) {
+    uint32_t best_k = k_drafted;
+    float best_score = -1.0f;
+    for (uint32_t k = min_k; k <= k_drafted; ++k) {
+        float exp_tok = 1.0f;
+        float cum_p = 1.0f;
+        for (uint32_t j = 0U; j < k; ++j) {
+            cum_p *= conf[j];
+            exp_tok += cum_p;
+        }
+        float score = exp_tok / (1.0f + miss_penalty * (float)k);
+        if (score > best_score) {
+            best_score = score;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 int sc_spec_step(
     sc_spec_ctx_t                 *ctx,
     int32_t                        cur_tok,
@@ -1479,7 +1518,7 @@ int sc_spec_step(
                                           : (ctx->be.forward_batch_greedy != NULL)));
     const bool has_mtp = (ctx->cur_k > 0U) &&
                          (use_gpu_greedy
-                              ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL)
+                              ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
                               : (ctx->be.mtp_step != NULL)) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
     const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_mtp;
@@ -1489,7 +1528,9 @@ int sc_spec_step(
     }
 
     uint8_t draft_kind[SC_SPEC_MAX_K]; /* 0 = MTP, 1 = PLD, 2 = TR */
+    float   draft_conf[SC_SPEC_MAX_K];
     memset(draft_kind, 0, sizeof(draft_kind));
+    memset(draft_conf, 0, sizeof(draft_conf));
 
     /* 1. Phase 6 / P4-4 SuffixDecoding Tree or O(1) Prompt-Lookup N-gram draft */
     uint32_t k_pld = 0U;
@@ -1505,7 +1546,10 @@ int sc_spec_step(
             k_pld     = k_drafted;
             if (k_drafted > 0U) {
                 draft_source = SC_DRAFT_PLD;
-                for (uint32_t j = 0U; j < k_drafted; ++j) draft_kind[j] = 1U;
+                for (uint32_t j = 0U; j < k_drafted; ++j) {
+                    draft_kind[j] = 1U;
+                    draft_conf[j] = (j == 0U) ? 0.85f : ((j == 1U) ? 0.78f : 0.72f);
+                }
             }
         }
     }
@@ -1517,22 +1561,34 @@ int sc_spec_step(
         if (tr_cap > 3U) tr_cap = 3U;
         uint32_t k_tr = tr_lookup_chain(ctx->tok_recycle, prev_ctx_tok, cur_tok, 2U, tr_cap, batch + 1U);
         if (k_tr > 0U) {
-            for (uint32_t j = 0U; j < k_tr; ++j) draft_kind[j] = 2U;
+            for (uint32_t j = 0U; j < k_tr; ++j) {
+                draft_kind[j] = 2U;
+                draft_conf[j] = (j == 0U) ? 0.70f : 0.55f;
+            }
             k_drafted    = k_tr;
             draft_source = SC_DRAFT_TR;
         }
     }
 
     /* 2. Phase 5 Iterative 1-layer MTP draft fallback / unified fill for remaining slots */
+    uint32_t k_mtp_ran = 0U;
     if (has_mtp && k_drafted < ctx->cur_k) {
         const uint32_t k_pre = k_drafted;
         const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
+        float mtp_cum_p = 1.0f;
         for (uint32_t j = 0U; j < ctx->cur_k; ++j) {
             const int32_t d_in = batch[j];
             if (use_gpu_greedy) {
                 int32_t d_tok = 0;
                 int mrc = 0;
-                if (ctx->be.mtp_step_greedy_top3) {
+                float d_conf = ctx->ema_accept;
+                if (ctx->be.mtp_step_greedy_top3_margin) {
+                    int32_t mt3[3] = { -1, -1, -1 };
+                    float margin = 0.0f;
+                    mrc = ctx->be.mtp_step_greedy_top3_margin(ctx->be.ctx, d_in, j, ctx->last_h_slot, mt3, &margin);
+                    d_tok = mt3[0];
+                    d_conf = 1.0f / (1.0f + expf(-margin));
+                } else if (ctx->be.mtp_step_greedy_top3) {
                     int32_t mt3[3] = { -1, -1, -1 };
                     mrc = ctx->be.mtp_step_greedy_top3(ctx->be.ctx, d_in, j, ctx->last_h_slot, mt3);
                     d_tok = mt3[0];
@@ -1540,22 +1596,32 @@ int sc_spec_step(
                     mrc = ctx->be.mtp_step_greedy(ctx->be.ctx, d_in, j, ctx->last_h_slot, &d_tok);
                 }
                 if (mrc != 0) break;
+                k_mtp_ran++;
                 if (j >= k_pre) {
                     batch[1U + j] = d_tok;
                     draft_kind[j] = 0U;
+                    draft_conf[j] = d_conf;
                     k_drafted++;
+                    mtp_cum_p *= d_conf;
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && mtp_cum_p < ctx->cfg.evict_miss_penalty) {
+                        if (j + 1U < ctx->cur_k) ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                        break;
+                    }
                 }
             } else {
                 float *h_out = (ctx->be.h_dim > 0U) ? ctx->h_mtp[j & 1U] : NULL;
                 int mrc = ctx->be.mtp_step(ctx->be.ctx, d_in, h_in, ctx->draft_logits, h_out);
                 if (mrc != 0) break;
+                k_mtp_ran++;
 
                 if (j >= k_pre) {
                     int32_t d_tok = 0;
+                    float d_conf = ctx->ema_accept;
                     if (greedy) {
                         d_tok = has_penalty
                               ? argmax_penalized(ctx, sp, ctx->draft_logits, batch + 1U, j)
                               : argmax_logits(ctx->draft_logits, V);
+                        d_conf = greedy_margin_conf(ctx->draft_logits, V);
                     } else {
                         float *q_buf = ctx->draft_probs ? (ctx->draft_probs + (size_t)j * (size_t)V) : NULL;
                         if (logits_to_probs_ex(ctx, ctx->draft_logits, sp, q_buf, &ctx->draft_sp[j],
@@ -1563,10 +1629,21 @@ int sc_spec_step(
                         d_tok = (ctx->draft_sp[j].n > 0U)
                               ? sample_from_sparse(ctx, &ctx->draft_sp[j])
                               : sample_from_probs(ctx, q_buf);
+                        if (d_tok >= 0 && (uint32_t)d_tok < V) {
+                            d_conf = (ctx->draft_sp[j].n > 0U)
+                                   ? sparse_prob_of(&ctx->draft_sp[j], d_tok)
+                                   : q_buf[d_tok];
+                        }
                     }
                     batch[1U + j] = d_tok;
                     draft_kind[j] = 0U;
+                    draft_conf[j] = d_conf;
                     k_drafted++;
+                    mtp_cum_p *= d_conf;
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && mtp_cum_p < ctx->cfg.evict_miss_penalty) {
+                        if (j + 1U < ctx->cur_k) ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                        break;
+                    }
                 }
                 h_in = h_out;
             }
@@ -1580,8 +1657,24 @@ int sc_spec_step(
     if (ctx->tok_recycle && k_drafted > 0U && k_drafted < 3U && draft_source != SC_DRAFT_TR) {
         uint32_t k_ext = tr_lookup_chain(ctx->tok_recycle, batch[k_drafted - 1U], batch[k_drafted],
                                          2U, 3U - k_drafted, batch + 1U + k_drafted);
-        for (uint32_t j = 0U; j < k_ext; ++j) draft_kind[k_drafted + j] = 2U;
+        for (uint32_t j = 0U; j < k_ext; ++j) {
+            draft_kind[k_drafted + j] = 2U;
+            draft_conf[k_drafted + j] = (j == 0U) ? 0.70f : 0.55f;
+        }
         k_drafted += k_ext;
+    }
+
+    /* 2c. P7-1 EVICT cost-aware multi-step draft truncation before forward_batch */
+    bool evict_trimmed_mtp = false;
+    if (ctx->cfg.evict_miss_penalty > 0.0f && k_drafted > 1U) {
+        uint32_t min_k = (draft_source == SC_DRAFT_MTP) ? 1U : 0U;
+        uint32_t k_opt = evict_select_k(draft_conf, k_drafted, min_k, ctx->cfg.evict_miss_penalty);
+        if (k_opt < k_drafted) {
+            if (k_mtp_ran > 0U) evict_trimmed_mtp = true;
+            ctx->evict_truncated += (uint64_t)(k_drafted - k_opt);
+            k_drafted = k_opt;
+            if (k_pld > k_drafted) k_pld = k_drafted;
+        }
     }
 
     /* 3. Batched target verification: [cur_tok, draft_0, ..., draft_{k-1}] in ONE call */
@@ -1832,6 +1925,9 @@ verify_done:
             int rep_rc = ctx->be.forward_batch(ctx->be.ctx, batch, n_emitted, NULL, NULL);
             if (rep_rc != 0) return rep_rc;
         }
+    } else if (evict_trimmed_mtp && ctx->be.state_truncate) {
+        int trc = ctx->be.state_truncate(ctx->be.ctx, new_pos);
+        if (trc < 0) return trc;
     }
 
     ctx->pos = new_pos;

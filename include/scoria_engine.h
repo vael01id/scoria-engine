@@ -205,6 +205,15 @@ int sc_engine_mtp_step_greedy_top3(
     int32_t      out_top3_ids[3]
 );
 
+int sc_engine_mtp_step_greedy_top3_margin(
+    sc_engine_t *eng,
+    int32_t      token,
+    uint32_t     step_idx,
+    uint32_t     h_select_idx,
+    int32_t      out_top3_ids[3],
+    float       *out_margin
+);
+
 /* State snapshot & rollback (DeltaNet 60 MiB + Conv1D 3.2 MiB + PLE hist + KV/indexer pos) */
 sc_engine_state_snap_t *sc_engine_state_snap_create(const sc_engine_t *eng);
 int                     sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap);

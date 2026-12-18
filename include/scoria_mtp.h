@@ -67,6 +67,7 @@ typedef struct sc_spec_backend {
     int (*forward_batch_greedy_regret)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_argmax_ids, float *out_regrets);
     int (*forward_batch_greedy_top3)(void *ctx, const int32_t *tokens, uint32_t n, int32_t *out_top3_ids, float *out_regrets);
     int (*mtp_step_greedy_top3)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t out_top3_ids[3]);
+    int (*mtp_step_greedy_top3_margin)(void *ctx, int32_t token, uint32_t step_idx, uint32_t h_select_idx, int32_t out_top3_ids[3], float *out_margin);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -81,6 +82,7 @@ typedef struct {
     uint32_t n_asd_protected;      /* count of protected stop/EOS tokens in asd_protected (0..2) */
     int32_t  asd_protected[2];     /* tokens that ASD must never relax (e.g. EOS, <|im_end|>) */
     uint64_t rng_seed;             /* deterministic PRNG seed for stochastic sampling (0 -> default) */
+    float    evict_miss_penalty;   /* P7-1 EVICT cost-aware draft truncation penalty (<=0 = OFF) */
 } sc_spec_config_t;
 
 typedef struct {
@@ -111,6 +113,7 @@ typedef struct {
     uint64_t tr_drafted;
     uint64_t tr_accepted;
     uint64_t asd_accepted;
+    uint64_t evict_truncated;
     uint32_t current_k;
     float    ema_accept_rate;
     double   mtp_accept_rate;

@@ -90,6 +90,10 @@ static int vk_mtp_greedy_top3(void *ctx, int32_t tok, uint32_t step_idx, uint32_
     return sc_engine_mtp_step_greedy_top3((sc_engine_t *)ctx, tok, step_idx, h_sel, out_top3);
 }
 
+static int vk_mtp_greedy_top3_margin(void *ctx, int32_t tok, uint32_t step_idx, uint32_t h_sel, int32_t out_top3[3], float *out_margin) {
+    return sc_engine_mtp_step_greedy_top3_margin((sc_engine_t *)ctx, tok, step_idx, h_sel, out_top3, out_margin);
+}
+
 static int vk_trunc(void *ctx, uint32_t new_pos) {
     sc_engine_t *eng = (sc_engine_t *)ctx;
     if (sc_engine_has_checkpoint(eng, new_pos)) {
@@ -1740,6 +1744,7 @@ static void print_usage(void) {
         "  --suffix-tree            P4-4 opt-in SuffixDecoding multi-branch CPU suffix tree\n"
         "  --pld-max-k <k>          Max PLD draft depth 1..11 (default 3)\n"
         "  --asd-regret <f>         P4-4 opt-in ASD regret threshold (0.0 = 100%% lossless)\n"
+        "  --evict-penalty <f>      P7-1 EVICT cost-aware draft truncation penalty (0.0 = OFF)\n"
         "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
         "  --lookahead-router       P7-4 opt-in async L+1 Residual-Lookahead GPU prefetch (default OFF)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
@@ -1849,6 +1854,8 @@ int main(int argc, char **argv) {
             if (scfg.pld_max_k > SC_SPEC_MAX_K) scfg.pld_max_k = SC_SPEC_MAX_K;
         } else if (strcmp(argv[i], "--asd-regret") == 0 && i + 1 < argc) {
             scfg.asd_regret_thresh = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--evict-penalty") == 0 && i + 1 < argc) {
+            scfg.evict_miss_penalty = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--prefetch-markov") == 0) {
             ecfg.prefetch_markov = true;
         } else if (strcmp(argv[i], "--lookahead-router") == 0) {
@@ -2003,7 +2010,8 @@ int main(int argc, char **argv) {
         .mtp_step_greedy             = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy : NULL,
         .forward_batch_greedy_regret = vk_fb_greedy_regret,
         .forward_batch_greedy_top3   = vk_fb_greedy_top3,
-        .mtp_step_greedy_top3        = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy_top3 : NULL
+        .mtp_step_greedy_top3        = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy_top3 : NULL,
+        .mtp_step_greedy_top3_margin = sc_engine_has_mtp(app.eng) ? vk_mtp_greedy_top3_margin : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");
@@ -2348,7 +2356,7 @@ int main(int argc, char **argv) {
             sc_spec_stats_t ss;
             sc_spec_get_stats(app.spec, &ss);
             fprintf(stderr,
-                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu) | TR accept=%.1f%% (%llu/%llu) | ASD=%llu\n",
+                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu) | TR accept=%.1f%% (%llu/%llu) | ASD=%llu",
                     (unsigned long long)ss.total_steps, (unsigned long long)ss.total_emitted,
                     ss.avg_tokens_per_step, ss.mtp_accept_rate * 100.0,
                     (unsigned long long)ss.mtp_accepted, (unsigned long long)ss.mtp_drafted,
@@ -2357,6 +2365,10 @@ int main(int argc, char **argv) {
                     ss.tr_accept_rate * 100.0,
                     (unsigned long long)ss.tr_accepted, (unsigned long long)ss.tr_drafted,
                     (unsigned long long)ss.asd_accepted);
+            if (ss.evict_truncated > 0ULL) {
+                fprintf(stderr, " | EVICT_trunc=%llu", (unsigned long long)ss.evict_truncated);
+            }
+            fprintf(stderr, "\n");
         }
     }
 

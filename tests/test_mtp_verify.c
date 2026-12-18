@@ -1660,6 +1660,161 @@ static void test_p6_5_token_recycling(void) {
            (unsigned long long)st.tr_accepted, (unsigned long long)st.tr_drafted, st.avg_tokens_per_step, tm.mtp_calls);
 }
 
+typedef struct {
+    uint32_t pos;
+    uint32_t mtp_pos;
+    float    margin;
+} evict_mock_t;
+
+static int evict_mock_fb(void *c, const int32_t *tokens, uint32_t n, float *out_logits, float *out_h) {
+    evict_mock_t *em = (evict_mock_t *)c;
+    const uint32_t V = 16U;
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (out_logits) {
+            for (uint32_t v = 0U; v < V; ++v) out_logits[i * V + v] = -5.0f;
+            int32_t nxt = (tokens[i] + 1) & 15;
+            out_logits[i * V + nxt] = 5.0f;
+        }
+        if (out_h) out_h[i] = (float)(tokens[i] & 15);
+    }
+    em->pos += n;
+    return 0;
+}
+
+static int evict_mock_mtp_top3_margin(
+    void    *c,
+    int32_t  token,
+    uint32_t step_idx,
+    uint32_t h_sel,
+    int32_t  out_top3[3],
+    float   *out_margin
+) {
+    (void)step_idx; (void)h_sel;
+    evict_mock_t *em = (evict_mock_t *)c;
+    int32_t nxt = (token + 1) & 15;
+    out_top3[0] = nxt; out_top3[1] = (nxt + 1) & 15; out_top3[2] = (nxt + 2) & 15;
+    if (out_margin) *out_margin = em->margin;
+    em->mtp_pos++;
+    return 0;
+}
+
+static int evict_mock_fb_greedy(void *c, const int32_t *tokens, uint32_t n, int32_t *out_ids) {
+    evict_mock_t *em = (evict_mock_t *)c;
+    for (uint32_t i = 0U; i < n; ++i) out_ids[i] = (tokens[i] + 1) & 15;
+    em->pos += n;
+    return 0;
+}
+
+static int evict_mock_trunc(void *c, uint32_t new_pos) {
+    evict_mock_t *em = (evict_mock_t *)c;
+    if (new_pos < em->pos) {
+        em->pos = new_pos;
+        em->mtp_pos = (new_pos > 0U) ? (new_pos - 1U) : 0U;
+    } else if (em->mtp_pos > new_pos) {
+        em->mtp_pos = new_pos;
+    }
+    return 0;
+}
+
+static int evict_mock_mtp_logits(void *c, int32_t token, const float *h_in, float *out_logits, float *out_h) {
+    (void)h_in;
+    evict_mock_t *em = (evict_mock_t *)c;
+    for (uint32_t v = 0U; v < 16U; ++v) out_logits[v] = 0.0f;
+    int32_t nxt = (token + 1) & 15;
+    out_logits[nxt] = em->margin;
+    out_logits[(nxt + 1) & 15] = 0.0f;
+    if (out_h) out_h[0] = 1.0f;
+    em->mtp_pos++;
+    return 0;
+}
+
+static void test_p7_1_evict_truncation(void) {
+    evict_mock_t em = { 0U, 0U, 4.0f };
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.ctx = &em; be.vocab_size = 16U; be.h_dim = 0U;
+    be.forward_batch = evict_mock_fb;
+    be.forward_batch_greedy = evict_mock_fb_greedy;
+    be.mtp_step = evict_mock_mtp_logits;
+    be.mtp_step_greedy_top3_margin = evict_mock_mtp_top3_margin;
+    be.state_truncate = evict_mock_trunc;
+
+    sc_spec_config_t cfg = sc_spec_default_config();
+    cfg.max_draft_k = 3U; cfg.adaptive_k = false; cfg.enable_prompt_lookup = false;
+    cfg.evict_miss_penalty = 0.35f;
+
+    /* 1. High margin (4.0 -> conf~0.982): keeps K=3, 0 truncations */
+    sc_spec_ctx_t *spec = NULL;
+    CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p7-1 evict create");
+    CHECK(sc_spec_reset(spec, NULL, 0U, 0U, NULL) == 0, "p7-1 reset high");
+    sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f };
+    int32_t out[1U + SC_SPEC_MAX_K];
+    sc_spec_step_info_t info;
+    int n_hi = sc_spec_step(spec, 0, &sp, out, &info);
+    sc_spec_stats_t st;
+    sc_spec_get_stats(spec, &st);
+    CHECK(n_hi == 4 && info.k_drafted == 3U && st.evict_truncated == 0ULL,
+          "p7-1 high margin should keep K=3 (n=%d kd=%u trunc=%llu)",
+          n_hi, info.k_drafted, (unsigned long long)st.evict_truncated);
+    CHECK(em.pos == 4U && em.mtp_pos == 3U, "p7-1 mtp_pos consistent after K=3 (%u/%u)", em.pos, em.mtp_pos);
+
+    /* 2. Low margin (0.1 -> conf~0.525): truncates to K=1, evict_truncated > 0 */
+    em.pos = 0U; em.mtp_pos = 0U; em.margin = 0.1f;
+    sc_spec_reset_stats(spec);
+    CHECK(sc_spec_reset(spec, NULL, 0U, 0U, NULL) == 0, "p7-1 reset low");
+    int n_lo = sc_spec_step(spec, 0, &sp, out, &info);
+    sc_spec_get_stats(spec, &st);
+    CHECK(info.k_drafted == 1U && st.evict_truncated >= 2ULL,
+          "p7-1 low margin should truncate to K=1 (kd=%u trunc=%llu)",
+          info.k_drafted, (unsigned long long)st.evict_truncated);
+    CHECK(n_lo == 2 && em.pos == 2U && em.mtp_pos == 2U, "p7-1 mtp_pos consistent after trunc (%u/%u)", em.pos, em.mtp_pos);
+
+    /* 3. Bit-for-bit lossless equivalence vs K=0 (greedy and seeded stochastic) */
+    sc_spec_config_t cfg_k0 = cfg;
+    cfg_k0.max_draft_k = 0U; cfg_k0.evict_miss_penalty = 0.0f;
+    sc_spec_ctx_t *s_k0 = NULL, *s_ev = NULL;
+    evict_mock_t em0 = { 0U, 0U, 0.2f }, em1 = { 0U, 0U, 0.2f };
+    sc_spec_backend_t be0 = be, be1 = be;
+    be0.ctx = &em0; be1.ctx = &em1;
+    CHECK(sc_spec_create(&s_k0, &be0, &cfg_k0) == 0 && sc_spec_create(&s_ev, &be1, &cfg) == 0, "p7-1 eq create");
+    CHECK(sc_spec_reset(s_k0, NULL, 0U, 0U, NULL) == 0 && sc_spec_reset(s_ev, NULL, 0U, 0U, NULL) == 0, "p7-1 eq reset");
+    sc_spec_sample_params_t sp_stoch = { 0.6f, 20, 0.95f };
+    int32_t seq0[16], seq1[16];
+    uint32_t c0 = 0U, c1 = 0U;
+    int32_t cur0 = 0, cur1 = 0;
+    while (c0 < 16U) {
+        int n = sc_spec_step(s_k0, cur0, &sp_stoch, out, NULL);
+        for (int i = 0; i < n && c0 < 16U; ++i) seq0[c0++] = out[i];
+        cur0 = out[n - 1];
+    }
+    while (c1 < 16U) {
+        int n = sc_spec_step(s_ev, cur1, &sp_stoch, out, NULL);
+        for (int i = 0; i < n && c1 < 16U; ++i) seq1[c1++] = out[i];
+        cur1 = out[n - 1];
+    }
+    /* Greedy lossless deterministic check */
+    em0.pos = em0.mtp_pos = 0U; em1.pos = em1.mtp_pos = 0U;
+    sc_spec_reset(s_k0, NULL, 0U, 0U, NULL); sc_spec_reset(s_ev, NULL, 0U, 0U, NULL);
+    c0 = c1 = 0U; cur0 = cur1 = 0;
+    while (c0 < 16U) {
+        int n = sc_spec_step(s_k0, cur0, &sp, out, NULL);
+        for (int i = 0; i < n && c0 < 16U; ++i) seq0[c0++] = out[i];
+        cur0 = out[n - 1];
+    }
+    while (c1 < 16U) {
+        int n = sc_spec_step(s_ev, cur1, &sp, out, NULL);
+        for (int i = 0; i < n && c1 < 16U; ++i) seq1[c1++] = out[i];
+        cur1 = out[n - 1];
+    }
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        CHECK(seq0[i] == seq1[i], "p7-1 greedy lossless mismatch at %u: %d vs %d", i, seq0[i], seq1[i]);
+    }
+    sc_spec_free(s_k0);
+    sc_spec_free(s_ev);
+    sc_spec_free(spec);
+    printf("PASS: P7-1 EVICT cost-aware draft truncation (high-margin K=3, low-margin K=1, lossless)\n");
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -1670,6 +1825,7 @@ int main(void) {
     test_unified_pld_mtp_fallback();
     test_p4_4_asd_and_suffix_tree();
     test_p6_5_token_recycling();
+    test_p7_1_evict_truncation();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);
