@@ -1781,6 +1781,32 @@ static void print_usage(void) {
     );
 }
 
+static void print_spec_stats(const sc_spec_ctx_t *spec, const sc_spec_config_t *scfg, FILE *fp) {
+    if (!spec || !scfg || !fp) return;
+    if (scfg->max_draft_k == 0U && !scfg->enable_prompt_lookup && scfg->self_draft_k == 0U) return;
+    sc_spec_stats_t ss;
+    sc_spec_get_stats(spec, &ss);
+    fprintf(fp,
+            "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu) | TR accept=%.1f%% (%llu/%llu) | ASD=%llu",
+            (unsigned long long)ss.total_steps, (unsigned long long)ss.total_emitted,
+            ss.avg_tokens_per_step, ss.mtp_accept_rate * 100.0,
+            (unsigned long long)ss.mtp_accepted, (unsigned long long)ss.mtp_drafted,
+            ss.pld_accept_rate * 100.0,
+            (unsigned long long)ss.pld_accepted, (unsigned long long)ss.pld_drafted,
+            ss.tr_accept_rate * 100.0,
+            (unsigned long long)ss.tr_accepted, (unsigned long long)ss.tr_drafted,
+            (unsigned long long)ss.asd_accepted);
+    if (ss.self_drafted > 0ULL) {
+        fprintf(fp, " | SELF accept=%.1f%% (%llu/%llu)",
+                ss.self_accept_rate * 100.0,
+                (unsigned long long)ss.self_accepted, (unsigned long long)ss.self_drafted);
+    }
+    if (ss.evict_truncated > 0ULL) {
+        fprintf(fp, " | EVICT_trunc=%llu", (unsigned long long)ss.evict_truncated);
+    }
+    fprintf(fp, "\n");
+}
+
 int main(int argc, char **argv) {
     sc_engine_config_t ecfg = sc_engine_default_config();
     sc_spec_config_t   scfg = sc_spec_default_config();
@@ -2326,6 +2352,7 @@ int main(int argc, char **argv) {
         free(line);
         free(hist);
         sc_engine_print_telemetry(app.eng, stderr);
+        print_spec_stats(app.spec, &scfg, stderr);
     } else {
         if (!prompt) prompt = "Hello! Explain Vulkan buffer device addresses in one sentence.";
         char *chat_buf = NULL;
@@ -2361,29 +2388,7 @@ int main(int argc, char **argv) {
         if (rc != 0) fprintf(stderr, "[scoria] generation error: %d\n", rc);
 
         sc_engine_print_telemetry(app.eng, stderr);
-        if (scfg.max_draft_k > 0U || scfg.enable_prompt_lookup || scfg.self_draft_k > 0U) {
-            sc_spec_stats_t ss;
-            sc_spec_get_stats(app.spec, &ss);
-            fprintf(stderr,
-                    "[scoria spec] steps=%llu emitted=%llu avg_tok/step=%.2f | MTP accept=%.1f%% (%llu/%llu) | PLD accept=%.1f%% (%llu/%llu) | TR accept=%.1f%% (%llu/%llu) | ASD=%llu",
-                    (unsigned long long)ss.total_steps, (unsigned long long)ss.total_emitted,
-                    ss.avg_tokens_per_step, ss.mtp_accept_rate * 100.0,
-                    (unsigned long long)ss.mtp_accepted, (unsigned long long)ss.mtp_drafted,
-                    ss.pld_accept_rate * 100.0,
-                    (unsigned long long)ss.pld_accepted, (unsigned long long)ss.pld_drafted,
-                    ss.tr_accept_rate * 100.0,
-                    (unsigned long long)ss.tr_accepted, (unsigned long long)ss.tr_drafted,
-                    (unsigned long long)ss.asd_accepted);
-            if (ss.self_drafted > 0ULL) {
-                fprintf(stderr, " | SELF accept=%.1f%% (%llu/%llu)",
-                        ss.self_accept_rate * 100.0,
-                        (unsigned long long)ss.self_accepted, (unsigned long long)ss.self_drafted);
-            }
-            if (ss.evict_truncated > 0ULL) {
-                fprintf(stderr, " | EVICT_trunc=%llu", (unsigned long long)ss.evict_truncated);
-            }
-            fprintf(stderr, "\n");
-        }
+        print_spec_stats(app.spec, &scfg, stderr);
     }
 
 cleanup:
