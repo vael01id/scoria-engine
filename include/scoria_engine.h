@@ -39,9 +39,11 @@ typedef struct {
     int32_t     max_ckpt_slots;          /* <0 -> SC_MTP_MAX_CKPTS (5), 0 -> disabled, 1..5 -> exact cap */
     const char *expert_stripe_even_path; /* LL9 optional: even-eid contiguous .scpack (C:) */
     const char *expert_stripe_odd_path;  /* LL9 optional: odd-eid contiguous .scpack (D:) */
-    const char *hobbit_even_path;        /* P4-5b opt-in: even-eid Q2_K shadow .scpack (C:) */
-    const char *hobbit_odd_path;         /* P4-5b opt-in: odd-eid Q2_K shadow .scpack (D:) */
-    float       hobbit_full_thresh;      /* P4-5b optional: >0 keeps misses w/ max(rw)>=thresh full-prec */
+    const char *hobbit_even_path;        /* P4-5b opt-in: even-eid Q2_K/KBVQ/Q3_S shadow .scpack (C:) */
+    const char *hobbit_odd_path;         /* P4-5b opt-in: odd-eid Q2_K/KBVQ/Q3_S shadow .scpack (D:) */
+    const char *kbvq_tail_even_path;     /* P8-8A opt-in: even-eid KBVQ cold-tail .scpack paired w/ --q3s (C:) */
+    const char *kbvq_tail_odd_path;      /* P8-8A opt-in: odd-eid KBVQ cold-tail .scpack paired w/ --q3s (D:) */
+    float       hobbit_full_thresh;      /* P4-5b optional: >0 keeps misses w/ max(rw)>=thresh full-prec (or Q3_S w/ --kbvq-tail) */
     const char *reap_calib_path;         /* P4-6a opt-in: REAP streaming calibration output (.reap) */
     float       ace_thresh;              /* P5-2 opt-in: 0.0 = lossless; >0 skips tail experts < thresh*w0*p0 */
     uint32_t    ace_min_k;               /* P5-2 opt-in: minimum kept experts per token (default 5U) */

@@ -2545,6 +2545,7 @@ static void print_usage(void) {
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --kbvq <e> <o>           P6-4 opt-in KBVQ-MoE 2.50-bpw codebook VQ shadow miss stripes\n"
         "  --q3s <e> <o>            P7-5a opt-in Q3_S 3.50-bpw shadow miss offload stripes\n"
+        "  --kbvq-tail <e> <o>      P8-8A opt-in KBVQ 2.50-bpw cold-tail stripes paired w/ --q3s (w < --hobbit-thresh)\n"
         "  --pool-b-q3s             P7-5b opt-in compressed Pool B cache using Q3_S (needs --q3s)\n"
         "  --prefill-shadow-max-cnt <n> P7-6 opt-in P>16 selective prefill shadow max hit count (0=OFF)\n"
         "  --prefill-shadow-thresh <f>  P7-6 opt-in P>16 max router weight for prefill shadow (def 0.12)\n"
@@ -2730,6 +2731,9 @@ int main(int argc, char **argv) {
                     strcmp(argv[i], "--q3s") == 0) && i + 2 < argc) {
             ecfg.hobbit_even_path = argv[++i];
             ecfg.hobbit_odd_path  = argv[++i];
+        } else if (strcmp(argv[i], "--kbvq-tail") == 0 && i + 2 < argc) {
+            ecfg.kbvq_tail_even_path = argv[++i];
+            ecfg.kbvq_tail_odd_path  = argv[++i];
         } else if (strcmp(argv[i], "--pool-b-q3s") == 0) {
             ecfg.pool_b_q3s = true;
         } else if (strcmp(argv[i], "--session-affinity") == 0) {

@@ -615,7 +615,7 @@ typedef struct {
     uint32_t       st_slot;
     uint64_t       io_tag;
     bool           completed;
-    bool           is_q2k;
+    uint8_t        is_q2k;       /* 0=full, 1=primary shadow, 2=kbvq_tail */
     bool           is_lookahead;
     sc_slice_loc_t loc[SC_EXP_N_PROJS];
     uint32_t       data_off[SC_EXP_N_PROJS];
@@ -710,9 +710,12 @@ struct sc_engine {
     bool               has_hobbit;
     bool               has_kbvq;
     bool               has_q3s;
+    bool               has_kbvq_tail;
     bool               pool_b_q3s;
     uint32_t           hobbit_shard_base;
+    uint32_t           kbvq_tail_shard_base;
     uint64_t           hobbit_off[2][SC_N_LAYERS][SC_N_EXPERTS];
+    uint64_t           kbvq_tail_off[2][SC_N_LAYERS][SC_N_EXPERTS];
     uint8_t            in_cache_q2k[SC_N_LAYERS][SC_N_EXPERTS];
     uint8_t            in_cache_soa[SC_N_LAYERS][SC_N_EXPERTS];
     uint8_t            conv_parity[SC_N_LAYERS];
@@ -2660,12 +2663,39 @@ static inline uint32_t shadow_exp_class(const sc_engine_t *eng) {
     return (eng && eng->has_q3s) ? 6U : ((eng && eng->has_kbvq) ? 5U : 4U);
 }
 
-static inline uint32_t shadow_proj_len(const sc_engine_t *eng, const sc_slice_loc_t *loc) {
+static inline uint32_t shadow_proj_len_ec(const sc_slice_loc_t *loc, uint32_t ec) {
     sc_type_traits_t tr = sc_ggml_type_traits(loc->ggml_type);
     if (tr.type_size == 0U) return 0U;
     uint64_t n_elems = ((uint64_t)loc->logical_len / (uint64_t)tr.type_size) * (uint64_t)tr.block_size;
-    uint64_t blk_sz  = (eng && eng->has_q3s) ? 112ULL : ((eng && eng->has_kbvq) ? 80ULL : 84ULL);
+    uint64_t blk_sz  = (ec == 6U) ? 112ULL : ((ec == 5U) ? 80ULL : 84ULL);
     return (uint32_t)((n_elems / 256ULL) * blk_sz);
+}
+
+static inline uint32_t shadow_proj_len(const sc_engine_t *eng, const sc_slice_loc_t *loc) {
+    return shadow_proj_len_ec(loc, shadow_exp_class(eng));
+}
+
+static inline uint8_t pick_miss_shadow(
+    const sc_engine_t *eng,
+    uint32_t           il,
+    uint32_t           cl,
+    uint32_t           eid,
+    float              max_rw
+) {
+    if (!eng->has_hobbit || il >= eng->n_trunk || eid >= SC_N_EXPERTS) return 0U;
+    uint32_t par = eid & 1U;
+    bool force_b = eng->pool_b_q3s && (sc_cache_pool_for_layer(cl) == SC_POOL_B);
+    if (force_b) return (eng->hobbit_off[par][il][eid] != UINT64_MAX) ? 1U : 0U;
+    if (eng->has_kbvq_tail) {
+        if (eng->cfg.hobbit_full_thresh > 0.0f && max_rw < eng->cfg.hobbit_full_thresh &&
+            eng->kbvq_tail_off[par][il][eid] != UINT64_MAX) {
+            return 2U;
+        }
+        return (eng->hobbit_off[par][il][eid] != UINT64_MAX) ? 1U : 0U;
+    }
+    if (eng->hobbit_off[par][il][eid] == UINT64_MAX) return 0U;
+    if (eng->cfg.hobbit_full_thresh > 0.0f && max_rw >= eng->cfg.hobbit_full_thresh) return 0U;
+    return 1U;
 }
 
 static inline int eng_submit_expert_io(
@@ -2676,8 +2706,26 @@ static inline int eng_submit_expert_io(
     uint32_t        data_off[SC_EXP_N_PROJS],
     uint32_t        slot_idx,
     uint64_t        user_tag,
-    bool            use_q2k
+    uint8_t         use_q2k
 ) {
+    if (use_q2k == 2U && eng->has_kbvq_tail && layer < SC_N_LAYERS && eid < SC_N_EXPERTS) {
+        uint32_t parity = eid & 1U;
+        uint64_t foff   = eng->kbvq_tail_off[parity][layer][eid];
+        if (foff != UINT64_MAX) {
+            uint32_t qg = shadow_proj_len_ec(&loc[SC_EXP_GATE], 5U);
+            uint32_t qu = shadow_proj_len_ec(&loc[SC_EXP_UP], 5U);
+            uint32_t qd = shadow_proj_len_ec(&loc[SC_EXP_DOWN], 5U);
+            loc[SC_EXP_GATE].logical_len = qg;
+            loc[SC_EXP_UP].logical_len   = qu;
+            loc[SC_EXP_DOWN].logical_len = qd;
+            data_off[SC_EXP_GATE] = 0U;
+            data_off[SC_EXP_UP]   = qg;
+            data_off[SC_EXP_DOWN] = qg + qu;
+            return sc_io_submit_expert_contig(
+                eng->io, eng->kbvq_tail_shard_base + parity, foff, qg + qu + qd,
+                staging_slot_ptr(eng, slot_idx), slot_idx, user_tag);
+        }
+    }
     if (use_q2k && eng->has_hobbit && layer < SC_N_LAYERS && eid < SC_N_EXPERTS) {
         uint32_t parity = eid & 1U;
         uint64_t foff   = eng->hobbit_off[parity][layer][eid];
@@ -3225,11 +3273,24 @@ static uint32_t submit_next_layer_prefetches(
         for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
             pf->loc[p] = eng->gguf->expert_loc[next_il][pe][p];
         }
-        bool use_q2k = eng->has_hobbit && (next_il < eng->n_trunk) &&
-                       (eng->hobbit_off[pe & 1U][next_il][pe] != UINT64_MAX);
-        bool force_b = use_q2k && eng->pool_b_q3s && (sc_cache_pool_for_layer(next_cl) == SC_POOL_B);
-        if (use_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) {
-            if (!has_lookahead || cand_w[i] >= eng->cfg.hobbit_full_thresh * 0.70f) use_q2k = false;
+        uint8_t use_q2k = 0U;
+        if (eng->has_hobbit && (next_il < eng->n_trunk)) {
+            if (eng->has_kbvq_tail) {
+                bool force_b = eng->pool_b_q3s && (sc_cache_pool_for_layer(next_cl) == SC_POOL_B);
+                if (!force_b && has_lookahead && eng->cfg.hobbit_full_thresh > 0.0f &&
+                    cand_w[i] < eng->cfg.hobbit_full_thresh * 0.70f &&
+                    eng->kbvq_tail_off[pe & 1U][next_il][pe] != UINT64_MAX) {
+                    use_q2k = 2U;
+                } else if (eng->hobbit_off[pe & 1U][next_il][pe] != UINT64_MAX) {
+                    use_q2k = 1U;
+                }
+            } else {
+                use_q2k = (eng->hobbit_off[pe & 1U][next_il][pe] != UINT64_MAX) ? 1U : 0U;
+                bool force_b = use_q2k && eng->pool_b_q3s && (sc_cache_pool_for_layer(next_cl) == SC_POOL_B);
+                if (use_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) {
+                    if (!has_lookahead || cand_w[i] >= eng->cfg.hobbit_full_thresh * 0.70f) use_q2k = 0U;
+                }
+            }
         }
         pf->is_q2k = use_q2k;
         uint32_t orig_len = pf->loc[0].logical_len + pf->loc[1].logical_len + pf->loc[2].logical_len;
@@ -4898,9 +4959,10 @@ static bool grow_kv_one_chunk(sc_engine_t *eng) {
                 }
             }
             if (eng->gpu_exp_bda_ptr && xf->layer < SC_N_LAYERS) {
-                uint64_t qf = eng->in_cache_q2k[xf->layer][xf->expert_id] ? 1ULL : 0ULL;
+                uint8_t qv = eng->in_cache_q2k[xf->layer][xf->expert_id];
+                uint64_t qf = (qv == 1U) ? 1ULL : 0ULL;
                 uint64_t sf = eng->in_cache_soa[xf->layer][xf->expert_id] ? 2ULL : 0ULL;
-                uint64_t val = (xf->dst.tier == SC_TIER_1A || xf->dst.tier == SC_TIER_1B)
+                uint64_t val = (qv != 2U && (xf->dst.tier == SC_TIER_1A || xf->dst.tier == SC_TIER_1B))
                              ? (xf->dst.gpu_bda | qf | sf) : 0ULL;
                 eng->gpu_exp_bda_ptr[(uint32_t)xf->layer * SC_N_EXPERTS + xf->expert_id] = val;
             }
@@ -5050,7 +5112,7 @@ static void sync_gpu_exp_bda_plan(
     const sc_cache_plan_t *pl,
     uint32_t               cl,
     uint32_t               eid,
-    bool                   is_q2k
+    uint8_t                is_q2k
 ) {
     if (!eng->gpu_exp_bda_ptr || !pl) return;
     if (pl->evicted_any && pl->evicted_layer < SC_N_LAYERS) {
@@ -5059,15 +5121,17 @@ static void sync_gpu_exp_bda_plan(
     for (uint32_t j = 0U; j < pl->n_xfers; ++j) {
         const sc_cache_xfer_t *xf = &pl->xfers[j];
         if (xf->layer >= SC_N_LAYERS) continue;
-        uint64_t qf = 0ULL, sf = 0ULL;
+        uint8_t qv = 0U;
+        uint64_t sf = 0ULL;
         if (xf->kind == SC_XFER_LOAD_NVME && xf->layer == (uint8_t)cl && xf->expert_id == (uint8_t)eid) {
-            qf = is_q2k ? 1ULL : 0ULL;
+            qv = is_q2k;
             sf = 0ULL; /* set explicitly only after actual repack */
         } else {
-            qf = eng->in_cache_q2k[xf->layer][xf->expert_id] ? 1ULL : 0ULL;
+            qv = eng->in_cache_q2k[xf->layer][xf->expert_id];
             sf = eng->in_cache_soa[xf->layer][xf->expert_id] ? 2ULL : 0ULL;
         }
-        uint64_t val = (xf->dst.tier == SC_TIER_1A || xf->dst.tier == SC_TIER_1B)
+        uint64_t qf = (qv == 1U) ? 1ULL : 0ULL;
+        uint64_t val = (qv != 2U && (xf->dst.tier == SC_TIER_1A || xf->dst.tier == SC_TIER_1B))
                      ? (xf->dst.gpu_bda | qf | sf) : 0ULL;
         eng->gpu_exp_bda_ptr[(uint32_t)xf->layer * SC_N_EXPERTS + xf->expert_id] = val;
     }
@@ -5474,9 +5538,11 @@ static bool load_scpack_stripes(
                 out_off[p][il][eid] = off;
                 if (off != UINT64_MAX) {
                     uint32_t want = 0U;
+                    uint32_t want_ec = (detected_ver == SC_SCPACK_VERSION_Q3S) ? 6U
+                                     : ((detected_ver == SC_SCPACK_VERSION_KBVQ) ? 5U : 4U);
                     for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
                         const sc_slice_loc_t *loc = &eng->gguf->expert_loc[il][eid][pr];
-                        want += is_shadow ? shadow_proj_len(eng, loc) : loc->logical_len;
+                        want += is_shadow ? shadow_proj_len_ec(loc, want_ec) : loc->logical_len;
                     }
                     if ((off & (SC_SECTOR_SIZE - 1ULL)) != 0ULL || shdr->total_len[il][eid] != want) {
                         free(shdr);
@@ -5942,6 +6008,30 @@ int sc_engine_create(
         all_paths[n_io_shards++] = cfg->hobbit_odd_path;
         eng->has_hobbit          = true;
     }
+    if ((cfg->kbvq_tail_even_path != NULL) != (cfg->kbvq_tail_odd_path != NULL)) {
+        set_err(err_buf, err_cap, "both even and odd --kbvq-tail paths are required");
+        sc_engine_destroy(eng);
+        return -12;
+    }
+    if (cfg->kbvq_tail_even_path && cfg->kbvq_tail_odd_path) {
+        if (!eng->has_q3s) {
+            set_err(err_buf, err_cap, "--kbvq-tail requires --q3s");
+            sc_engine_destroy(eng);
+            return -12;
+        }
+        eng->has_kbvq = false;
+        if (!load_scpack_stripes(eng, cfg->kbvq_tail_even_path, cfg->kbvq_tail_odd_path,
+                                 SC_SCPACK_VERSION_KBVQ, true, eng->kbvq_tail_off, err_buf, err_cap) ||
+            !eng->has_kbvq) {
+            set_err(err_buf, err_cap, "--kbvq-tail requires valid KBVQ .scpack stripes");
+            sc_engine_destroy(eng);
+            return -12;
+        }
+        eng->kbvq_tail_shard_base = n_io_shards;
+        all_paths[n_io_shards++]  = cfg->kbvq_tail_even_path;
+        all_paths[n_io_shards++]  = cfg->kbvq_tail_odd_path;
+        eng->has_kbvq_tail        = true;
+    }
     if (sc_io_open_shards(&eng->io, all_paths, n_io_shards, &iopts, err_buf, err_cap) != SC_IO_OK) {
         sc_engine_destroy(eng);
         return -12;
@@ -5950,8 +6040,8 @@ int sc_engine_create(
         fprintf(stderr, "[scoria] dual-NVMe expert striping ON (1-SQE contiguous even/odd)\n");
     }
     if (eng->has_hobbit) {
-        const char *mode_s = eng->has_q3s ? "Q3_S" : (eng->has_kbvq ? "KBVQ-MoE" : "HOBBIT Q2_K");
-        const char *bpw_s  = eng->has_q3s ? "3.50-bpw 3b" : (eng->has_kbvq ? "2.50-bpw 9b VQ" : "2-bit Q2_K");
+        const char *mode_s = eng->has_kbvq_tail ? "Q3_S+KBVQ-tail" : (eng->has_q3s ? "Q3_S" : (eng->has_kbvq ? "KBVQ-MoE" : "HOBBIT Q2_K"));
+        const char *bpw_s  = eng->has_kbvq_tail ? "3.50/2.50-bpw" : (eng->has_q3s ? "3.50-bpw 3b" : (eng->has_kbvq ? "2.50-bpw 9b VQ" : "2-bit Q2_K"));
         fprintf(stderr, "[scoria] %s miss offload ON (full_thresh=%.2f, %s shadow stripes%s)\n",
                 mode_s, eng->cfg.hobbit_full_thresh, bpw_s,
                 (eng->cfg.pool_b_q3s && eng->has_q3s) ? ", pool_b=Q3_S" : "");
@@ -6145,7 +6235,7 @@ typedef struct {
     bool            is_hit_t2;    /* Tier-2 memcpy'd to staging */
     bool            is_miss_io;   /* IoRing in-flight */
     bool            io_done;
-    bool            is_q2k;       /* P4-5b HOBBIT 2-bit Q2_K */
+    uint8_t         is_q2k;       /* 0=full, 1=primary shadow, 2=kbvq_tail */
     uint32_t        st_slot;
     uint64_t        io_tag;
     sc_cache_slot_t cslot;
@@ -6230,20 +6320,23 @@ static void cmd_dispatch_expert_batch(
     uint32_t gx1  = (H + rpw1 - 1U) / rpw1;
 
     /* Populate batched ExpDesc table in a rotating 8-slot ring inside bar_ctrl (zero same-offset reuse!).
-     * Order normal experts first [0..n_norm), then HOBBIT Q2_K [n_norm..n_list) so Pass 2 quant runs once. */
+     * Order normal experts [0..n_norm), primary shadow [n_norm..n_norm+n_q2k), kbvq_tail [..n_list). */
     uint32_t norm_list[SC_MAX_ACTIVE_EXPS], n_norm = 0U;
     uint32_t q2k_list[SC_MAX_ACTIVE_EXPS],  n_q2k  = 0U;
+    uint32_t kbvq_list[SC_MAX_ACTIVE_EXPS], n_kbvq = 0U;
     for (uint32_t i = 0U; i < n_list; ++i) {
         uint32_t u = u_list[i];
-        if (act[u].is_q2k) q2k_list[n_q2k++]   = u;
-        else               norm_list[n_norm++] = u;
+        if (act[u].is_q2k == 2U)      kbvq_list[n_kbvq++] = u;
+        else if (act[u].is_q2k != 0U) q2k_list[n_q2k++]   = u;
+        else                          norm_list[n_norm++] = u;
     }
 
     const uint64_t desc_off = 4608ULL + (uint64_t)(eng->comp_cur & 7U) * 4096ULL;
     sc_moe_desc_t *descs = (sc_moe_desc_t *)(eng->bar_ctrl_ptr + desc_off);
     const VkDeviceAddress desc_bda = eng->bar_ctrl_bda + desc_off;
     for (uint32_t i = 0; i < n_list; ++i) {
-        uint32_t u = (i < n_norm) ? norm_list[i] : q2k_list[i - n_norm];
+        uint32_t u = (i < n_norm) ? norm_list[i]
+                   : ((i < n_norm + n_q2k) ? q2k_list[i - n_norm] : kbvq_list[i - n_norm - n_q2k]);
         const sc_active_exp_t *a = &act[u];
         VkDeviceAddress g_b, u_b, d_b;
         if (a->is_hit_gpu) {
@@ -6320,12 +6413,25 @@ static void cmd_dispatch_expert_batch(
         uint32_t qrpw0 = 64U / qsg0;
         pc_moe_swiglu_t pc0 = {
             .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
-            .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
+            .up_bda = (shadow_ec == 5U) ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
             .x_q8_bda = 0ULL, .out_bda = 0ULL,
             .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
             .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
         };
         sc_vk_cmd_dispatch(cmd, pq0, &pc0, (F + qrpw0 - 1U) / qrpw0, n_q2k, 1U);
+    }
+    if (n_kbvq > 0U) {
+        const sc_vk_pipeline_t *pk0 = &eng->p_moe_swiglu[5U][0][ms];
+        uint32_t ksg0  = pk0->subgroup_size ? pk0->subgroup_size : 32U;
+        uint32_t krpw0 = 64U / ksg0;
+        pc_moe_swiglu_t pc0 = {
+            .gate_bda = desc_bda + (uint64_t)(n_norm + n_q2k) * sizeof(sc_moe_desc_t),
+            .up_bda = eng->kbvq_cb_bda, .down_bda = 0ULL,
+            .x_q8_bda = 0ULL, .out_bda = 0ULL,
+            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
+        };
+        sc_vk_cmd_dispatch(cmd, pk0, &pc0, (F + krpw0 - 1U) / krpw0, n_kbvq, 1U);
     }
     if (!do_shexp && n_list == 0U) return;
     sc_vk_cmd_barrier_compute(cmd);
@@ -6385,12 +6491,25 @@ static void cmd_dispatch_expert_batch(
         uint32_t qrpw1 = ((F >> 5U) <= 16U && qsg1 == 32U) ? (128U / qsg1) : (64U / qsg1);
         pc_moe_swiglu_t pc1 = {
             .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
-            .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
+            .up_bda = (shadow_ec == 5U) ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
             .x_q8_bda = 0ULL, .out_bda = 0ULL,
             .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
             .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
         };
         sc_vk_cmd_dispatch(cmd, pq1, &pc1, (H + qrpw1 - 1U) / qrpw1, n_q2k, 1U);
+    }
+    if (n_kbvq > 0U) {
+        const sc_vk_pipeline_t *pk1 = &eng->p_moe_swiglu[5U][1][ms];
+        uint32_t ksg1  = pk1->subgroup_size ? pk1->subgroup_size : 32U;
+        uint32_t krpw1 = ((F >> 5U) <= 16U && ksg1 == 32U) ? (128U / ksg1) : (64U / ksg1);
+        pc_moe_swiglu_t pc1 = {
+            .gate_bda = desc_bda + (uint64_t)(n_norm + n_q2k) * sizeof(sc_moe_desc_t),
+            .up_bda = eng->kbvq_cb_bda, .down_bda = 0ULL,
+            .x_q8_bda = 0ULL, .out_bda = 0ULL,
+            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
+        };
+        sc_vk_cmd_dispatch(cmd, pk1, &pc1, (H + krpw1 - 1U) / krpw1, n_kbvq, 1U);
     }
 }
 
@@ -6862,7 +6981,7 @@ static void append_miss_promo(
             eng->in_cache_soa[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
         }
         eng->in_cache[cl][a->eid]     = 1U;
-        eng->in_cache_q2k[cl][a->eid] = a->is_q2k ? 1U : 0U;
+        eng->in_cache_q2k[cl][a->eid] = a->is_q2k;
         eng->in_cache_soa[cl][a->eid] = 0U;
         sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
         pr->st_slot             = a->st_slot;
@@ -7677,8 +7796,10 @@ static int run_gpu_layer(
             if (is_mtp_q4k) {
                 for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = 589824U;
             } else if (eng->in_cache_q2k[cl][a->eid] != 0U) {
-                a->is_q2k = true;
-                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = shadow_proj_len(eng, &a->loc[p]);
+                uint8_t qv = eng->in_cache_q2k[cl][a->eid];
+                uint32_t qec = (qv == 2U) ? 5U : shadow_exp_class(eng);
+                a->is_q2k = qv;
+                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = shadow_proj_len_ec(&a->loc[p], qec);
             }
             sc_cache_pin(eng->cache, cl, a->eid);
             a->is_hit_gpu = true;
@@ -7696,7 +7817,7 @@ static int run_gpu_layer(
                 if (pf->is_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) {
                     float max_rw = 0.0f;
                     for (uint32_t m = 0U; m < M; ++m) if (a->rw[m] > max_rw) max_rw = a->rw[m];
-                    if (max_rw >= eng->cfg.hobbit_full_thresh) continue;
+                    if (max_rw >= eng->cfg.hobbit_full_thresh && (!eng->has_kbvq_tail || pf->is_q2k == 2U)) continue;
                 }
                 a->is_miss_io = true;
                 a->io_done    = pf->completed;
@@ -7723,8 +7844,10 @@ static int run_gpu_layer(
             if (is_mtp_q4k) {
                 for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = 589824U;
             } else if (eng->in_cache_q2k[cl][a->eid] != 0U) {
-                a->is_q2k = true;
-                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = shadow_proj_len(eng, &a->loc[p]);
+                uint8_t qv = eng->in_cache_q2k[cl][a->eid];
+                uint32_t qec = (qv == 2U) ? 5U : shadow_exp_class(eng);
+                a->is_q2k = qv;
+                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) a->loc[p].logical_len = shadow_proj_len_ec(&a->loc[p], qec);
             }
             if (a->cslot.tier == SC_TIER_1A || a->cslot.tier == SC_TIER_1B) {
                 sc_cache_pin(eng->cache, cl, a->eid);
@@ -7760,16 +7883,11 @@ static int run_gpu_layer(
         st_used[s] = true;
         a->st_slot = s;
         a->io_tag  = ++eng->io_tag_seq;
-        bool use_q2k = eng->has_hobbit && (il < eng->n_trunk) &&
-                       (eng->hobbit_off[a->eid & 1U][il][a->eid] != UINT64_MAX);
-        bool force_b = use_q2k && eng->pool_b_q3s && (sc_cache_pool_for_layer(cl) == SC_POOL_B);
-        if (use_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) {
-            float max_rw = 0.0f;
-            for (uint32_t m = 0U; m < M; ++m) {
-                if (a->rw[m] > max_rw) max_rw = a->rw[m];
-            }
-            if (max_rw >= eng->cfg.hobbit_full_thresh) use_q2k = false;
+        float max_rw = 0.0f;
+        for (uint32_t m = 0U; m < M; ++m) {
+            if (a->rw[m] > max_rw) max_rw = a->rw[m];
         }
+        uint8_t use_q2k = pick_miss_shadow(eng, il, cl, a->eid, max_rw);
         a->is_q2k = use_q2k;
         uint32_t orig_len = a->loc[0].logical_len + a->loc[1].logical_len + a->loc[2].logical_len;
         if (eng_submit_expert_io(eng, il, a->eid, a->loc, a->data_off, s, a->io_tag, use_q2k) != SC_IO_OK) {
@@ -7840,7 +7958,8 @@ static int run_gpu_layer(
     uint32_t t2_list[SC_MAX_ACTIVE_EXPS],     n_t2     = 0U;
     for (uint32_t u = 0; u < n_act; ++u) {
         const sc_active_exp_t *a = &act[u];
-        if ((!gpu_wave_a_done && a->is_hit_gpu) || (a->is_miss_io && a->io_done)) {
+        const bool kbvq_gpu_hit = (gpu_wave_a_done && a->is_hit_gpu && a->is_q2k == 2U);
+        if ((!gpu_wave_a_done && a->is_hit_gpu) || kbvq_gpu_hit || (a->is_miss_io && a->io_done)) {
             wave_a_list[n_wave_a++] = u;
         } else if (a->is_hit_t2) {
             t2_list[n_t2++] = u;
@@ -8596,7 +8715,7 @@ typedef struct {
     bool            is_hit_gpu;
     bool            is_hit_t2;
     bool            is_miss;
-    bool            is_q2k;
+    uint8_t         is_q2k;       /* 0=full, 1=primary shadow, 2=kbvq_tail */
 } sc_pf_exp_t;
 
 static int cmp_pf_exp_eid_asc(const void *pa, const void *pb) {
@@ -8799,17 +8918,18 @@ static void dispatch_pf_descs_classes(
     uint32_t           exp_class,
     sc_moe_desc_t     *descs_base,
     VkDeviceAddress    descs_bda0,
-    const uint32_t     m4_off[2],
-    const uint32_t     m4_cnt[2],
+    const uint32_t     m4_off[3],
+    const uint32_t     m4_cnt[3],
     sc_pf_gemm_desc_t *gdescs_base,
     VkDeviceAddress    gdescs_bda0,
-    const uint32_t     m16_off[2],
-    const uint32_t     m16_cnt[2]
+    const uint32_t     m16_off[3],
+    const uint32_t     m16_cnt[3]
 ) {
     const uint32_t shadow_ec = shadow_exp_class(eng);
+    const int n_cls = eng->has_kbvq_tail ? 3 : 2;
     bool prev = false;
-    for (int q2p = 0; q2p < 2; ++q2p) {
-        uint32_t cls = (q2p == 1) ? shadow_ec : exp_class;
+    for (int q2p = 0; q2p < n_cls; ++q2p) {
+        uint32_t cls = (q2p == 2) ? 5U : ((q2p == 1) ? shadow_ec : exp_class);
         if (m4_cnt[q2p] > 0U) {
             if (prev) sc_vk_cmd_barrier_compute(cmd);
             cmd_dispatch_pf_descs(eng, cmd, cls, descs_base + m4_off[q2p],
@@ -9497,8 +9617,10 @@ static int forward_prefill_chunk_gpu(
             sc_pf_exp_t *e = &exps[u];
             if (sc_cache_lookup(eng->cache, cl, e->eid, &e->cslot)) {
                 if (eng->in_cache_q2k[cl][e->eid] != 0U) {
-                    e->is_q2k = true;
-                    for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) e->loc[p].logical_len = shadow_proj_len(eng, &e->loc[p]);
+                    uint8_t qv = eng->in_cache_q2k[cl][e->eid];
+                    uint32_t qec = (qv == 2U) ? 5U : shadow_exp_class(eng);
+                    e->is_q2k = qv;
+                    for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) e->loc[p].logical_len = shadow_proj_len_ec(&e->loc[p], qec);
                 }
                 if (e->cslot.tier == SC_TIER_1A || e->cslot.tier == SC_TIER_1B) {
                     sc_cache_pin(eng->cache, cl, e->eid);
@@ -9526,11 +9648,20 @@ static int forward_prefill_chunk_gpu(
                         }
                     }
                     if (!keep_full) {
-                        e->is_q2k = true;
+                        uint8_t mode = 1U;
+                        if (eng->has_kbvq_tail && !force_b &&
+                            eng->kbvq_tail_off[e->eid & 1U][il][e->eid] != UINT64_MAX) {
+                            float thresh = (P <= 16U) ? eng->cfg.hobbit_full_thresh : eng->cfg.prefill_shadow_thresh;
+                            float max_tw = 0.0f;
+                            for (uint32_t c = 0U; c < e->cnt; ++c) if (e->tok_w[c] > max_tw) max_tw = e->tok_w[c];
+                            if (thresh > 0.0f && max_tw < thresh) mode = 2U;
+                        }
+                        e->is_q2k = mode;
+                        uint32_t ec_len = (mode == 2U) ? 5U : shadow_exp_class(eng);
                         uint32_t orig_len = 0U, q2_tot = 0U;
                         for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
                             orig_len += e->loc[p].logical_len;
-                            q2_tot   += shadow_proj_len(eng, &e->loc[p]);
+                            q2_tot   += shadow_proj_len_ec(&e->loc[p], ec_len);
                         }
                         eng->hobbit_q2k_loads++;
                         if (orig_len > q2_tot) eng->hobbit_saved_bytes += (uint64_t)(orig_len - q2_tot);
@@ -9598,14 +9729,15 @@ static int forward_prefill_chunk_gpu(
 
         /* Wave A: GPU hits (T1A/T1B) + exact-Q8 shexp (if needed) IN PARALLEL with Bank 0 NVMe! */
         double t_mgpu = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-        uint32_t wa_off[2]  = {0}, wa_cnt[2]  = {0};
-        uint32_t gwa_off[2] = {0}, gwa_cnt[2] = {0};
-        for (int q2p = 0; q2p < (eng->has_hobbit ? 2 : 1); ++q2p) {
+        uint32_t wa_off[3]  = {0}, wa_cnt[3]  = {0};
+        uint32_t gwa_off[3] = {0}, gwa_cnt[3] = {0};
+        const int pf_q2_cls = eng->has_kbvq_tail ? 3 : (eng->has_hobbit ? 2 : 1);
+        for (int q2p = 0; q2p < pf_q2_cls; ++q2p) {
             wa_off[q2p]  = desc_used;
             gwa_off[q2p] = gdesc_used;
             for (uint32_t i = 0U; i < n_hit_gpu; ++i) {
                 const sc_pf_exp_t *e = &exps[hit_gpu_u[i]];
-                if ((e->is_q2k ? 1 : 0) != q2p) continue;
+                if ((int)e->is_q2k != q2p) continue;
                 VkDeviceAddress g_b = e->cslot.gpu_bda;
                 VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
                 VkDeviceAddress d_b = u_b + e->loc[SC_EXP_UP].logical_len;
@@ -9618,7 +9750,7 @@ static int forward_prefill_chunk_gpu(
         uint64_t wave_a_val  = 0ULL;
         uint64_t t2_last_val = 0ULL;
         uint64_t comp_tail   = 0ULL;
-        if (wa_cnt[0] > 0U || gwa_cnt[0] > 0U || wa_cnt[1] > 0U || gwa_cnt[1] > 0U || shexp_fused) {
+        if (wa_cnt[0] > 0U || gwa_cnt[0] > 0U || wa_cnt[1] > 0U || gwa_cnt[1] > 0U || wa_cnt[2] > 0U || gwa_cnt[2] > 0U || shexp_fused) {
             cmd = comp_begin(eng);
             if (shexp_fused) {
                 const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (hp->moe_ff_dim > 512U ? hp->moe_ff_dim : 512U) * 4ULL;
@@ -9716,14 +9848,14 @@ static int forward_prefill_chunk_gpu(
                                              e->cslot.host_ptr, t2_cb_arr[off + k]);
                     }
                 }
-                uint32_t t2_off[2]  = {0}, t2_cnt[2]  = {0};
-                uint32_t gt2_off[2] = {0}, gt2_cnt[2] = {0};
-                for (int q2p = 0; q2p < (eng->has_hobbit ? 2 : 1); ++q2p) {
+                uint32_t t2_off[3]  = {0}, t2_cnt[3]  = {0};
+                uint32_t gt2_off[3] = {0}, gt2_cnt[3] = {0};
+                for (int q2p = 0; q2p < pf_q2_cls; ++q2p) {
                     t2_off[q2p]  = desc_used;
                     gt2_off[q2p] = gdesc_used;
                     for (uint32_t k = 0U; k < batch_cnt; ++k) {
                         const sc_pf_exp_t *e = &exps[hit_t2_u[off + k]];
-                        if ((e->is_q2k ? 1 : 0) != q2p) continue;
+                        if ((int)e->is_q2k != q2p) continue;
                         VkDeviceAddress g_b = staging_slot_bda(eng, t2_slot_of[k]) + t2_off_of[k];
                         VkDeviceAddress u_b = g_b + e->loc[SC_EXP_GATE].logical_len;
                         VkDeviceAddress d_b = u_b + e->loc[SC_EXP_UP].logical_len;
@@ -9801,14 +9933,14 @@ static int forward_prefill_chunk_gpu(
             if (eng->cfg.enable_profile) eng->prof_wave_b_gpu_ms += now_ms(eng) - t_wbw;
 
             double g_t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-            uint32_t wb_off[2]  = {0}, wb_cnt[2]  = {0};
-            uint32_t gwb_off[2] = {0}, gwb_cnt[2] = {0};
-            for (int q2p = 0; q2p < (eng->has_hobbit ? 2 : 1); ++q2p) {
+            uint32_t wb_off[3]  = {0}, wb_cnt[3]  = {0};
+            uint32_t gwb_off[3] = {0}, gwb_cnt[3] = {0};
+            for (int q2p = 0; q2p < pf_q2_cls; ++q2p) {
                 wb_off[q2p]  = desc_used;
                 gwb_off[q2p] = gdesc_used;
                 for (uint32_t k = 0U; k < cnt; ++k) {
                     const sc_pf_exp_t *e = &exps[eid_to_u[miss_eids[bank_start[cur_b] + k]]];
-                    if ((e->is_q2k ? 1 : 0) != q2p) continue;
+                    if ((int)e->is_q2k != q2p) continue;
                     VkDeviceAddress sb = staging_slot_bda(eng, base + k);
                     build_pf_exp_descs_split(eng, e,
                                              sb + e->data_off[SC_EXP_GATE],
@@ -9842,7 +9974,7 @@ static int forward_prefill_chunk_gpu(
                         eng->in_cache_soa[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
                     }
                     eng->in_cache[cl][e->eid]     = 1U;
-                    eng->in_cache_q2k[cl][e->eid] = e->is_q2k ? 1U : 0U;
+                    eng->in_cache_q2k[cl][e->eid] = e->is_q2k;
                     eng->in_cache_soa[cl][e->eid] = 0U;
                     sync_gpu_exp_bda_plan(eng, &pr->plan, cl, e->eid, e->is_q2k);
                     pr->st_slot       = base + k;
