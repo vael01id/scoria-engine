@@ -6,7 +6,7 @@ Designed and benchmarked on an **AMD Radeon 680M** (`12 CU RDNA2`, `13.7 GB` usa
 
 > **Note on Model Weights:** This repository contains **engine source code only**. No `.gguf` weights, `.scpack` files, or `.reap` calibration blobs are bundled. You must download compatible 2-shard `Qwen4-35B-A3B` GGUF weights separately from HuggingFace.
 
-![Scoria Engine Benchmark](docs/benchmark.png)
+![Scoria Engine Phase 8 Benchmark](docs/benchmark_p8.png)
 
 ---
 
@@ -14,31 +14,53 @@ Designed and benchmarked on an **AMD Radeon 680M** (`12 CU RDNA2`, `13.7 GB` usa
 
 Tested with `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`AD-IQ4_XS`, 2 shards, `35.43 GB` on disk) on Dual NVMe (`C:` + `D:` even/odd striping), Windows 11:
 
-### Throughput & Memory Efficiency
+### Throughput & Latency (`Phase 8`)
 
-| Engine Profile | Decode Speed | Prefill Speed | NVMe Cold Miss | Peak Total RAM | Vulkan Validation |
+| Engine Profile | Decode Speed | Prefill Speed | Multi-Turn TTFT (2,587 tok) | Peak Total RAM | Vulkan Validation |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Scoria Base** (`256-expert Q8_0`, lossless) | `10.97 tok/s` | `45.35 tok/s` | `15.3%` (`72.43 MB/tok`) | `8.55 GB` | `vk_val=0/0` |
-| **Phase 5 Fast · 640-Chat** (`REAP-160 + HOBBIT Q2_K + ACE 0.55`) | `25.18 tok/s` (`2.30×`) | `74.53 tok/s` (`1.64×`) | `5.0%` (`17.45 MB/tok`) | `8.46 GB` | `vk_val=0/0` |
-| **Phase 5 Fast · 2048-Eval** (`REAP-160 + HOBBIT Q2_K + ACE 0.55`) | `26.29 tok/s` (`2.40×`) | `81.02 tok/s` (`1.79×`) | **`4.7%`** (**`17.06 MB/tok`**, `4.25×` less SSD I/O) | **`8.46 GB`** | `vk_val=0/0` |
-| **Phase 6 Locked · 2048-Eval** (`REAP-160 + KBVQ-MoE 2.5-bpw + ACE 0.35`, `N=100`) | **`26.6 tok/s`** (**`2.43×`**) | **`125.05`** (`PF512`) / **`118.69`** (`PF2433+`) `tok/s` warm | `23.1 MB/tok` | `8.87 GB` | `vk_val=0/0` |
+| **Unoptimized Base** (`256-expert Q8_0`, Q8 KV) | `10.97 tok/s` | `45.35 tok/s` | — | `8.55 GB` | `vk_val=0/0` |
+| **Phase 5 Fast · 2048-Eval** (`REAP-160 + HOBBIT Q2_K + ACE 0.55`) | `26.29 tok/s` (`2.40×`) | `81.02 tok/s` (`1.79×`) | — | `8.46 GB` | `vk_val=0/0` |
+| **Scoria REAP-160** (`Pruned + KBVQ 2.5-bpw + ACE 0.35`) | **`26.65 tok/s`** (**`2.43×`**) | `124.4` (`512`) / `114.0` (`2.4k`) `tok/s` | — | `8.87 GB` | `vk_val=0/0` |
+| **Scoria Full 256-Expert** (`Lossless + Q3_S Pool B`, default) | **`19.46 tok/s`** (**`1.77×`**) | **`131.2`** (`512`) / **`142.8`** (`2.4k`) `tok/s` | **`292 ms`** (**`62×`** vs `18.14 s` cold) | `8.87 GB` | `vk_val=0/0` |
 
-### Reasoning Accuracy & Honest Lossy Trade-off Disclosure
+### Core Reasoning Accuracy (`N=100` Apples-to-Apples)
 
-Comparing HuggingFace's published `AD-IQ4_XS` (`v1.8`, `llama.cpp` on 2× A100, `max=2048`, `temp=0.7`, `n=300`) against our local `Phase 5` (`n=30*`) and stratified `Phase 6 Locked` (`N=100`: `34` MMLU-Pro across 14 categories, `33` MATH-500 L1–L5, `33` BBH) runs:
-
-| Configuration | MMLU-Pro | MATH-500 | BBH | Overall |
+| Configuration | MMLU-Pro (`n=34`) | MATH-500 (`n=33`) | BBH (`n=33`) | Overall (`N=100`) |
 | :--- | :---: | :---: | :---: | :---: |
-| **HF Published `AD-IQ4_XS` (`v1.8`, `n=300`)** | `73.6%` (`103/140`) | `94.0%` (`94/100`) | `98.3%` (`59/60`) | `85.3%` (`256/300`) |
-| **Phase 5 Fast · `2048-Eval` (`n=30*`)** | `80.0%` (`8/10`) | `90.0%` (`9/10`) | `100.0%` (`10/10`) | `90.0%` (`27/30*`) |
-| **Phase 5 Fast · `640-Chat` (`n=30`)** | `50.0%` (`5/10`) | `90.0%` (`9/10`) | `80.0%` (`8/10`) | `73.3%` (`22/30`) |
-| **Phase 6 Locked · `2048-Eval` (`N=100`)** | `67.7%` | **`93.9%`** | **`100.0%`** | **`87.0%`** (`95% CI [79.0%, 92.2%]`) |
+| **HF Reference `AD-IQ4_XS` (`n=300`)** | `73.6%` (`103/140`) | **`94.0%`** (`94/100`) | `98.3%` (`59/60`) | `85.3%` (`256/300`) |
+| **Scoria Fast (`REAP-160`, `n=30*`)** | `80.0%` | `90.0%` | `100.0%` | `90.0%*` |
+| **Scoria `REAP-160` (`Pruned`, `N=100`)** | `67.7%` | `93.9%` | `100.0%` | `87.0%` |
+| **Scoria `Full 256-Expert` (`Lossless`, `N=100`)** | **`85.3%`** (`+17.6%`) | `90.9%` | **`100.0%`** | **`92.0%`** (`+5.0%`) |
 
-*\*Methodology & caveats:*
-- **`Phase 6 Locked` (`N=100`):** Stratified panel (`34` MMLU-Pro, `33` MATH-500 L1–L5, `33` BBH); `4` truncated at `-n 2560` (`3` misses, `1` passed). Overall 95% Wilson CI `[79.0%, 92.2%]`.
-- **`640-Chat` drop (`73.3%`):** Caused primarily by `--think-budget 640`, which forced early `</think>` closure on all `10/10` MMLU-Pro prompts. Raising generation room to `--think-budget 1536 -n 2048` recovered MMLU-Pro to `80.0%` and BBH to `100%`.
-- **`2048-Eval` (`n=30*`):** Re-ran all `10` MMLU-Pro items plus the `3` non-MMLU misses at `max=2048` (`10/13 = 76.9%`), combined with `17/17` MATH-500/BBH items that already passed under the stricter `640` budget.
-- **Paired Base vs. Fast Audit (`6` matched prompts):** Running Scoria Base (`256-expert Q8_0`) on `3` suite controls plus all `3` `2048-Eval` failures yielded `5/6` (Base) vs. `3/6` (Fast): all `3` controls matched, `1` MMLU-Pro error (`#2`) failed identically on Base, and **`2/30` multi-step quantitative items** drifted under `REAP-160 + HOBBIT Q2_K + ACE 0.55`. Default launchers now ship the **Phase 7/8 Near-Lossless (`Base 256 + Q3_S 3.50-bpw`)** stack for higher fidelity while keeping `--fast` opt-in.
+### Extended Domain Suite (`N=56`, Full 256 vs. REAP-160)
+
+| Benchmark | `REAP-160` (Pruned) | `Full 256-Expert` (Lossless) |
+| :--- | :---: | :---: |
+| **Coding Python (`n=15`)** | `12/15` (`80.0%`) | **`14/15` (`93.3%`)** |
+| **ID-Bench (`n=15`)** | `15/15` (`100%`) | **`15/15` (`100%`)** |
+| **Science-MH (`n=10`)** | `8/10` (`80.0%`) | **`10/10` (`100%`)** |
+| **JSON-IFEval (`n=10`)** | `10/10` (`100%`) | **`10/10` (`100%`)** |
+| **NIAH 8k–24k (`n=6`)** | `6/6` (`100%`) | **`6/6` (`100%`)** |
+| **Extended Total (`N=56`)** | `51/56` (`91.1%`) | **`55/56` (`98.2%`, `+7.1%`)** |
+| **Combined Total (`N=156`)** | `138/156` (`88.5%`) | **`147/156` (`94.2%`, `+5.8%`)** |
+
+*Efficiency (`N=150`, Full vs. `REAP-160`):* emitted `91,470` vs `124,160` tokens (`-26.3%`), engine time `84.7` vs `84.6` min (`+9` more correct), truncated `3` vs `8`, think-capped `10` vs `25`. Config: `temp=0.6`, `top_k=20`, `top_p=0.95`, `seed=42`, `think_budget=2048`, `max_tok=2560`. Disk prefix cache: `99.85 MiB` (`0` extra resident RAM), bit-exact.
+
+### Pruning Distortion: Full 256-Expert vs. REAP-160 (`PPL` & Exact FP32 `KL-Div`)
+
+Teacher-forced full-vocab (`248,320` tokens) Perplexity & exact FP32 KL-Divergence across `2,048` tokens/domain (`0` sampling noise). Self-check (Full vs. Full, `128` tok): `KL = 0.000000`, `PPL ratio = 1.0000×`, `Top-1 = 100.00%`.
+
+![Pruning Distortion: Full 256-Expert vs REAP-160](docs/benchmark_tier_s.png)
+
+| Domain (`2,048` tok) | Full 256 PPL | `REAP-160` PPL | Exact `KL (P\|\|Q)` | Top-1 Agree | ΔGT |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **WikiText-2** (EN Test) | **`4.81`** | `7.39` (`1.54× worse`) | `0.698` (`p95 2.92`) | `72.5%` | `-5.8%` |
+| **EN Literary** (Bio/Prose) | **`2.52`** | `5.67` (`2.25× worse`) | `1.099` (`p95 5.34`) | `69.6%` | `-14.0%` |
+| **Indonesian** (Wikipedia ID) | **`11.48`** | `19.46` (`1.69× worse`) | `0.941` (`p95 4.44`) | `64.9%` | `-7.6%` |
+| **Python Code** (CPython Stdlib) | **`2.41`** | `2.82` (`1.17× worse`) | `0.656` (`p95 3.77`) | `81.0%` | `-2.2%` |
+| **Average** | — | **`1.66× worse`** | **`0.85`** (Q4 ref `~0.01–0.05`) | **`72.0%`** | — |
+
+> *Why Full 256-Expert is now the default:* `REAP-160` (`+ ACE 0.35 + KBVQ 2.5-bpw`) produces ~15–25× higher KL distortion than typical 4-bit quantization and drops `-17.6%` on MMLU-Pro and `-14.0%` on literary prose. Default launchers ship **Full 256-Expert + `Q3_S` Pool B (0 pruning)** for `94.2%` combined accuracy at `19.46 tok/s` decode and `142.8 tok/s` prefill, with `--fast` kept opt-in.
 
 ---
 
