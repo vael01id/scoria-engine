@@ -92,6 +92,10 @@ void main() {
     uint blk_u    = lane * 9u;
     float sc      = pc.scale;
 
+    uint m_base = gl_WorkGroupID.y * 32u;
+    uint m_end  = min(m_base + 32u, pc.M);
+    if (m_base >= m_end) return;
+
     if (nb == 64u) {
         uvec4 q0_0 = uvec4(0u), q1_0 = uvec4(0u), q0_1 = uvec4(0u), q1_1 = uvec4(0u);
         float dw0 = 0.0, dw1 = 0.0;
@@ -100,8 +104,8 @@ void main() {
             if (has1) load_q8_blk(pc.w_bda, pc.pad, nb, r1, lane, q0_1, q1_1, dw1);
         }
 
-        for (uint m0 = 0u; m0 < pc.M; m0 += 8u) {
-            uint m_cnt = min(8u, pc.M - m0);
+        for (uint m0 = m_base; m0 < m_end; m0 += 8u) {
+            uint m_cnt = min(8u, m_end - m0);
             uint n_v4  = m_cnt * 144u;
             for (uint i = tid; i < n_v4; i += 256u) {
                 uint tm     = i / 144u;
@@ -161,13 +165,13 @@ void main() {
                     }
                 }
             }
-            if (m0 + 8u < pc.M) barrier();
+            if (m0 + 8u < m_end) barrier();
         }
         return;
     }
 
-    for (uint m0 = 0u; m0 < pc.M; m0 += 8u) {
-        uint m_cnt = min(8u, pc.M - m0);
+    for (uint m0 = m_base; m0 < m_end; m0 += 8u) {
+        uint m_cnt = min(8u, m_end - m0);
         uint n_v4  = m_cnt * 144u;
 
         if (m_cnt == 8u) {
@@ -206,7 +210,7 @@ void main() {
                     Q8_LDS_STEP(6u, a1_0.z, a1_1.z) Q8_LDS_STEP(7u, a1_0.w, a1_1.w)
                     #undef Q8_LDS_STEP
                 }
-                if (b0 + 64u < nb || m0 + 8u < pc.M) barrier();
+                if (b0 + 64u < nb || m0 + 8u < m_end) barrier();
             }
 
             if (has0) {

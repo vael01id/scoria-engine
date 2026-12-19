@@ -2,12 +2,13 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common_bda.glsl"
 
-/* Streaming M = 1..64 Gated DeltaNet Prefill Phase A (P3-5 Split-J Single-S4-Pass):
+/* Streaming M = 1..512 Gated DeltaNet Prefill Phase A (P3-5 Split-J Single-S4-Pass):
  *   mode = 1 (Split-J Recurrence): 256 WGs (gx=32 V-heads, gy=8 tiles of 16 J-rows, 8 Wave32s/WG).
- *     Loads S4 ONCE per M <= 64 tokens into 2 named vec4 registers (zero local array indexing!) and
+ *     Loads S4 ONCE per call into 2 named vec4 registers (zero local array indexing!) and
  *     streams Q/K/V in 16-token LDS tiles (17.1 KiB -> 3 WGs/CU), writing F32 out_j to qkv_out_bda.
  *   mode = 2 (RMSNorm * sigmoid(Z) [+ Q8_1]): gx=32 V-heads, gy=ceil(M/2), 2 tokens/WG (4 Wave32s/tok).
  * Bit-exact (0.0000e+00) with deltanet_ckpt.glsl. Wave32 required.
+ * (P8-7A note: WY C=16 was benchmarked and reverted: +262 ms slower due to 8x Gram redundancy vs 2.6% dn1 share.)
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 

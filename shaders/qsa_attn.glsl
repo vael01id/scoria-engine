@@ -167,7 +167,8 @@ void main() {
         float m0 = -3.402823466e+38, l0 = 0.0;
         float m1 = -3.402823466e+38, l1 = 0.0;
 
-        uint n_sel   = (pc.sel_counts_bda != 0ul) ? U32Buf(pc.sel_counts_bda).d[m] : pc.dense_len;
+        uint n_sel   = (pc.sel_counts_bda != 0ul) ? U32Buf(pc.sel_counts_bda).d[m]
+                     : ((pc.max_sel == 0u) ? (pc.dense_len + m) : pc.dense_len);
         uint i_start = 0u;
         uint i_end   = n_sel;
         if (n_splits > 1u) {

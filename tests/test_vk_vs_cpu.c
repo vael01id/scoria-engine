@@ -1566,6 +1566,54 @@ static int run_self_test(bool validate) {
               "P8-6 vk_val=%u/%u", tp.vk_validation_errors, tp.vk_validation_warnings);
         printf("PASS [P8-6]: P=1024/2048 vs 512 (d1k=%.2e, d2k=%.2e, d1023=%.2e) | vs M=1 (d=%.2e, d1023=%.2e, cos=%.7f, argmax=%d), PLE sort/dedup, val=0/0\n",
                d1024_vs_512, d2048_vs_512, d1023_vs_512, d1024, d1023, c1024, am_1024);
+
+        /* P8-7C: Persistent full-state prefix cache save / reset / restore parity + negative checks */
+        const char *pfx_path = "scoria_test_p87.pfx";
+        float *p87_ref = (float *)malloc(SYNTH_VOCAB * sizeof(float));
+        float *p87_got = (float *)malloc(SYNTH_VOCAB * sizeof(float));
+        CHECK(p87_ref && p87_got, "P8-7C alloc");
+        sc_engine_reset_state(ep);
+        CHECK(sc_engine_prefill(ep, seq, 530U, NULL, NULL) == 0, "P8-7C save prefill");
+        CHECK(sc_engine_prefix_save_file(ep, pfx_path) == 0, "P8-7C save");
+        CHECK(sc_engine_prefill(ep, seq + 530U, 10U, p87_ref, NULL) == 0, "P8-7C uncached suffix");
+
+        /* Negative check 1: mismatched prefix must reject without restoring */
+        int32_t bad_tok = seq[17] ^ 1;
+        int32_t saved_t = seq[17];
+        seq[17] = bad_tok;
+        uint32_t rpos = 999U;
+        sc_engine_reset_state(ep);
+        CHECK(sc_engine_prefix_load_file(ep, pfx_path, seq, 540U, &rpos) == 1 && rpos == 0U,
+              "P8-7C mismatch reject");
+        seq[17] = saved_t;
+
+        /* Positive check: exact restore after reset matches uncached suffix (< 1e-4, expecting 0.0) */
+        CHECK(sc_engine_prefix_load_file(ep, pfx_path, seq, 540U, &rpos) == 0 && rpos == 530U,
+              "P8-7C load");
+        CHECK(sc_engine_prefill(ep, seq + 530U, 10U, p87_got, NULL) == 0, "P8-7C restored suffix");
+        float d_pfx = max_abs_err(p87_ref, p87_got, SYNTH_VOCAB);
+        CHECK(d_pfx < 1e-4f, "P8-7C restore diff=%.6e (>=1e-4)", d_pfx);
+
+        /* Negative check 2: corrupted byte fails checksum */
+        FILE *cfp = fopen(pfx_path, "r+b");
+        CHECK(cfp != NULL, "P8-7C corrupt open");
+        fseek(cfp, -1, SEEK_END);
+        int cb = fgetc(cfp);
+        fseek(cfp, -1, SEEK_END);
+        fputc(cb ^ 0xFF, cfp);
+        fclose(cfp);
+        sc_engine_reset_state(ep);
+        CHECK(sc_engine_prefix_load_file(ep, pfx_path, seq, 540U, &rpos) < 0 && sc_engine_pos(ep) == 0U,
+              "P8-7C corrupt reject");
+        DeleteFileA(pfx_path);
+        free(p87_ref); free(p87_got);
+
+        sc_engine_get_telemetry(ep, &tp);
+        CHECK(tp.vk_validation_errors == 0U && tp.vk_validation_warnings == 0U,
+              "P8-7C vk_val=%u/%u", tp.vk_validation_errors, tp.vk_validation_warnings);
+        printf("PASS [P8-7C]: prefix save/reset/restore (pos=530+10, diff=%.2e), mismatch+corrupt rejected, val=0/0\n",
+               d_pfx);
+
         sc_engine_destroy(ep);
         free(seq); free(ref_lg); free(got_lg); free(got_f); free(got512); free(got2k); free(ref2k);
     }

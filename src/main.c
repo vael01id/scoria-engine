@@ -58,6 +58,7 @@ typedef struct {
     float             http_presence_penalty;
     float            *logits_buf;
     float            *h_buf;
+    const char       *prefix_cache_path;
 } sc_app_t;
 
 /* ---- sc_spec_backend_t adapter over sc_engine_t ---- */
@@ -307,6 +308,23 @@ static int run_generation(
             sc_engine_reset_state(app->eng);
             prefix_hit_len = 0;
         }
+    } else if (app->prefix_cache_path && n_prompt > 1U) {
+        uint32_t restored = 0U;
+        LARGE_INTEGER pc_f, pc_t0, pc_t1;
+        QueryPerformanceFrequency(&pc_f);
+        QueryPerformanceCounter(&pc_t0);
+        int prc = sc_engine_prefix_load_file(app->eng, app->prefix_cache_path,
+                                             prompt_tokens, (uint32_t)n_prompt, &restored);
+        QueryPerformanceCounter(&pc_t1);
+        if (prc == 0 && restored > 0U && restored < n_prompt) {
+            prefix_hit_len = (size_t)restored;
+            double ms = 1000.0 * (double)(pc_t1.QuadPart - pc_t0.QuadPart) / (double)pc_f.QuadPart;
+            fprintf(stderr, "[scoria prefix] restored %u/%zu tok from %s (%.1f ms)\n",
+                    restored, n_prompt, app->prefix_cache_path, ms);
+        } else {
+            sc_engine_reset_state(app->eng);
+            prefix_hit_len = 0;
+        }
     } else {
         sc_engine_reset_state(app->eng);
         prefix_hit_len = 0;
@@ -345,6 +363,9 @@ static int run_generation(
                 }
             }
             if (todo >= 256U) fprintf(stderr, "%s\n", aborted ? "[aborted]" : "[done]");
+            if (done > 0U && app->prefix_cache_path) {
+                (void)sc_engine_prefix_save_file(app->eng, app->prefix_cache_path);
+            }
             /* Cache prefix state (even partial progress on abort so next turn reuses it) */
             if (done > 0U && out_new_snap && out_new_prefix_len) {
                 sc_engine_state_snap_t *ns = sc_engine_state_snap_create(app->eng);
@@ -2519,6 +2540,7 @@ static void print_usage(void) {
         "  --save-hot-cache <path>  Merge & save observed expert frequencies on exit\n"
         "  --hot-cache <path>       Shorthand: both --warm-cache and --save-hot-cache\n"
         "  --pld-cache <path>       Persistent 3/4-gram suffix cache (~2 MB) for --prompt-lookup\n"
+        "  --prefix-cache <path>    Persistent disk prefix cache (state + KV + indexer)\n"
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --kbvq <e> <o>           P6-4 opt-in KBVQ-MoE 2.50-bpw codebook VQ shadow miss stripes\n"
@@ -2574,6 +2596,7 @@ int main(int argc, char **argv) {
     const char *bind_host = "127.0.0.1";
     const char *save_hot_path = NULL;
     const char *pld_cache_path = NULL;
+    const char *prefix_cache_path = NULL;
     int32_t     max_tok   = 256;
     bool        max_tok_set = false;
     uint16_t    serve_port = 0;
@@ -2698,6 +2721,8 @@ int main(int argc, char **argv) {
             save_hot_path        = hp_arg;
         } else if (strcmp(argv[i], "--pld-cache") == 0 && i + 1 < argc) {
             pld_cache_path = argv[++i];
+        } else if (strcmp(argv[i], "--prefix-cache") == 0 && i + 1 < argc) {
+            prefix_cache_path = argv[++i];
         } else if (strcmp(argv[i], "--expert-stripe") == 0 && i + 2 < argc) {
             ecfg.expert_stripe_even_path = argv[++i];
             ecfg.expert_stripe_odd_path  = argv[++i];
@@ -2765,6 +2790,7 @@ int main(int argc, char **argv) {
     app.think_budget          = think_budget;
     app.http_repeat_penalty   = sp.repeat_penalty;
     app.http_presence_penalty = sp.presence_penalty;
+    app.prefix_cache_path     = prefix_cache_path;
 
     char err[256] = {0};
     fprintf(stderr, "[scoria] loading tokenizer & engine (%s)...\n",
@@ -3015,11 +3041,29 @@ int main(int argc, char **argv) {
                 sc_engine_reset_state(app.eng);
                 live_pos = 0U;
             }
+            if (live_pos == 0U && app.prefix_cache_path && hist_len > 1U) {
+                uint32_t restored = 0U;
+                LARGE_INTEGER pc_f, pc_t0, pc_t1;
+                QueryPerformanceFrequency(&pc_f);
+                QueryPerformanceCounter(&pc_t0);
+                if (sc_engine_prefix_load_file(app.eng, app.prefix_cache_path,
+                                               hist, (uint32_t)hist_len, &restored) == 0 &&
+                    restored > 0U && restored < hist_len) {
+                    live_pos = restored;
+                    QueryPerformanceCounter(&pc_t1);
+                    double ms = 1000.0 * (double)(pc_t1.QuadPart - pc_t0.QuadPart) / (double)pc_f.QuadPart;
+                    fprintf(stderr, "[scoria prefix] restored %u/%zu tok from %s (%.1f ms)\n",
+                            restored, hist_len, app.prefix_cache_path, ms);
+                }
+            }
             size_t delta = hist_len - (size_t)live_pos;
             if (delta > 1U) {
                 if (sc_engine_prefill(app.eng, hist + live_pos, (uint32_t)(delta - 1U), NULL, NULL) != 0) {
                     fprintf(stderr, "[scoria] prefill error\n");
                     break;
+                }
+                if (app.prefix_cache_path && delta > 16U) {
+                    (void)sc_engine_prefix_save_file(app.eng, app.prefix_cache_path);
                 }
             }
             if (sc_engine_prefill(app.eng, &hist[hist_len - 1U], 1U, app.logits_buf, app.h_buf) != 0) {

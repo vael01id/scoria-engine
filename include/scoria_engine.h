@@ -282,6 +282,12 @@ bool                    sc_engine_has_checkpoint(const sc_engine_t *eng, uint32_
 uint32_t                sc_engine_ckpt_pre_pos(const sc_engine_t *eng);
 void                    sc_engine_state_snap_free(sc_engine_state_snap_t *snap);
 
+/* Persistent full-state prefix cache (state_slab + QSA KV chunks + idx_raw/pool + token IDs) */
+int sc_engine_prefix_save_file(sc_engine_t *eng, const char *path);
+int sc_engine_prefix_load_file(sc_engine_t *eng, const char *path,
+                               const int32_t *prompt_tokens, uint32_t n_prompt,
+                               uint32_t *out_restored_pos);
+
 /* Telemetry & profiler */
 void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out);
 void sc_engine_reset_telemetry(sc_engine_t *eng);
