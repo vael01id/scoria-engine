@@ -28,7 +28,7 @@
 /* ---- Constants & Push Constant Structs (1:1 with shaders/*.glsl) ---- */
 
 #define SC_MAX_BATCH_GPU        4U
-#define SC_SPEC_MAX_VERIFY_M    12U
+#define SC_SPEC_MAX_VERIFY_M    17U
 #define SC_PF_SUB               512U
 #define SC_PF_QSA_CTRL_SUB      ((SC_PF_SUB * 8U) + (((SC_PF_SUB + SC_MAX_BATCH_GPU - 1U) / SC_MAX_BATCH_GPU) * 192U))
 #define SC_PF_GEMM_RPT          2U
@@ -4292,7 +4292,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     eng->bar_asd_draft_ptr = (int32_t *)p_tmp;
     ok_bar &= sc_vk_slab_suballoc(&eng->bar_slab, pen_bytes, 64, NULL, &eng->bar_pen_bits_bda, &p_tmp);
     eng->bar_pen_bits_ptr = (uint32_t *)p_tmp;
-    ok_bar &= sc_vk_slab_suballoc(&eng->bar_slab, 64ULL, 64, NULL, &eng->bar_pen_extra_bda, &p_tmp);
+    ok_bar &= sc_vk_slab_suballoc(&eng->bar_slab, 128ULL, 64, NULL, &eng->bar_pen_extra_bda, &p_tmp);
     eng->bar_pen_extra_ptr = (int32_t *)p_tmp;
     if (sc_vk_slab_suballoc(&eng->bar_slab, bda_tbl_sz, 64, NULL, &eng->bar_gpu_exp_bda, &p_tmp)) {
         eng->gpu_exp_bda_ptr = (uint64_t *)p_tmp;
@@ -4335,7 +4335,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     uint64_t rb_h_sz          = (uint64_t)SC_SPEC_MAX_VERIFY_M * hc_dim * 4ULL;
     if (rb_h_sz < max_act) rb_h_sz = max_act;
     uint64_t rb_topk_sz       = (((uint64_t)SC_SPEC_MAX_VERIFY_M * sizeof(sc_gpu_topk_row_t)) + 63ULL) & ~63ULL;
-    uint64_t rb_misc_sz       = 256ULL + 256ULL + rb_topk_sz + 64ULL + 4ULL * 64ULL;
+    uint64_t rb_misc_sz       = 256ULL + 256ULL + rb_topk_sz + 128ULL + 4ULL * 64ULL;
     uint64_t reap_sz          = eng->reap ? ((uint64_t)SC_PREFILL_MAX_P * 16ULL * 4ULL) : 0ULL;
     uint64_t rb_sz = (logits_bytes + moe_exp_sz + 2ULL * moe_one_sz +
                       2ULL * rb_router_sz + rb_shexp_gate_sz + 2ULL * 65536ULL +
@@ -4366,7 +4366,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     eng->rb_argmax_vals = (float *)p_tmp;
     ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, (uint64_t)SC_SPEC_MAX_VERIFY_M * sizeof(sc_gpu_topk_row_t), 64, NULL, &eng->rb_topk_bda, &p_tmp);
     eng->rb_topk = (sc_gpu_topk_row_t *)p_tmp;
-    ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, 64ULL, 64, NULL, &eng->rb_topk_dval_bda, &p_tmp);
+    ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, 128ULL, 64, NULL, &eng->rb_topk_dval_bda, &p_tmp);
     eng->rb_topk_dval = (float *)p_tmp;
     if (eng->reap) {
         ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, reap_sz, 64, NULL, &eng->rb_reap_norms_bda, &p_tmp);

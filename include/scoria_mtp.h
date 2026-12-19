@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define SC_MTP_MAX_K            5U
-#define SC_SPEC_MAX_K           11U /* max draft depth (M = 1 + 11 = 12 verify via prefill path) */
+#define SC_SPEC_MAX_K           16U /* max draft depth (M = 1 + 16 = 17 verify via prefill path) */
 #define SC_SPEC_NEED_REPLAY     1   /* state_truncate return: restore snap + replay accepted tokens */
 
 typedef enum {

@@ -28,7 +28,7 @@ if /I "%CHAT_MODE%"=="fast" (
 )
 
 set "SCORIA_BANNER=Interactive Chat TUI (mode=%CHAT_MODE%, ctx=%CTX%, max_tok=%MAX_TOK%, think_budget=%THINK_BUDGET%, cache=%MAX_CACHE_MIB%MiB)"
-set "SCORIA_ARGS=-i --ctx %CTX% --max-cache-mib %MAX_CACHE_MIB% -n %MAX_TOK% --backbone-hybrid-q4 --lm-q4k --mtp 1 --mtp-ace-thresh 0.50 --mtp-min-k 5 --suffix-tree --pld-max-k 8 %FAST_ARGS% --prefetch-markov --cache-policy least-stale --session-affinity --temp 0.6 --top-k 20 --top-p 0.95 --repeat-penalty 1.08 --presence-penalty 0.4 --think-budget %THINK_BUDGET%"
+set "SCORIA_ARGS=-i --ctx %CTX% --max-cache-mib %MAX_CACHE_MIB% -n %MAX_TOK% --backbone-hybrid-q4 --lm-q4k --mtp 1 --mtp-ace-thresh 0.50 --mtp-min-k 5 --suffix-tree --pld-max-k 16 %FAST_ARGS% --prefetch-markov --cache-policy least-stale --session-affinity --temp 0.6 --top-k 20 --top-p 0.95 --repeat-penalty 1.08 --presence-penalty 0.4 --think-budget %THINK_BUDGET%"
 
 call "%~dp0scripts\launch.bat" %PASSTHRU_ARGS%
 if errorlevel 1 pause

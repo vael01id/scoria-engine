@@ -1305,7 +1305,8 @@ static void test_unified_pld_mtp_fallback(void) {
             if (j + 1 < n_em) mock_step_one(m_gold, out[j], log_g, NULL);
         }
         CHECK(state_max_diff(&m_spec->st, &m_gold->st) == 0.0f, "p4-3 rollback diff != 0");
-        printf("PASS: P4-3 Extended PLD M=12 verify (k_drafted=%u, rollback=0.0e+00)\n", info.k_drafted);
+        printf("PASS: P4-3 Extended PLD M=%u verify (k_drafted=%u, rollback=0.0e+00)\n",
+               1U + SC_SPEC_MAX_K, info.k_drafted);
         sc_spec_free(spec);
         mock_destroy(m_spec);
         mock_destroy(m_gold);
@@ -2400,6 +2401,139 @@ static void test_p8_3_stoch_mtp_evict_self_draft_pld(void) {
     }
 }
 
+static void test_p9_1_sam_and_m17(void) {
+    const uint32_t spec_max_k = SC_SPEC_MAX_K;
+    CHECK(spec_max_k == 16U, "P9-1 expected SC_SPEC_MAX_K=16, got %u", spec_max_k);
+
+    /* 1. SAM exact suffix match length 1..16 (both PLD-only and long-range > SC_ST_MAX_CTX with suffix_tree) */
+    for (int mode = 0; mode < 2; ++mode) {
+        int32_t prompt[64];
+        for (int i = 0; i < 64; ++i) prompt[i] = 1000 + i;
+        /* Repeated 10-token anchor + 16 continuation tokens */
+        for (int i = 0; i < 10; ++i) prompt[i] = 10 + i;
+        for (int i = 0; i < 16; ++i) prompt[10 + i] = 200 + i;
+        for (int i = 0; i < 10; ++i) prompt[54 + i] = 10 + i;
+
+        for (uint32_t k = 1U; k <= SC_SPEC_MAX_K; ++k) {
+            asd_mock_t am;
+            memset(&am, 0, sizeof(am));
+            for (uint32_t j = 0U; j < 8U && j < k; ++j) am.logits_top[j] = 200 + (int32_t)j;
+            sc_spec_backend_t be;
+            memset(&be, 0, sizeof(be));
+            be.ctx = &am; be.vocab_size = 2048U; be.h_dim = 0U;
+            be.forward_batch = asd_mock_fwd_logits;
+            be.forward_batch_greedy = asd_mock_fwd_greedy;
+            be.state_truncate = asd_mock_noop_trunc;
+
+            sc_spec_config_t cfg = sc_spec_default_config();
+            cfg.max_draft_k = 0U;
+            cfg.pld_max_k = k;
+            cfg.enable_prompt_lookup = true;
+            cfg.enable_suffix_tree = (mode == 1);
+            sc_spec_ctx_t *spec = NULL;
+            CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p9-1 create mode=%d k=%u", mode, k);
+            CHECK(sc_spec_reset(spec, prompt, 63U, 63U, NULL) == 0, "p9-1 reset mode=%d k=%u", mode, k);
+            sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f, 1.0f, 0.0f };
+            int32_t out[1U + SC_SPEC_MAX_K];
+            sc_spec_step_info_t info;
+            int ne = sc_spec_step(spec, prompt[63], &sp, out, &info);
+            CHECK(ne >= 1 && info.draft_source == SC_DRAFT_PLD && info.k_drafted == k,
+                  "p9-1 mode=%d k=%u got src=%d kd=%u ne=%d", mode, k, (int)info.draft_source, info.k_drafted, ne);
+            sc_spec_free(spec);
+        }
+    }
+
+    /* 2. SAM wrap/arena-full safety (> SC_SAM_MAX_STATES=24576) + post-wrap exact 16-tok recovery */
+    {
+        const size_t n_wrap = 25000U;
+        int32_t *big = (int32_t *)malloc((n_wrap + 40U) * sizeof(int32_t));
+        CHECK(big != NULL, "p9-1 wrap malloc");
+        if (big) {
+            for (size_t i = 0U; i < n_wrap; ++i) big[i] = (int32_t)(5000U + (i % 19999U));
+            for (int i = 0; i < 6; ++i)  big[n_wrap + (size_t)i] = 300 + i;
+            for (int i = 0; i < 16; ++i) big[n_wrap + 6U + (size_t)i] = 400 + i;
+            for (int i = 0; i < 10; ++i) big[n_wrap + 22U + (size_t)i] = 900 + i;
+            for (int i = 0; i < 6; ++i)  big[n_wrap + 32U + (size_t)i] = 300 + i;
+
+            asd_mock_t am;
+            memset(&am, 0, sizeof(am));
+            for (int i = 0; i < 8; ++i) am.logits_top[i] = 400 + i;
+            sc_spec_backend_t be;
+            memset(&be, 0, sizeof(be));
+            be.ctx = &am; be.vocab_size = 32768U; be.h_dim = 0U;
+            be.forward_batch = asd_mock_fwd_logits;
+            be.forward_batch_greedy = asd_mock_fwd_greedy;
+            be.state_truncate = asd_mock_noop_trunc;
+
+            sc_spec_config_t cfg = sc_spec_default_config();
+            cfg.max_draft_k = 0U; cfg.pld_max_k = SC_SPEC_MAX_K;
+            cfg.enable_prompt_lookup = true; cfg.enable_suffix_tree = false;
+            sc_spec_ctx_t *spec = NULL;
+            CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p9-1 wrap create");
+            CHECK(sc_spec_reset(spec, big, n_wrap + 37U, (uint32_t)(n_wrap + 37U), NULL) == 0, "p9-1 wrap reset");
+            sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f, 1.0f, 0.0f };
+            int32_t out[1U + SC_SPEC_MAX_K];
+            sc_spec_step_info_t info;
+            int ne = sc_spec_step(spec, big[n_wrap + 37U], &sp, out, &info);
+            CHECK(ne >= 1 && info.draft_source == SC_DRAFT_PLD && info.k_drafted == SC_SPEC_MAX_K,
+                  "p9-1 post-wrap SAM expected k=%u, got src=%d kd=%u",
+                  SC_SPEC_MAX_K, (int)info.draft_source, info.k_drafted);
+            sc_spec_free(spec);
+            free(big);
+        }
+    }
+
+    /* 3. M=17 verify parity + lossless greedy check against unspeculated golden mock model */
+    {
+        int32_t prompt[48];
+        for (int i = 0; i < 48; ++i) prompt[i] = 1 + (i % 13);
+        for (int i = 0; i < 10; ++i) prompt[i] = 10 + i;
+        for (int i = 0; i < 16; ++i) prompt[10 + i] = 20 + i;
+        for (int i = 0; i < 10; ++i) prompt[38 + i] = 10 + i;
+
+        mock_model_t *m_spec = mock_create();
+        mock_model_t *m_gold = mock_create();
+        m_spec->use_replay_mode = true;
+        mock_reset(m_spec);
+        mock_reset(m_gold);
+        for (size_t i = 0; i < 47U; ++i) {
+            mock_step_one(m_spec, prompt[i], NULL, NULL);
+            mock_step_one(m_gold, prompt[i], NULL, NULL);
+        }
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m_spec; be.vocab_size = MOCK_VOCAB; be.h_dim = 0U; be.snap = &snap;
+        be.forward_batch = mock_forward_batch; be.state_capture = mock_state_capture;
+        be.state_restore = mock_state_restore; be.state_truncate = mock_state_truncate;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = 0U; cfg.pld_max_k = SC_SPEC_MAX_K;
+        cfg.enable_prompt_lookup = true; cfg.enable_suffix_tree = true;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "p9-1 m17 create");
+        CHECK(sc_spec_reset(spec, prompt, 47U, 47U, NULL) == 0, "p9-1 m17 reset");
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f, 1.0f, 0.0f };
+        int32_t out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+        int ne = sc_spec_step(spec, prompt[47], &sp, out, &info);
+        CHECK(ne >= 1 && info.k_drafted == SC_SPEC_MAX_K, "p9-1 m17 expected kd=16, got %u", info.k_drafted);
+
+        float log_g[MOCK_VOCAB];
+        mock_step_one(m_gold, prompt[47], log_g, NULL);
+        for (int j = 0; j < ne; ++j) {
+            int32_t g_tok = sc_spec_sample_logits(spec, log_g, &sp);
+            CHECK(g_tok == out[j], "p9-1 m17 mismatch at %d: %d != %d", j, out[j], g_tok);
+            if (j + 1 < ne) mock_step_one(m_gold, out[j], log_g, NULL);
+        }
+        CHECK(state_max_diff(&m_spec->st, &m_gold->st) == 0.0f, "p9-1 m17 rollback diff != 0");
+        sc_spec_free(spec);
+        mock_destroy(m_spec);
+        mock_destroy(m_gold);
+    }
+    printf("PASS: P9-1 SAM-Decoding (k=1..16, wrap safety, M=17 lossless rollback=0.0e+00)\n");
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -2414,6 +2548,7 @@ int main(void) {
     test_p7_2_self_cache_draft();
     test_p8_1_gpu_topk_spec();
     test_p8_3_stoch_mtp_evict_self_draft_pld();
+    test_p9_1_sam_and_m17();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

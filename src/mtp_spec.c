@@ -30,6 +30,43 @@ typedef struct {
 #define SC_ST_TOP_B        3U
 #define SC_ST_DFS_BUDGET   128U
 
+#define SC_SAM_MAX_STATES   24576U /* 24576 * 20 B = 480 KiB */
+#define SC_SAM_MAX_EDGES    40960U /* 40960 * 16 B = 640 KiB */
+#define SC_SAM_HT_BITS      16U
+#define SC_SAM_HT_SIZE      (1U << SC_SAM_HT_BITS) /* 65536 * 4 B = 256 KiB -> total 1.34 MiB (<= 2 MiB) */
+#define SC_SAM_HT_MASK      (SC_SAM_HT_SIZE - 1U)
+#define SC_SAM_HT_LIMIT     40000U
+#define SC_SAM_REBUILD_TAIL 2048U
+#define SC_SAM_MIN_MATCH    3U
+
+typedef struct {
+    int32_t  link;
+    uint32_t len;
+    uint32_t end_pos;
+    uint32_t first_edge;
+    uint32_t hits;
+} sc_sam_state_t; /* 20 bytes */
+
+typedef struct {
+    uint32_t state;
+    int32_t  tok;
+    uint32_t to;
+    uint32_t next_edge;
+} sc_sam_edge_t; /* 16 bytes */
+
+typedef struct {
+    sc_sam_state_t states[SC_SAM_MAX_STATES];
+    sc_sam_edge_t  edges[SC_SAM_MAX_EDGES];
+    uint32_t       ht[SC_SAM_HT_SIZE];
+    uint32_t       n_states;
+    uint32_t       n_edges;
+    uint32_t       ht_used;
+    uint32_t       last;
+    uint32_t       match_len;
+    uint32_t       match_end;
+    uint32_t       match_hits;
+} sc_sam_t; /* ~1.34 MiB fixed L3-friendly arena */
+
 typedef struct {
     int32_t  tok;
     uint32_t count;
@@ -120,6 +157,7 @@ struct sc_spec_ctx {
     uint32_t  pld_h4[SC_PLD_HT_SIZE];
     sc_pld_corpus_entry_t *pld_corpus; /* optional 65536-entry persistent cross-session table */
     sc_suffix_tree_t      *suffix_tree; /* optional SuffixDecoding CPU suffix tree */
+    sc_sam_t              *sam;         /* P9-1: O(1) amortized SAM-Decoding automaton (1.34 MiB) */
     sc_tok_recycle_t      *tok_recycle; /* P6-5: L3 <2 MB Top-3 adjacency table */
 
     /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
@@ -287,6 +325,156 @@ static inline void pld_corpus_index_at(sc_spec_ctx_t *ctx, size_t idx) {
 }
 
 static uint32_t pld_corpus_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft, bool high_conf_only);
+
+static inline uint32_t sam_edge_hash(uint32_t state, int32_t tok) {
+    uint32_t h = state * 2654435761U ^ (uint32_t)tok * 2246822519U;
+    h ^= h >> 16;
+    return h & SC_SAM_HT_MASK;
+}
+
+static void sam_reset(sc_sam_t *sam) {
+    if (!sam) return;
+    memset(sam->ht, 0, sizeof(sam->ht));
+    sam->states[0].link       = -1;
+    sam->states[0].len        = 0U;
+    sam->states[0].end_pos    = UINT32_MAX;
+    sam->states[0].first_edge = 0U;
+    sam->states[0].hits       = 0U;
+    sam->n_states   = 1U;
+    sam->n_edges    = 1U; /* 0 = empty sentinel */
+    sam->ht_used    = 0U;
+    sam->last       = 0U;
+    sam->match_len  = 0U;
+    sam->match_end  = UINT32_MAX;
+    sam->match_hits = 0U;
+}
+
+static uint32_t sam_edge_find_idx(const sc_sam_t *sam, uint32_t state, int32_t tok) {
+    uint32_t h = sam_edge_hash(state, tok);
+    for (uint32_t i = 0U; i < SC_SAM_HT_SIZE; ++i) {
+        uint32_t eidx = sam->ht[(h + i) & SC_SAM_HT_MASK];
+        if (eidx == 0U) return 0U;
+        if (sam->edges[eidx].state == state && sam->edges[eidx].tok == tok) return eidx;
+    }
+    return 0U;
+}
+
+static bool sam_edge_add(sc_sam_t *sam, uint32_t state, int32_t tok, uint32_t to) {
+    if (sam->n_edges >= SC_SAM_MAX_EDGES || sam->ht_used >= SC_SAM_HT_LIMIT) return false;
+    uint32_t h = sam_edge_hash(state, tok);
+    for (uint32_t i = 0U; i < SC_SAM_HT_SIZE; ++i) {
+        uint32_t slot = (h + i) & SC_SAM_HT_MASK;
+        uint32_t eidx = sam->ht[slot];
+        if (eidx == 0U) {
+            eidx = sam->n_edges++;
+            sam->edges[eidx].state     = state;
+            sam->edges[eidx].tok       = tok;
+            sam->edges[eidx].to        = to;
+            sam->edges[eidx].next_edge = sam->states[state].first_edge;
+            sam->states[state].first_edge = eidx;
+            sam->ht[slot] = eidx;
+            sam->ht_used++;
+            return true;
+        }
+        if (sam->edges[eidx].state == state && sam->edges[eidx].tok == tok) {
+            sam->edges[eidx].to = to;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sam_push_raw(sc_sam_t *sam, int32_t tok, uint32_t idx) {
+    if (sam->n_states >= SC_SAM_MAX_STATES) return false;
+    uint32_t cur = sam->n_states++;
+    sam->states[cur].link       = 0;
+    sam->states[cur].len        = sam->states[sam->last].len + 1U;
+    sam->states[cur].end_pos    = idx;
+    sam->states[cur].first_edge = 0U;
+    sam->states[cur].hits       = 1U;
+
+    int32_t p = (int32_t)sam->last;
+    while (p != -1 && sam_edge_find_idx(sam, (uint32_t)p, tok) == 0U) {
+        if (!sam_edge_add(sam, (uint32_t)p, tok, cur)) return false;
+        p = sam->states[p].link;
+    }
+
+    if (p == -1) {
+        sam->states[cur].link = 0;
+        sam->match_len  = 0U;
+        sam->match_end  = UINT32_MAX;
+        sam->match_hits = 0U;
+    } else {
+        uint32_t q_eidx = sam_edge_find_idx(sam, (uint32_t)p, tok);
+        uint32_t q      = sam->edges[q_eidx].to;
+        uint32_t mlen   = sam->states[p].len + 1U;
+        uint32_t mend   = sam->states[q].end_pos;
+        uint32_t mhits  = sam->states[q].hits;
+        if (mlen == sam->states[q].len) {
+            sam->states[cur].link  = (int32_t)q;
+            sam->states[q].end_pos = idx;
+            if (sam->states[q].hits < 65535U) sam->states[q].hits++;
+        } else {
+            if (sam->n_states >= SC_SAM_MAX_STATES) return false;
+            uint32_t clone = sam->n_states++;
+            sam->states[clone].link       = sam->states[q].link;
+            sam->states[clone].len        = mlen;
+            sam->states[clone].end_pos    = idx;
+            sam->states[clone].first_edge = 0U;
+            sam->states[clone].hits       = (mhits < 65535U) ? (mhits + 1U) : 65535U;
+            for (uint32_t e = sam->states[q].first_edge; e != 0U; e = sam->edges[e].next_edge) {
+                if (!sam_edge_add(sam, clone, sam->edges[e].tok, sam->edges[e].to)) return false;
+            }
+            for (; p != -1; p = sam->states[p].link) {
+                uint32_t eidx = sam_edge_find_idx(sam, (uint32_t)p, tok);
+                if (eidx == 0U || sam->edges[eidx].to != q) break;
+                sam->edges[eidx].to = clone;
+            }
+            sam->states[q].link   = (int32_t)clone;
+            sam->states[cur].link = (int32_t)clone;
+        }
+        sam->match_len  = mlen;
+        sam->match_end  = mend;
+        sam->match_hits = mhits;
+    }
+    sam->last = cur;
+    return true;
+}
+
+static void sc_sam_push(sc_sam_t *sam, const int32_t *hist, size_t idx) {
+    if (!sam || !hist) return;
+    if (sam->n_states + 2U >= SC_SAM_MAX_STATES ||
+        sam->n_edges + 32U >= SC_SAM_MAX_EDGES ||
+        sam->ht_used + 32U >= SC_SAM_HT_LIMIT ||
+        !sam_push_raw(sam, hist[idx], (uint32_t)idx)) {
+        sam_reset(sam);
+        size_t start = (idx > SC_SAM_REBUILD_TAIL) ? (idx - SC_SAM_REBUILD_TAIL) : 0U;
+        for (size_t j = start; j <= idx; ++j) {
+            if (!sam_push_raw(sam, hist[j], (uint32_t)j)) {
+                sam_reset(sam);
+                break;
+            }
+        }
+    }
+}
+
+static uint32_t sam_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out_draft, bool high_conf_only) {
+    const sc_sam_t *sam = ctx->sam;
+    const size_t hl = ctx->hist_len;
+    if (!sam || !ctx->hist || !out_draft || max_k == 0U || hl < SC_SAM_MIN_MATCH + 1U) return 0U;
+    if (sam->match_len < SC_SAM_MIN_MATCH || sam->match_end == UINT32_MAX) return 0U;
+    if (high_conf_only && sam->match_len < 4U && sam->match_hits < 2U) return 0U;
+    const size_t min_start = (ctx->cfg.pld_window > 0U && hl > (size_t)ctx->cfg.pld_window)
+                           ? (hl - (size_t)ctx->cfg.pld_window) : 0U;
+    const size_t m_end = (size_t)sam->match_end;
+    if (m_end < min_start || m_end + 1U >= hl) return 0U;
+    if (max_k > SC_SPEC_MAX_K) max_k = SC_SPEC_MAX_K;
+    const size_t cont = m_end + 1U;
+    const size_t avail = hl - cont;
+    const uint32_t take = (avail < (size_t)max_k) ? (uint32_t)avail : max_k;
+    for (uint32_t j = 0U; j < take; ++j) out_draft[j] = ctx->hist[cont + (size_t)j];
+    return take;
+}
 
 static inline uint32_t st_tok_hash(int32_t tok) {
     uint32_t x = (uint32_t)tok * 2654435761U;
@@ -488,6 +676,10 @@ static uint32_t st_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out
     const size_t hl = ctx->hist_len;
     if (!st || !ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
     if (max_k > SC_SPEC_MAX_K) max_k = SC_SPEC_MAX_K;
+    if (ctx->sam && ctx->sam->match_len > SC_ST_MAX_CTX) {
+        uint32_t k_sam = sam_lookup(ctx, max_k, out_draft, high_conf_only);
+        if (k_sam > 0U) return k_sam;
+    }
     const int32_t *h = ctx->hist;
     const size_t min_start = (ctx->cfg.pld_window > 0U && hl > (size_t)ctx->cfg.pld_window)
                            ? (hl - (size_t)ctx->cfg.pld_window) : 0U;
@@ -532,6 +724,10 @@ static uint32_t st_lookup(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_t *out
             return (uint32_t)best.len;
         }
     }
+    if (ctx->sam) {
+        uint32_t k_sam = sam_lookup(ctx, max_k, out_draft, high_conf_only);
+        if (k_sam > 0U) return k_sam;
+    }
     if (ctx->pld_corpus) {
         return pld_corpus_lookup(ctx, max_k, out_draft, high_conf_only);
     }
@@ -556,6 +752,7 @@ static int hist_push(sc_spec_ctx_t *ctx, int32_t tok) {
     if (hist_reserve(ctx, ctx->hist_len + 1U) != 0) return -1;
     size_t idx = ctx->hist_len++;
     ctx->hist[idx] = tok;
+    if (ctx->sam) sc_sam_push(ctx->sam, ctx->hist, idx);
     if (ctx->cfg.enable_prompt_lookup) {
         pld_index_at(ctx, idx);
     } else if (ctx->suffix_tree) {
@@ -599,6 +796,10 @@ static uint32_t pld_lookup_fast(const sc_spec_ctx_t *ctx, uint32_t max_k, int32_
     const size_t hl = ctx->hist_len;
     if (!ctx->hist || !out_draft || max_k == 0U || hl < 3U) return 0U;
     if (max_k > SC_SPEC_MAX_K) max_k = SC_SPEC_MAX_K;
+    if (ctx->sam) {
+        uint32_t k_sam = sam_lookup(ctx, max_k, out_draft, high_conf_only);
+        if (k_sam > 0U) return k_sam;
+    }
     const int32_t *h = ctx->hist;
     const size_t min_start = (ctx->cfg.pld_window > 0U && hl > (size_t)ctx->cfg.pld_window)
                            ? (hl - (size_t)ctx->cfg.pld_window) : 0U;
@@ -1300,6 +1501,14 @@ int sc_spec_create(
             return -2;
         }
     }
+    if (ctx->cfg.enable_prompt_lookup || ctx->cfg.enable_suffix_tree) {
+        ctx->sam = (sc_sam_t *)calloc(1U, sizeof(sc_sam_t));
+        if (!ctx->sam) {
+            sc_spec_free(ctx);
+            return -2;
+        }
+        sam_reset(ctx->sam);
+    }
     if (ctx->cfg.max_draft_k > 0U || ctx->cfg.enable_prompt_lookup || ctx->cfg.self_draft_k > 0U) {
         ctx->tok_recycle = (sc_tok_recycle_t *)calloc(1U, sizeof(sc_tok_recycle_t));
         if (!ctx->tok_recycle) {
@@ -1317,6 +1526,7 @@ void sc_spec_free(sc_spec_ctx_t *ctx) {
     free(ctx->hist);
     free(ctx->pld_corpus);
     st_free(ctx->suffix_tree);
+    free(ctx->sam);
     free(ctx->tok_recycle);
     free(ctx->last_h);
     free(ctx->h_all);
@@ -1375,11 +1585,15 @@ int sc_spec_reset(
         memset(ctx->pld_h4, 0, sizeof(ctx->pld_h4));
     }
     if (ctx->suffix_tree) st_reset(ctx->suffix_tree);
+    if (ctx->sam) sam_reset(ctx->sam);
     if (ctx->tok_recycle) memset(ctx->tok_recycle, 0, sizeof(*ctx->tok_recycle));
     if (prompt_tokens && n_prompt > 0U) {
         if (hist_reserve(ctx, n_prompt) != 0) return -2;
         memcpy(ctx->hist, prompt_tokens, n_prompt * sizeof(int32_t));
         ctx->hist_len = n_prompt;
+        if (ctx->sam) {
+            for (size_t i = 0U; i < n_prompt; ++i) sc_sam_push(ctx->sam, ctx->hist, i);
+        }
         if (ctx->cfg.enable_prompt_lookup) {
             for (size_t i = 0U; i < n_prompt; ++i) {
                 if (i >= 3U) pld_index_at(ctx, i);
@@ -1696,6 +1910,9 @@ int sc_spec_step(
         } else {
             uint32_t eff_pld_k = (has_mtp && ctx->cur_pld_k > 0U && ctx->cur_pld_k <= pld_k)
                                ? ctx->cur_pld_k : pld_k;
+            if (has_mtp && ctx->sam && ctx->sam->match_len >= 6U && eff_pld_k < pld_k) {
+                eff_pld_k = pld_k;
+            }
             k_drafted = ctx->suffix_tree
                       ? st_lookup(ctx, eff_pld_k, batch + 1U, has_mtp)
                       : pld_lookup_fast(ctx, eff_pld_k, batch + 1U, has_mtp);
