@@ -1083,6 +1083,8 @@ struct sc_engine {
     uint64_t           prof_promo_syncs;
     uint64_t           prof_promo_t1bt2;
     uint64_t           prof_promo_t1at1b;
+    sc_logits_cb_t     eval_logits_cb;
+    void              *eval_logits_user;
 };
 
 static void iq4xs_repack_soa_cpu(uint8_t *dst, const uint8_t *src, size_t nbytes) {
@@ -9931,12 +9933,59 @@ static int forward_prefill_chunk_gpu(
 
     /* 3. Optional h_nextn readback / GPU-save + LM Head + GPU argmax */
     double t_tail = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
-    const bool need_logits = (out_logits != NULL || out_argmax_ids != NULL || topk != NULL) && (compute_all_logits || compute_last_logits_only);
+    const bool cb_logits = (eng->eval_logits_cb != NULL) && compute_all_logits &&
+                           (out_logits == NULL) && (out_argmax_ids == NULL) && (topk == NULL);
+    const bool need_logits = (cb_logits || out_logits != NULL || out_argmax_ids != NULL || topk != NULL) && (compute_all_logits || compute_last_logits_only);
     const bool need_h      = (out_h_nextn != NULL);
     const bool save_gpu_h  = eng->has_mtp && (gpu_h_slot_base != UINT32_MAX);
     const uint32_t lm_M    = (compute_last_logits_only && P > 1U) ? 1U : P;
-    const bool lm_via_pf_buf = need_logits && (lm_M > SC_MAX_BATCH_GPU);
-    if (need_h || save_gpu_h || need_logits) {
+    const bool lm_via_pf_buf = (out_logits != NULL || out_argmax_ids != NULL || topk != NULL) && need_logits && (lm_M > SC_MAX_BATCH_GPU);
+    if (cb_logits) {
+        if (chained_cmd != VK_NULL_HANDLE) {
+            uint64_t v_ch = comp_submit(eng, chained_cmd, VK_NULL_HANDLE, 0);
+            comp_wait(eng, v_ch);
+            chained_cmd = VK_NULL_HANDLE;
+            reap_flush_pending(eng);
+        }
+        const uint32_t pf_pos0 = eng->pos - P;
+        const bool lm_q8 = mat_needs_q8_1(eng->output_weight.type);
+        const uint32_t pf_topk = (hp->n_experts_used > 0U && hp->n_experts_used <= 16U) ? hp->n_experts_used : 8U;
+        const uint64_t pf_moe_bytes = (uint64_t)SC_PREFILL_MAX_P * pf_topk * (uint64_t)D * 4ULL;
+        uint32_t lm_step = (uint32_t)(pf_moe_bytes / ((uint64_t)hp->vocab_size * 4ULL));
+        if (lm_step > 64U) lm_step = 64U;
+        if (lm_step < 1U)  lm_step = 1U;
+        for (uint32_t m0 = 0U; m0 < lm_M; m0 += lm_step) {
+            uint32_t sm = lm_M - m0;
+            if (sm > lm_step) sm = lm_step;
+            const VkDeviceAddress h_src = eng->bda_pf_res_hc + (uint64_t)m0 * hc_dim * 4ULL;
+            const VkDeviceAddress dst_b = (sm <= SC_MAX_BATCH_GPU) ? eng->rb_logits_bda : eng->bda_pf_moe_exp;
+            cmd = comp_begin(eng);
+            cmd_hc_mix(eng, cmd, h_src, eng->output_hc_norm, NULL,
+                       &eng->output_hc_down, &eng->output_hc_up, eng->bda_cur,
+                       lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, sm);
+            sc_vk_cmd_barrier_compute(cmd);
+            cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur,
+                       lm_q8 ? eng->bda_cur_q8 : 0ULL, dst_b, sm, 0U, 1.0f);
+            uint64_t vlm = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+            comp_wait(eng, vlm);
+            reap_flush_pending(eng);
+            if (sm <= SC_MAX_BATCH_GPU) {
+                eng->eval_logits_cb(pf_pos0 + m0, sm, eng->rb_logits, eng->eval_logits_user);
+            } else {
+                for (uint32_t r0 = 0U; r0 < sm; r0 += SC_MAX_BATCH_GPU) {
+                    uint32_t cm = sm - r0;
+                    if (cm > SC_MAX_BATCH_GPU) cm = SC_MAX_BATCH_GPU;
+                    uint64_t cbytes = (uint64_t)cm * hp->vocab_size * 4ULL;
+                    if (!copy_buf_on_compute(eng, eng->scratch_slab.buffer,
+                                             eng->off_pf_moe_exp + (uint64_t)r0 * hp->vocab_size * 4ULL,
+                                             eng->rb_slab.buffer, eng->rb_logits_off, cbytes)) {
+                        return -19;
+                    }
+                    eng->eval_logits_cb(pf_pos0 + m0 + r0, cm, eng->rb_logits, eng->eval_logits_user);
+                }
+            }
+        }
+    } else if (need_h || save_gpu_h || need_logits) {
         const uint64_t last_off = (uint64_t)(P - 1U) * hc_dim * 4ULL;
         if (chained_cmd != VK_NULL_HANDLE) {
             cmd = chained_cmd;
@@ -10114,6 +10163,54 @@ int sc_engine_prefill(
     eng->prefill_tokens += n_tokens;
     eng->prefill_ms     += elapsed;
     return 0;
+}
+
+int sc_engine_eval_logits(
+    sc_engine_t    *eng,
+    const int32_t  *tokens,
+    uint32_t        n_tokens,
+    sc_logits_cb_t  cb,
+    void           *user
+) {
+    if (!eng || !tokens || !cb || n_tokens == 0U) return -1;
+    sc_engine_reset_state(eng);
+    if (eng->cache) sc_cache_set_prefill_mode(eng->cache, true);
+    eng->eval_logits_cb   = cb;
+    eng->eval_logits_user = user;
+    int rc = 0;
+    uint32_t done = 0U;
+    double t0 = now_ms(eng);
+    while (done < n_tokens) {
+        uint32_t remain = n_tokens - done;
+        if (remain > SC_MAX_BATCH_GPU) {
+            uint32_t chunk = (remain > SC_PF_SUB) ? SC_PF_SUB : remain;
+            rc = forward_prefill_chunk_gpu(eng, tokens + done, chunk,
+                                           true, false, NULL, NULL, false, NULL, NULL, NULL,
+                                           false, UINT32_MAX, false, false, 0U, 0U);
+            if (rc != 0) break;
+            done += chunk;
+        } else {
+            uint32_t chunk = remain;
+            size_t tbytes = (size_t)chunk * eng->hp.vocab_size * sizeof(float);
+            float *tmp = (float *)malloc(tbytes);
+            if (!tmp) { rc = -3; break; }
+            rc = forward_chunk_gpu(eng, tokens + done, chunk,
+                                   true, false, tmp, NULL, false, NULL, NULL, NULL,
+                                   false, UINT32_MAX, false, 0U, 0U, 0U);
+            if (rc == 0) cb(done, chunk, tmp, user);
+            free(tmp);
+            if (rc != 0) break;
+            done += chunk;
+        }
+    }
+    eng->eval_logits_cb   = NULL;
+    eng->eval_logits_user = NULL;
+    if (eng->cache) sc_cache_set_prefill_mode(eng->cache, false);
+    if (rc == 0) {
+        eng->prefill_tokens += n_tokens;
+        eng->prefill_ms     += now_ms(eng) - t0;
+    }
+    return rc;
 }
 
 int sc_engine_mtp_step(

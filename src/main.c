@@ -2541,6 +2541,11 @@ static void print_usage(void) {
         "  --hot-cache <path>       Shorthand: both --warm-cache and --save-hot-cache\n"
         "  --pld-cache <path>       Persistent 3/4-gram suffix cache (~2 MB) for --prompt-lookup\n"
         "  --prefix-cache <path>    Persistent disk prefix cache (state + KV + indexer)\n"
+        "  --eval-ppl <file>        Teacher-forced PPL + optional exact full-vocab KL-Div dump/compare\n"
+        "  --eval-max-tok <n>       Max tokens for --eval-ppl (default 2048)\n"
+        "  --eval-kl-save <path>    Save raw FP32 reference logits [n_pred, vocab] for KL-Div\n"
+        "  --eval-kl-ref <path>     Compare live logits against saved FP32 reference (exact KL/top-k)\n"
+        "  --eval-json <path>       Write --eval-ppl summary JSON\n"
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --kbvq <e> <o>           P6-4 opt-in KBVQ-MoE 2.50-bpw codebook VQ shadow miss stripes\n"
@@ -2584,6 +2589,262 @@ static void print_spec_stats(const sc_spec_ctx_t *spec, const sc_spec_config_t *
     fprintf(fp, "\n");
 }
 
+static int cmp_dbl_asc(const void *a, const void *b) {
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da < db) ? -1 : ((da > db) ? 1 : 0);
+}
+
+typedef struct {
+    const int32_t *tokens;
+    uint32_t       n_tokens;
+    uint32_t       vocab;
+    FILE          *save_fp;
+    FILE          *ref_fp;
+    float         *ref_row;
+    double        *p_probs;
+    uint32_t       n_pred;
+    double         nll_sum;
+    double         nll_ref_sum;
+    double         kl_sum;
+    double        *kls;
+    double        *dnlls;
+    uint64_t       top1_agree;
+    uint64_t       top5_agree;
+    uint64_t       gt_top1;
+    uint64_t       gt_top1_ref;
+    uint32_t       cap_pred;
+    int32_t        err;
+    uint32_t       worst_pos[8];
+    double         worst_kl[8];
+    int32_t        worst_pred[8];
+    int32_t        worst_ref[8];
+    int32_t        worst_tgt[8];
+} sc_ppl_ctx_t;
+
+static void eval_ppl_cb(uint32_t pos0, uint32_t count, const float *logits, void *user) {
+    sc_ppl_ctx_t *ctx = (sc_ppl_ctx_t *)user;
+    if (ctx->err) return;
+    const uint32_t V = ctx->vocab;
+    for (uint32_t r = 0U; r < count; ++r) {
+        uint32_t t = pos0 + r;
+        if (t + 1U >= ctx->n_tokens) break;
+        const float *row = logits + (size_t)r * V;
+        int32_t tgt = ctx->tokens[t + 1U];
+        if (ctx->save_fp) {
+            if (fwrite(row, sizeof(float), V, ctx->save_fp) != V) { ctx->err = -10; return; }
+        }
+        double mx = (double)row[0];
+        int32_t am = 0;
+        for (uint32_t v = 1U; v < V; ++v) {
+            double x = (double)row[v];
+            if (x > mx) { mx = x; am = (int32_t)v; }
+        }
+        double sum = 0.0;
+        for (uint32_t v = 0U; v < V; ++v) sum += exp((double)row[v] - mx);
+        double lse = mx + log(sum);
+        double nll = lse - (double)row[tgt];
+        ctx->nll_sum += nll;
+        if (am == tgt) ctx->gt_top1++;
+
+        if (ctx->ref_fp && ctx->ref_row && ctx->p_probs) {
+            if (fread(ctx->ref_row, sizeof(float), V, ctx->ref_fp) != V) { ctx->err = -11; return; }
+            double mxr = (double)ctx->ref_row[0];
+            int32_t amr = 0;
+            for (uint32_t v = 1U; v < V; ++v) {
+                double x = (double)ctx->ref_row[v];
+                if (x > mxr) { mxr = x; amr = (int32_t)v; }
+            }
+            double sumr = 0.0;
+            for (uint32_t v = 0U; v < V; ++v) {
+                double e = exp((double)ctx->ref_row[v] - mxr);
+                ctx->p_probs[v] = e;
+                sumr += e;
+            }
+            double lser = mxr + log(sumr);
+            double nllr = lser - (double)ctx->ref_row[tgt];
+            ctx->nll_ref_sum += nllr;
+            if (amr == tgt) ctx->gt_top1_ref++;
+            if (am == amr)  ctx->top1_agree++;
+            /* top-5 overlap check (candidate argmax in ref top-5) */
+            double thr5 = -1e30;
+            int32_t rtop5[5] = {0};
+            double  vtop5[5] = {-1e30, -1e30, -1e30, -1e30, -1e30};
+            for (uint32_t v = 0U; v < V; ++v) {
+                double x = (double)ctx->ref_row[v];
+                if (x > vtop5[4]) {
+                    int j = 4;
+                    while (j > 0 && x > vtop5[j - 1]) { vtop5[j] = vtop5[j - 1]; rtop5[j] = rtop5[j - 1]; --j; }
+                    vtop5[j] = x; rtop5[j] = (int32_t)v;
+                }
+            }
+            (void)thr5;
+            for (int j = 0; j < 5; ++j) {
+                if (am == rtop5[j]) { ctx->top5_agree++; break; }
+            }
+            double inv_sumr = 1.0 / sumr;
+            double kl = 0.0;
+            for (uint32_t v = 0U; v < V; ++v) {
+                double p = ctx->p_probs[v] * inv_sumr;
+                if (p > 1e-18) {
+                    double dlp = ((double)ctx->ref_row[v] - lser) - ((double)row[v] - lse);
+                    kl += p * dlp;
+                }
+            }
+            if (kl < 0.0) kl = 0.0;
+            ctx->kl_sum += kl;
+            if (ctx->n_pred < ctx->cap_pred) {
+                ctx->kls[ctx->n_pred] = kl;
+                ctx->dnlls[ctx->n_pred] = nll - nllr;
+            }
+            int wmin = 0;
+            for (int k = 1; k < 8; ++k) if (ctx->worst_kl[k] < ctx->worst_kl[wmin]) wmin = k;
+            if (kl > ctx->worst_kl[wmin]) {
+                ctx->worst_kl[wmin]   = kl;
+                ctx->worst_pos[wmin]  = t;
+                ctx->worst_pred[wmin] = am;
+                ctx->worst_ref[wmin]  = amr;
+                ctx->worst_tgt[wmin]  = tgt;
+            }
+        }
+        ctx->n_pred++;
+    }
+}
+
+static int run_eval_ppl(
+    sc_app_t   *app,
+    const char *text_path,
+    uint32_t    max_tok,
+    const char *kl_save_path,
+    const char *kl_ref_path,
+    const char *json_path
+) {
+    FILE *fp = fopen(text_path, "rb");
+    if (!fp) { fprintf(stderr, "[eval-ppl] cannot open %s\n", text_path); return 2; }
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz <= 0) { fclose(fp); fprintf(stderr, "[eval-ppl] empty file %s\n", text_path); return 2; }
+    char *txt = (char *)malloc((size_t)fsz + 1U);
+    if (!txt || fread(txt, 1U, (size_t)fsz, fp) != (size_t)fsz) {
+        free(txt); fclose(fp); fprintf(stderr, "[eval-ppl] read failed\n"); return 2;
+    }
+    txt[fsz] = '\0';
+    fclose(fp);
+
+    int need = sc_tok_encode(&app->tok, txt, (size_t)fsz, NULL, 0U, false);
+    if (need < 0) need = -need;
+    if (need < 2) { free(txt); fprintf(stderr, "[eval-ppl] too few tokens (%d)\n", need); return 2; }
+    int32_t *all_ids = (int32_t *)malloc((size_t)need * sizeof(int32_t));
+    int got = sc_tok_encode(&app->tok, txt, (size_t)fsz, all_ids, (size_t)need, false);
+    free(txt);
+    if (got < 2) { free(all_ids); fprintf(stderr, "[eval-ppl] encode failed (%d)\n", got); return 2; }
+    uint32_t n_tok = (uint32_t)got;
+    if (max_tok > 0U && n_tok > max_tok) n_tok = max_tok;
+
+    const sc_hparams_t *hp = sc_engine_hparams(app->eng);
+    const uint32_t V = hp->vocab_size;
+    sc_ppl_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.tokens   = all_ids;
+    ctx.n_tokens = n_tok;
+    ctx.vocab    = V;
+    ctx.cap_pred = n_tok - 1U;
+    if (kl_save_path) {
+        ctx.save_fp = fopen(kl_save_path, "wb");
+        if (!ctx.save_fp) { free(all_ids); fprintf(stderr, "[eval-ppl] cannot write %s\n", kl_save_path); return 2; }
+    }
+    if (kl_ref_path) {
+        ctx.ref_fp  = fopen(kl_ref_path, "rb");
+        ctx.ref_row = (float *)malloc((size_t)V * sizeof(float));
+        ctx.p_probs = (double *)malloc((size_t)V * sizeof(double));
+        ctx.kls     = (double *)malloc((size_t)ctx.cap_pred * sizeof(double));
+        ctx.dnlls   = (double *)malloc((size_t)ctx.cap_pred * sizeof(double));
+        if (!ctx.ref_fp || !ctx.ref_row || !ctx.p_probs || !ctx.kls || !ctx.dnlls) {
+            if (ctx.save_fp) fclose(ctx.save_fp);
+            if (ctx.ref_fp) fclose(ctx.ref_fp);
+            free(ctx.ref_row); free(ctx.p_probs); free(ctx.kls); free(ctx.dnlls); free(all_ids);
+            fprintf(stderr, "[eval-ppl] cannot open ref or OOM\n");
+            return 2;
+        }
+    }
+
+    int rc = sc_engine_eval_logits(app->eng, all_ids, n_tok, eval_ppl_cb, &ctx);
+    if (ctx.save_fp) fclose(ctx.save_fp);
+    if (ctx.ref_fp) fclose(ctx.ref_fp);
+    if (rc != 0 || ctx.err != 0 || ctx.n_pred == 0U) {
+        fprintf(stderr, "[eval-ppl] failed rc=%d err=%d n_pred=%u\n", rc, ctx.err, ctx.n_pred);
+        free(ctx.ref_row); free(ctx.p_probs); free(ctx.kls); free(ctx.dnlls); free(all_ids);
+        return 3;
+    }
+
+    double mean_nll = ctx.nll_sum / (double)ctx.n_pred;
+    double ppl      = exp(mean_nll);
+    double acc1     = 100.0 * (double)ctx.gt_top1 / (double)ctx.n_pred;
+    fprintf(stderr, "[eval-ppl] %s | n_tok=%u n_pred=%u | NLL=%.6f PPL=%.4f top1_gt=%.2f%%\n",
+            text_path, n_tok, ctx.n_pred, mean_nll, ppl, acc1);
+
+    const char *base_name = text_path;
+    for (const char *p = text_path; *p; ++p) if (*p == '/' || *p == '\\') base_name = p + 1;
+    FILE *jf = json_path ? fopen(json_path, "w") : NULL;
+    if (ctx.ref_row && ctx.n_pred > 0U) {
+        qsort(ctx.kls, ctx.n_pred, sizeof(double), cmp_dbl_asc);
+        qsort(ctx.dnlls, ctx.n_pred, sizeof(double), cmp_dbl_asc);
+        uint32_t i50 = (uint32_t)((ctx.n_pred - 1U) * 0.50);
+        uint32_t i95 = (uint32_t)((ctx.n_pred - 1U) * 0.95);
+        uint32_t i99 = (uint32_t)((ctx.n_pred - 1U) * 0.99);
+        uint32_t imx = ctx.n_pred - 1U;
+        double mean_nllr = ctx.nll_ref_sum / (double)ctx.n_pred;
+        double ppl_r     = exp(mean_nllr);
+        double mean_kl   = ctx.kl_sum / (double)ctx.n_pred;
+        double mean_dnll = mean_nll - mean_nllr;
+        double t1_ag     = 100.0 * (double)ctx.top1_agree / (double)ctx.n_pred;
+        double t5_ag     = 100.0 * (double)ctx.top5_agree / (double)ctx.n_pred;
+        double acc1_r    = 100.0 * (double)ctx.gt_top1_ref / (double)ctx.n_pred;
+        fprintf(stderr,
+                "[eval-kl] ref_PPL=%.4f cand_PPL=%.4f ratio=%.4fx dNLL=%.6f | "
+                "KL mean=%.6f p50=%.6f p95=%.6f p99=%.6f max=%.6f | "
+                "top1_agree=%.2f%% top5_agree=%.2f%% gt_top1=%.2f%%->%.2f%%\n",
+                ppl_r, ppl, ppl / ppl_r, mean_dnll,
+                mean_kl, ctx.kls[i50], ctx.kls[i95], ctx.kls[i99], ctx.kls[imx],
+                t1_ag, t5_ag, acc1_r, acc1);
+        if (jf) {
+            fprintf(jf,
+                    "{\n  \"file\": \"%s\",\n  \"n_tok\": %u,\n  \"n_pred\": %u,\n"
+                    "  \"ref_nll\": %.8f,\n  \"ref_ppl\": %.6f,\n  \"ref_top1_gt_pct\": %.4f,\n"
+                    "  \"cand_nll\": %.8f,\n  \"cand_ppl\": %.6f,\n  \"cand_top1_gt_pct\": %.4f,\n"
+                    "  \"ppl_ratio\": %.6f,\n  \"mean_dnll\": %.8f,\n"
+                    "  \"dnll_p50\": %.8f,\n  \"dnll_p95\": %.8f,\n  \"dnll_p99\": %.8f,\n  \"dnll_max\": %.8f,\n"
+                    "  \"kl_mean\": %.8f,\n  \"kl_p50\": %.8f,\n  \"kl_p95\": %.8f,\n  \"kl_p99\": %.8f,\n  \"kl_max\": %.8f,\n"
+                    "  \"top1_agree_pct\": %.4f,\n  \"top5_agree_pct\": %.4f,\n  \"worst_tokens\": [",
+                    base_name, n_tok, ctx.n_pred,
+                    mean_nllr, ppl_r, acc1_r, mean_nll, ppl, acc1,
+                    ppl / ppl_r, mean_dnll,
+                    ctx.dnlls[i50], ctx.dnlls[i95], ctx.dnlls[i99], ctx.dnlls[imx],
+                    mean_kl, ctx.kls[i50], ctx.kls[i95], ctx.kls[i99], ctx.kls[imx],
+                    t1_ag, t5_ag);
+            for (int k = 0; k < 8; ++k) {
+                char st[64] = {0}, sr[64] = {0}, sp[64] = {0};
+                sc_tok_decode(&app->tok, &ctx.worst_tgt[k], 1U, st, sizeof(st) - 1U);
+                sc_tok_decode(&app->tok, &ctx.worst_ref[k], 1U, sr, sizeof(sr) - 1U);
+                sc_tok_decode(&app->tok, &ctx.worst_pred[k], 1U, sp, sizeof(sp) - 1U);
+                fprintf(jf, "%s{\"pos\":%u,\"kl\":%.6f,\"tgt_id\":%d,\"ref_id\":%d,\"cand_id\":%d}",
+                        k ? "," : "", ctx.worst_pos[k], ctx.worst_kl[k],
+                        ctx.worst_tgt[k], ctx.worst_ref[k], ctx.worst_pred[k]);
+                (void)st; (void)sr; (void)sp;
+            }
+            fprintf(jf, "]\n}\n");
+        }
+    } else if (jf) {
+        fprintf(jf,
+                "{\n  \"file\": \"%s\",\n  \"n_tok\": %u,\n  \"n_pred\": %u,\n"
+                "  \"nll\": %.8f,\n  \"ppl\": %.6f,\n  \"top1_gt_pct\": %.4f\n}\n",
+                base_name, n_tok, ctx.n_pred, mean_nll, ppl, acc1);
+    }
+    if (jf) fclose(jf);
+    free(ctx.ref_row); free(ctx.p_probs); free(ctx.kls); free(ctx.dnlls); free(all_ids);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     sc_engine_config_t ecfg = sc_engine_default_config();
     sc_spec_config_t   scfg = sc_spec_default_config();
@@ -2597,6 +2858,11 @@ int main(int argc, char **argv) {
     const char *save_hot_path = NULL;
     const char *pld_cache_path = NULL;
     const char *prefix_cache_path = NULL;
+    const char *eval_ppl_path     = NULL;
+    const char *eval_kl_save      = NULL;
+    const char *eval_kl_ref       = NULL;
+    const char *eval_json_path    = NULL;
+    uint32_t    eval_max_tok      = 2048U;
     int32_t     max_tok   = 256;
     bool        max_tok_set = false;
     uint16_t    serve_port = 0;
@@ -2752,6 +3018,16 @@ int main(int argc, char **argv) {
             ecfg.mtp_ace_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--mtp-min-k") == 0 && i + 1 < argc) {
             ecfg.mtp_min_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--eval-ppl") == 0 && i + 1 < argc) {
+            eval_ppl_path = argv[++i];
+        } else if (strcmp(argv[i], "--eval-max-tok") == 0 && i + 1 < argc) {
+            eval_max_tok = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--eval-kl-save") == 0 && i + 1 < argc) {
+            eval_kl_save = argv[++i];
+        } else if (strcmp(argv[i], "--eval-kl-ref") == 0 && i + 1 < argc) {
+            eval_kl_ref = argv[++i];
+        } else if (strcmp(argv[i], "--eval-json") == 0 && i + 1 < argc) {
+            eval_json_path = argv[++i];
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
@@ -2853,7 +3129,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (serve_port > 0) {
+    if (eval_ppl_path) {
+        if (run_eval_ppl(&app, eval_ppl_path, eval_max_tok, eval_kl_save, eval_kl_ref, eval_json_path) != 0) {
+            goto cleanup;
+        }
+    } else if (serve_port > 0) {
         sc_http_config_t hcfg = {
             .bind_addr          = bind_host,
             .port               = serve_port,

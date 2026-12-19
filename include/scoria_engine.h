@@ -149,6 +149,16 @@ int sc_engine_prefill(
     float         *out_last_h_nextn
 );
 
+/* Teacher-forced chunked logits stream (0 extra host RAM) for PPL & exact KL-divergence eval. */
+typedef void (*sc_logits_cb_t)(uint32_t pos0, uint32_t count, const float *logits, void *user);
+int sc_engine_eval_logits(
+    sc_engine_t    *eng,
+    const int32_t  *tokens,
+    uint32_t        n_tokens,
+    sc_logits_cb_t  cb,
+    void           *user
+);
+
 /*
  * 1-layer MTP step (blk.40 / last layer):
  *   token:            next candidate token ID
