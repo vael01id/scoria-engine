@@ -19,23 +19,35 @@ Tested with `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`AD-IQ4_XS`, 2 shards, `
 | Engine Profile | Decode Speed | Prefill Speed | NVMe Cold Miss | Peak Total RAM | Vulkan Validation |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Scoria Base** (`256-expert Q8_0`, lossless) | `10.97 tok/s` | `45.35 tok/s` | `15.3%` (`72.43 MB/tok`) | `8.55 GB` | `vk_val=0/0` |
-| **Scoria Fast · 640-Chat** (`REAP-160 + HOBBIT Q2_K + ACE 0.55`) | `25.18 tok/s` (`2.30×`) | `74.53 tok/s` (`1.64×`) | `5.0%` (`17.45 MB/tok`) | `8.46 GB` | `vk_val=0/0` |
-| **Scoria Fast · 2048-Eval** (`REAP-160 + HOBBIT Q2_K + ACE 0.55`) | **`26.29 tok/s`** (**`2.40×`**) | **`81.02 tok/s`** (**`1.79×`**) | **`4.7%`** (**`17.06 MB/tok`**, `4.25×` less SSD I/O) | **`8.46 GB`** | `vk_val=0/0` |
+| **Phase 5 Fast · 640-Chat** (`REAP-160 + HOBBIT Q2_K + ACE 0.55`) | `25.18 tok/s` (`2.30×`) | `74.53 tok/s` (`1.64×`) | `5.0%` (`17.45 MB/tok`) | `8.46 GB` | `vk_val=0/0` |
+| **Phase 5 Fast · 2048-Eval** (`REAP-160 + HOBBIT Q2_K + ACE 0.55`) | `26.29 tok/s` (`2.40×`) | `81.02 tok/s` (`1.79×`) | **`4.7%`** (**`17.06 MB/tok`**, `4.25×` less SSD I/O) | **`8.46 GB`** | `vk_val=0/0` |
+| **Phase 6 Locked · 2048-Eval** (`REAP-160 + KBVQ-MoE 2.5-bpw + ACE 0.35`, `N=100`) | **`26.6 tok/s`** (**`2.43×`**) | **`125.05`** (`PF512`) / **`118.69`** (`PF2433+`) `tok/s` warm | `23.1 MB/tok` | `8.87 GB` | `vk_val=0/0` |
 
 ### Reasoning Accuracy & Honest Lossy Trade-off Disclosure
 
-Comparing HuggingFace's published `AD-IQ4_XS` (`v1.8`, `llama.cpp` on 2× A100, `max=2048`, `temp=0.7`, `n=300`) against our local `30`-item sample (`10` MMLU-Pro + `10` MATH-500 + `10` BBH):
+Comparing HuggingFace's published `AD-IQ4_XS` (`v1.8`, `llama.cpp` on 2× A100, `max=2048`, `temp=0.7`, `n=300`) against our local `Phase 5` (`n=30*`) and stratified `Phase 6 Locked` (`N=100`: `34` MMLU-Pro across 14 categories, `33` MATH-500 L1–L5, `33` BBH) runs:
 
 | Configuration | MMLU-Pro | MATH-500 | BBH | Overall |
 | :--- | :---: | :---: | :---: | :---: |
 | **HF Published `AD-IQ4_XS` (`v1.8`, `n=300`)** | `73.6%` (`103/140`) | `94.0%` (`94/100`) | `98.3%` (`59/60`) | `85.3%` (`256/300`) |
-| **Scoria Fast · `2048-Eval` (`n=30*`)** | `80.0%` (`8/10`) | `90.0%` (`9/10`) | `100.0%` (`10/10`) | **`90.0%`** (`27/30*`) |
-| **Scoria Fast · `640-Chat` (`n=30`)** | `50.0%` (`5/10`) | `90.0%` (`9/10`) | `80.0%` (`8/10`) | `73.3%` (`22/30`) |
+| **Phase 5 Fast · `2048-Eval` (`n=30*`)** | `80.0%` (`8/10`) | `90.0%` (`9/10`) | `100.0%` (`10/10`) | `90.0%` (`27/30*`) |
+| **Phase 5 Fast · `640-Chat` (`n=30`)** | `50.0%` (`5/10`) | `90.0%` (`9/10`) | `80.0%` (`8/10`) | `73.3%` (`22/30`) |
+| **Phase 6 Locked · `2048-Eval` (`N=100`)** | `67.7%` | **`93.9%`** | **`100.0%`** | **`87.0%`** (`95% CI [79.0%, 92.2%]`) |
 
 *\*Methodology & caveats:*
+- **`Phase 6 Locked` (`N=100`):** Stratified panel (`34` MMLU-Pro, `33` MATH-500 L1–L5, `33` BBH); `4` truncated at `-n 2560` (`3` misses, `1` passed). Overall 95% Wilson CI `[79.0%, 92.2%]`.
 - **`640-Chat` drop (`73.3%`):** Caused primarily by `--think-budget 640`, which forced early `</think>` closure on all `10/10` MMLU-Pro prompts. Raising generation room to `--think-budget 1536 -n 2048` recovered MMLU-Pro to `80.0%` and BBH to `100%`.
 - **`2048-Eval` (`n=30*`):** Re-ran all `10` MMLU-Pro items plus the `3` non-MMLU misses at `max=2048` (`10/13 = 76.9%`), combined with `17/17` MATH-500/BBH items that already passed under the stricter `640` budget.
-- **Paired Base vs. Fast Audit (`6` matched prompts):** Running Scoria Base (`256-expert Q8_0`) on `3` suite controls plus all `3` `2048-Eval` failures yielded `5/6` (Base) vs. `3/6` (Fast): all `3` controls matched, `1` MMLU-Pro error (`#2`) failed identically on Base, and **`2/30` multi-step quantitative items** (`#5` chemistry stoichiometry and `#18` geometry) drifted under `REAP-160 + HOBBIT Q2_K + ACE 0.55`. On a full `300`-item panel, the `Fast` preset is estimated to score roughly `~80–84%` (`~83–85%` on the `Balanced` server preset or with `--ssm-q5k-fallback` + `--hobbit-thresh`), trading ~2–5 points on extreme multi-step math/science for `2.40×` decode speed and `4.25×` lower SSD traffic.
+- **Paired Base vs. Fast Audit (`6` matched prompts):** Running Scoria Base (`256-expert Q8_0`) on `3` suite controls plus all `3` `2048-Eval` failures yielded `5/6` (Base) vs. `3/6` (Fast): all `3` controls matched, `1` MMLU-Pro error (`#2`) failed identically on Base, and **`2/30` multi-step quantitative items** drifted under `REAP-160 + HOBBIT Q2_K + ACE 0.55`. Default launchers now ship the **Phase 7/8 Near-Lossless (`Base 256 + Q3_S 3.50-bpw`)** stack for higher fidelity while keeping `--fast` opt-in.
+
+---
+
+## Recent Engine Updates (Phase 6 → Phase 8)
+
+- **Phase 6 (Silicon Saturation):** BypassIO, 2 MB pages fallback, GPU-driven indirect MoE dispatch, Phase-A secondary CB reuse, 16B-aligned SoA `Q8_0` KV, zero-barrier Wave32 QSA, `KBVQ-MoE 2.50-bpw` shadow misses, Token Recycling L3 table, and `M=128` weight-stationary tiled prefill.
+- **Phase 7 (Near-Lossless Tier 3):** Default launchers switched to `Base 256 + Q3_S 3.50-bpw` shadow (+Pool B), `EVICT` cost-aware multi-step draft truncation, cache-only self-assisted drafting (`SpecMoE`), async residual-lookahead `L+1` router prefetch, LDS-tiled X reuse in `moe_gemm_prefill`, double-buffered zero-stall Wave T2 overlap, and opt-in session-aware domain affinity EWMA.
+- **Phase 8 (`p8-1` → `p8-8` + Eval):** Fused GPU top-K / online softmax Z / penalty bitset, `idx_raw` ring buffer & borrowable chunked KV cache, stochastic self-draft top-K & tier-aware `EVICT`, async `T1B→T2` demotion with 2-hit hysteresis & Markov hit-rate gate, merged DeltaNet/QSA dispatches + `IQ4_XS` 16B SoA repack, `P=1024` / `max_conc=64` prefill with `SC_PF_SUB=512` tiles, dense QSA, disk prefix cache, opt-in `start_scoria_chat.bat --fast` preset, and teacher-forced `--eval-ppl` + exact FP32 KL-divergence.
+- **TUI & Server:** Box-drawing markdown tables, inline bold/italic rendering, scroll-proof collapsible `<think>` UI, and `start_scoria_server.bat` binding to `--host 0.0.0.0` with auto-detected Tailscale base URL display.
 
 ---
 
@@ -80,7 +92,7 @@ cmake --build build --config Release
 
 *(If not using Ninja, omit `-G Ninja` to use your default Visual Studio generator.)*
 
-This builds `build\scoria.exe`, packing/pruning tools (`scoria_pack.exe`, `scoria_pack_hobbit.exe`, `scoria_reap_prune.exe`), compiled shaders in `build\spv\`, and unit/parity test binaries.
+This builds `build\scoria.exe`, packing/pruning tools (`scoria_pack.exe`, `scoria_pack_hobbit.exe`, `scoria_pack_kbvq.exe`, `scoria_pack_q3s.exe`, `scoria_reap_prune.exe`), compiled shaders in `build\spv\`, and unit/parity test binaries.
 
 ---
 
@@ -124,17 +136,20 @@ Both `start_scoria_chat.bat` and `start_scoria_server.bat` run directly on raw G
 ### 3. Launch Interactive Chat or OpenAI API Server
 
 ```bat
-:: Interactive TrueColor terminal chat (auto-discovers .\models\ or SCORIA_MODEL_DIR)
+:: Interactive TrueColor terminal chat (default lossless; add --fast for opt-in speed preset)
 start_scoria_chat.bat
+start_scoria_chat.bat --fast
 
-:: OpenAI-compatible HTTP server on http://127.0.0.1:8080/v1 (Balanced ACE settings)
+:: OpenAI-compatible HTTP server on http://127.0.0.1:8080/v1 (binds 0.0.0.0, prints Tailscale URL if active)
 start_scoria_server.bat
 ```
 
 Useful environment overrides before launching:
 - `set SCORIA_MODEL_DIR=D:\my_models\qwen4` — custom model folder (default checks `.\models` then `C:\models\qwen4-35b-a3b`)
 - `set SCORIA_CACHE_DIR=E:\scoria_cache` — place `odd` `.scpack` stripes on a second NVMe drive
-- `set SCORIA_FORCE_BASE=1` — ignore `reap160_*` and run the 256-expert Base model
+- `set HOST=127.0.0.1` (or your Tailscale IP) — override `start_scoria_server.bat` bind address (default `0.0.0.0`)
+- `set SCORIA_USE_REAP160=1` — use `reap160_*` pruned pack if present
+- `set SCORIA_USE_KBVQ=1` / `set SCORIA_USE_Q2K=1` — select `KBVQ-MoE` or `HOBBIT Q2_K` shadow pack instead of default `Q3_S`
 - Pass extra flags directly, e.g. `start_scoria_chat.bat --ssm-q5k-fallback --hobbit-thresh 0.15` for higher mathematical precision
 
 ---
