@@ -1487,6 +1487,89 @@ static int run_self_test(bool validate) {
         free(seq); free(ref_lg); free(got_lg); free(tmp_lg);
     }
 
+    /* P8-6: Verify single-chunk P=1024 & P=2048 prefill (SC_PF_MAX_CONC=64, Bank1/T2 overlap, PLE sort/dedup) */
+    {
+        const uint32_t N_TOK = 2048U;
+        const uint32_t HALF  = 1024U;
+        int32_t *seq    = (int32_t *)malloc((size_t)N_TOK * sizeof(int32_t));
+        float   *ref_lg = (float *)calloc(SYNTH_VOCAB, sizeof(float));
+        float   *got_lg = (float *)calloc(SYNTH_VOCAB, sizeof(float));
+        float   *got_f  = (float *)calloc(SYNTH_VOCAB, sizeof(float));
+        float   *got512 = (float *)calloc(SYNTH_VOCAB, sizeof(float));
+        float   *got2k  = (float *)calloc(SYNTH_VOCAB, sizeof(float));
+        float   *ref2k  = (float *)calloc(SYNTH_VOCAB, sizeof(float));
+        CHECK(seq && ref_lg && got_lg && got_f && got512 && got2k && ref2k, "P8-6 alloc");
+        /* Mix repeating n-grams (exercises PLE sort/dedup) with varied tokens (exercises Bank0/1 + T2 + GPU hits) */
+        for (uint32_t i = 0U; i < N_TOK; ++i) {
+            seq[i] = (i % 17U < 5U) ? (int32_t)(1U + (i % 5U))
+                                    : (int32_t)(1U + ((i * 53U + 7U) % (SYNTH_VOCAB - 2U)));
+        }
+
+        sc_engine_config_t cp = sc_engine_default_config();
+        cp.shard1_path       = s1_path;
+        cp.shard2_path       = s2_path;
+        cp.max_ctx           = 4096U;
+        cp.kv_f16            = false;
+        cp.enable_validation = validate;
+        cp.max_cache_mib     = 64.0;
+
+        sc_engine_t *ep = NULL;
+        CHECK(sc_engine_create(&ep, &cp, err, sizeof(err)) == 0, "P8-6 engine: %s", err);
+
+        /* Reference: M=1 token-by-token (first 1024) */
+        for (uint32_t i = 0U; i < HALF; ++i) {
+            CHECK(sc_engine_forward(ep, &seq[i], 1U, (i + 1U == HALF) ? ref_lg : NULL, NULL) == 0,
+                  "P8-6 M=1 ref i=%u", i);
+        }
+
+        /* Single-chunk P=1024 vs 2x P=512 vs M=1 */
+        sc_engine_reset_state(ep);
+        CHECK(sc_engine_prefill(ep, seq, HALF, got_lg, NULL) == 0, "P8-6 prefill P=1024");
+        float  d1024 = max_abs_err(ref_lg, got_lg, SYNTH_VOCAB);
+        double c1024 = cosine_sim(ref_lg, got_lg, SYNTH_VOCAB);
+
+        sc_engine_reset_state(ep);
+        CHECK(sc_engine_prefill(ep, seq, 512U, NULL, NULL) == 0, "P8-6 pf 512a");
+        CHECK(sc_engine_prefill(ep, seq + 512U, 512U, got512, NULL) == 0, "P8-6 pf 512b");
+        float d512_vs_m1   = max_abs_err(ref_lg, got512, SYNTH_VOCAB);
+        float d1024_vs_512 = max_abs_err(got512, got_lg, SYNTH_VOCAB);
+
+        sc_engine_reset_state(ep);
+        CHECK(sc_engine_prefill(ep, seq, HALF - 1U, NULL, NULL) == 0, "P8-6 prefill P=1023");
+        CHECK(sc_engine_forward(ep, &seq[HALF - 1U], 1U, got_f, NULL) == 0, "P8-6 tail M=1");
+        float d1023        = max_abs_err(ref_lg, got_f, SYNTH_VOCAB);
+        float d1023_vs_512 = max_abs_err(got512, got_f, SYNTH_VOCAB);
+
+        /* Single-chunk P=2048 vs 4x P=512 */
+        sc_engine_reset_state(ep);
+        for (uint32_t c = 0U; c < N_TOK; c += 512U) {
+            CHECK(sc_engine_prefill(ep, seq + c, 512U, (c + 512U == N_TOK) ? ref2k : NULL, NULL) == 0, "P8-6 4x512");
+        }
+        sc_engine_reset_state(ep);
+        CHECK(sc_engine_prefill(ep, seq, N_TOK, got2k, NULL) == 0, "P8-6 prefill P=2048");
+        float d2048_vs_512 = max_abs_err(ref2k, got2k, SYNTH_VOCAB);
+
+        int32_t am_m1   = argmax_f32(ref_lg, SYNTH_VOCAB);
+        int32_t am_1024 = argmax_f32(got_lg, SYNTH_VOCAB);
+        int32_t am_1023 = argmax_f32(got_f,  SYNTH_VOCAB);
+        CHECK(d1024_vs_512 < 1e-4f, "P8-6 P=1024 vs 2x512 max_diff=%.6e (>=1e-4)", d1024_vs_512);
+        CHECK(d1023_vs_512 < 1e-4f, "P8-6 P=1023+1 vs 2x512 max_diff=%.6e (>=1e-4)", d1023_vs_512);
+        CHECK(d2048_vs_512 < 1e-4f, "P8-6 P=2048 vs 4x512 max_diff=%.6e (>=1e-4)", d2048_vs_512);
+        CHECK(c1024 > 0.99995 && d1024 <= d512_vs_m1 + 1e-5f,
+              "P8-6 P=1024 vs M=1 drift d1024=%.3e d512=%.3e cos=%.7f", d1024, d512_vs_m1, c1024);
+        CHECK(am_1024 == am_m1 && am_1023 == am_m1,
+              "P8-6 argmax mismatch m1=%d p1024=%d p1023=%d", am_m1, am_1024, am_1023);
+
+        sc_engine_telemetry_t tp;
+        sc_engine_get_telemetry(ep, &tp);
+        CHECK(tp.vk_validation_errors == 0U && tp.vk_validation_warnings == 0U,
+              "P8-6 vk_val=%u/%u", tp.vk_validation_errors, tp.vk_validation_warnings);
+        printf("PASS [P8-6]: P=1024/2048 vs 512 (d1k=%.2e, d2k=%.2e, d1023=%.2e) | vs M=1 (d=%.2e, d1023=%.2e, cos=%.7f, argmax=%d), PLE sort/dedup, val=0/0\n",
+               d1024_vs_512, d2048_vs_512, d1023_vs_512, d1024, d1023, c1024, am_1024);
+        sc_engine_destroy(ep);
+        free(seq); free(ref_lg); free(got_lg); free(got_f); free(got512); free(got2k); free(ref2k);
+    }
+
     printf("=== ALL test_vk_vs_cpu --self-test PASSED ===\n");
     ret = 0;
 

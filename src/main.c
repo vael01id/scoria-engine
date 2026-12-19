@@ -322,8 +322,8 @@ static int run_generation(
             QueryPerformanceFrequency(&pf_freq);
             QueryPerformanceCounter(&pf_t0);
             if (todo >= 256U) {
-                fprintf(stderr, "[scoria prefill] start: prompt=%zu cached=%zu to_prefill=%zu (P=512 chunks)\n",
-                        n_prompt, prefix_hit_len, todo);
+                fprintf(stderr, "[scoria prefill] start: prompt=%zu cached=%zu to_prefill=%zu (P=%u chunks)\n",
+                        n_prompt, prefix_hit_len, todo, (unsigned)SC_PREFILL_MAX_P);
             }
             while (done < todo) {
                 if (g_stop_flag || (emit && !emit(emit_ctx, -1, NULL, 0))) {
@@ -331,7 +331,7 @@ static int run_generation(
                     break;
                 }
                 size_t chunk = todo - done;
-                if (chunk > 512U) chunk = 512U;
+                if (chunk > (size_t)SC_PREFILL_MAX_P) chunk = (size_t)SC_PREFILL_MAX_P;
                 if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len + done,
                                       (uint32_t)chunk, NULL, NULL) != 0) {
                     return -3;

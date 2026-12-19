@@ -16,6 +16,8 @@
 extern "C" {
 #endif
 
+#define SC_PREFILL_MAX_P 1024U
+
 typedef struct {
     const char *shard1_path;
     const char *shard2_path;
