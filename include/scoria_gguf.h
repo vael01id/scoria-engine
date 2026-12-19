@@ -6,7 +6,7 @@
 #define SC_MAX_TENSORS      1024U
 #define SC_TENSOR_HT_CAP    2048U /* power of 2, > 2x SC_MAX_TENSORS */
 #define SC_TENSOR_NAME_MAX  64U
-#define SC_MAX_SHARDS       8U
+#define SC_MAX_SHARDS       6U
 
 typedef struct {
     char     arch[32];

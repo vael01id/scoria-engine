@@ -22,8 +22,6 @@ goto :parse_args
 
 set "FAST_ARGS="
 if /I "%CHAT_MODE%"=="fast" (
-    set "SCORIA_USE_KBVQ_TAIL=1"
-    if not defined HOBBIT_TAIL_THRESH set "HOBBIT_TAIL_THRESH=0.15"
     set "FAST_ARGS=--asd-regret 0.15 --ace-thresh 0.15 --ace-min-k 6"
 ) else (
     set "FAST_ARGS=--asd-regret 0.0"

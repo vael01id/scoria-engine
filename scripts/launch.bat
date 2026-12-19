@@ -65,11 +65,6 @@ if not "%SCORIA_USE_KBVQ%"=="1" if not "%SCORIA_USE_Q2K%"=="1" (
     if exist "%MODEL_DIR%\%PREFIX%_q3s_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_q3s_odd.scpack" (
         set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --q3s "%MODEL_DIR%\%PREFIX%_q3s_even.scpack" "%CACHE_DIR%\%PREFIX%_q3s_odd.scpack" --pool-b-q3s --hobbit-thresh 0.0 --prefill-shadow-max-cnt 512 --prefill-shadow-thresh 0.0"
         set "SHADOW_PACK=Q3_S 3.50-bpw (+PoolB)"
-        if "%SCORIA_USE_KBVQ_TAIL%"=="1" if exist "%MODEL_DIR%\%PREFIX%_kbvq_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_kbvq_odd.scpack" (
-            if not defined HOBBIT_TAIL_THRESH set "HOBBIT_TAIL_THRESH=0.15"
-            set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --kbvq-tail "%MODEL_DIR%\%PREFIX%_kbvq_even.scpack" "%CACHE_DIR%\%PREFIX%_kbvq_odd.scpack" --hobbit-thresh %HOBBIT_TAIL_THRESH%"
-            set "SHADOW_PACK=Q3_S + KBVQ-tail (%HOBBIT_TAIL_THRESH%)"
-        )
     )
 )
 if "%SHADOW_PACK%"=="none" if not "%SCORIA_USE_Q2K%"=="1" (
