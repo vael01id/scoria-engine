@@ -57,8 +57,16 @@ if not defined SHARD2 (
 )
 
 set "EXTRA_PACK_ARGS=--hot-cache "%HOT_CACHE%" --pld-cache ".\pld_suffix.bin""
-if exist "%MODEL_DIR%\%PREFIX%_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_odd.scpack" (
+if defined SCORIA_PREFIX_CACHE (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --prefix-cache "%SCORIA_PREFIX_CACHE%""
+)
+set "STRIPE_PACK=none"
+if exist "%MODEL_DIR%\%PREFIX%_soa_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_soa_odd.scpack" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\%PREFIX%_soa_even.scpack" "%CACHE_DIR%\%PREFIX%_soa_odd.scpack""
+    set "STRIPE_PACK=SoA-v5"
+) else if exist "%MODEL_DIR%\%PREFIX%_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_odd.scpack" (
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\%PREFIX%_even.scpack" "%CACHE_DIR%\%PREFIX%_odd.scpack""
+    set "STRIPE_PACK=v1"
 )
 set "SHADOW_PACK=none"
 if not "%SCORIA_USE_KBVQ%"=="1" if not "%SCORIA_USE_Q2K%"=="1" (
@@ -81,7 +89,7 @@ if "%SHADOW_PACK%"=="none" (
 )
 
 echo [Scoria] %SCORIA_BANNER%
-echo [Scoria] Model: "%SHARD1%" (%PREFIX%, shadow=%SHADOW_PACK%, cache="%CACHE_DIR%")
+echo [Scoria] Model: "%SHARD1%" (%PREFIX%, stripe=%STRIPE_PACK%, shadow=%SHADOW_PACK%, cache="%CACHE_DIR%")
 .\build\scoria.exe -m "%SHARD1%" "%SHARD2%" %SCORIA_ARGS% %EXTRA_PACK_ARGS% %*
 exit /b %ERRORLEVEL%
 
