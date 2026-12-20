@@ -633,7 +633,10 @@ struct sc_engine_state_snap {
 
 #define SC_PROMO_WORKERS        3U
 #define SC_ASYNC_T2_QCAP        64U
-#define SC_DEFER_T1A_T2_MAX     16U
+#define SC_DEFER_T1A_T2_MAX     32U
+#define SC_T1A1B_COOLDOWN       16U
+#define SC_T1A1B_MAX_PER_STEP   2U
+#define SC_T2B_MAX_PER_STEP     2U
 
 typedef struct {
     void          *dst;
@@ -1001,6 +1004,10 @@ struct sc_engine {
     uint32_t           kv_len;
     uint8_t            in_cache[SC_N_LAYERS][SC_N_EXPERTS];
     uint32_t           exp_freq[SC_N_LAYERS][SC_N_EXPERTS];
+    uint32_t           exp_swap_epoch[SC_N_LAYERS][SC_N_EXPERTS];
+    uint32_t           decode_step_epoch;
+    uint32_t           step_t1a1b_swaps;
+    uint32_t           step_t2b_promos;
     uint64_t           exp_freq_tokens;
     struct sc_reap_state *reap; /* P4-6a opt-in REAP calibration collector (NULL when disabled) */
     float             *ace_proxies; /* P5-2 opt-in [n_trunk, SC_N_EXPERTS] L2 proxies (NULL when OFF) */
@@ -1078,11 +1085,24 @@ struct sc_engine {
     double             prof_pf_reduce_ms;
     double             prof_pf_sync_ms;
     double             prof_promo_ms;
+    double             prof_promo_scan_ms;
+    double             prof_promo_step_a_ms;
+    double             prof_promo_gpu_ms;
+    double             prof_promo_sync_ms;
+    double             prof_promo_q1_ms;
     double             prof_promo_t1bt2_ms;
     double             prof_promo_st_ms;
     uint64_t           prof_promo_syncs;
+    uint64_t           prof_promo_sync_gpu_st;
+    uint64_t           prof_promo_sync_t1a_cap;
+    uint64_t           prof_promo_sync_t1b_alias;
+    uint64_t           prof_promo_sync_dem_alias;
+    uint64_t           prof_promo_sync_no_st;
     uint64_t           prof_promo_t1bt2;
     uint64_t           prof_promo_t1at1b;
+    uint64_t           prof_promo_repromo_1b1a;
+    uint64_t           prof_promo_repromo_2b;
+    uint64_t           prof_promo_q1_cnt;
     sc_logits_cb_t     eval_logits_cb;
     void              *eval_logits_user;
 };
@@ -4997,6 +5017,10 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     eng->in_mtp_draft        = false;
     eng->pending_ffn_combine = false;
     memset(eng->conv_parity, 0, sizeof(eng->conv_parity));
+    memset(eng->exp_swap_epoch, 0, sizeof(eng->exp_swap_epoch));
+    eng->decode_step_epoch = 0U;
+    eng->step_t1a1b_swaps  = 0U;
+    eng->step_t2b_promos   = 0U;
     if (eng->reap) eng->reap->pend_valid = false;
 }
 
@@ -6465,9 +6489,15 @@ static bool record_promotions_inline(
     }
 
     /* Check if any transfer has intra-batch aliasing or cannot be deferred */
+    const bool do_prof = eng->cfg.enable_profile;
+    double tp_scan0 = do_prof ? now_ms(eng) : 0.0;
     bool need_sync_fallback = false;
     bool any_gpu_demote = false;
+    uint32_t sync_reason = 0U; /* 1=gpu_st, 2=t1a_cap, 3=t1b_alias, 4=dem_alias, 5=no_st */
     uint32_t n_t1a_t2_want = 0U;
+    typedef struct { uint32_t pi, xj, st_slot; } sc_t1a_t2_req_t;
+    sc_t1a_t2_req_t t1a_t2_reqs[SC_DEFER_T1A_T2_MAX];
+    uint32_t n_t1a_t2 = 0U;
     for (uint32_t i = 0; i < n_promos && !need_sync_fallback; ++i) {
         const sc_cache_plan_t *pl = &promos[i].plan;
         for (uint32_t j = 0; j < pl->n_xfers; ++j) {
@@ -6475,17 +6505,22 @@ static bool record_promotions_inline(
             if (xf->kind == SC_XFER_DEMOTE && xf->dst.tier != SC_TIER_2) any_gpu_demote = true;
             if (xf->kind == SC_XFER_LOAD_NVME && xf->dst.tier == SC_TIER_2 && promos[i].gpu_written_staging) {
                 need_sync_fallback = true;
+                sync_reason = 1U;
                 break;
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1A && xf->dst.tier == SC_TIER_2) {
                 if (!st_used || eng->n_deferred_t1a_t2 + n_t1a_t2_want >= SC_DEFER_T1A_T2_MAX) {
                     need_sync_fallback = true;
+                    sync_reason = 2U;
                     break;
                 }
+                t1a_t2_reqs[n_t1a_t2_want].pi = i;
+                t1a_t2_reqs[n_t1a_t2_want].xj = j;
+                t1a_t2_reqs[n_t1a_t2_want].st_slot = UINT32_MAX;
                 n_t1a_t2_want++;
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
-                /* Guard only if an EARLIER promo (pi < i) GPU-writes this exact T1B slot (Step A CPU read runs before Step B GPU writes) */
+                /* Guard only if an EARLIER promo (pi < i) GPU-writes this exact T1B slot (RAW hazard vs Step A CPU read) */
                 for (uint32_t pi = 0; pi < i; ++pi) {
                     const sc_cache_plan_t *ppl = &promos[pi].plan;
                     for (uint32_t pj = 0; pj < ppl->n_xfers; ++pj) {
@@ -6495,6 +6530,7 @@ static bool record_promotions_inline(
                             pxf->dst.slab_id == xf->src.slab_id &&
                             pxf->dst.slot_offset == xf->src.slot_offset) {
                             need_sync_fallback = true;
+                            sync_reason = 3U;
                             break;
                         }
                     }
@@ -6512,6 +6548,7 @@ static bool record_promotions_inline(
                             pxf->dst.slab_id == xf->src.slab_id &&
                             pxf->dst.slot_offset == xf->src.slot_offset) {
                             need_sync_fallback = true;
+                            sync_reason = 4U;
                             break;
                         }
                     }
@@ -6522,41 +6559,40 @@ static bool record_promotions_inline(
     }
     (void)any_gpu_demote;
 
-    /* Pre-allocate staging slots for any T1A->T2 demotions so we avoid full GPU sync fallbacks */
-    typedef struct { uint32_t pi, xj, st_slot; } sc_t1a_t2_req_t;
-    sc_t1a_t2_req_t t1a_t2_reqs[SC_DEFER_T1A_T2_MAX];
-    uint32_t n_t1a_t2 = 0U;
+    /* Pre-allocate staging slots for deferred T1A->T2 and aliased T1B->T2 demotions */
     if (!need_sync_fallback && n_t1a_t2_want > 0U && st_used) {
-        for (uint32_t i = 0; i < n_promos && !need_sync_fallback; ++i) {
-            const sc_cache_plan_t *pl = &promos[i].plan;
-            for (uint32_t j = 0; j < pl->n_xfers; ++j) {
-                const sc_cache_xfer_t *xf = &pl->xfers[j];
-                if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1A && xf->dst.tier == SC_TIER_2) {
-                    uint32_t s = alloc_staging_slot(eng, st_used);
-                    if (s == UINT32_MAX || n_t1a_t2 >= SC_DEFER_T1A_T2_MAX) {
-                        need_sync_fallback = true;
-                        break;
-                    }
-                    st_used[s] = true;
-                    t1a_t2_reqs[n_t1a_t2].pi      = i;
-                    t1a_t2_reqs[n_t1a_t2].xj      = j;
-                    t1a_t2_reqs[n_t1a_t2].st_slot = s;
-                    n_t1a_t2++;
-                }
+        for (uint32_t r = 0U; r < n_t1a_t2_want; ++r) {
+            uint32_t s = alloc_staging_slot(eng, st_used);
+            if (s == UINT32_MAX) {
+                need_sync_fallback = true;
+                sync_reason = 5U;
+                break;
             }
+            st_used[s] = true;
+            t1a_t2_reqs[r].st_slot = s;
         }
+        if (!need_sync_fallback) n_t1a_t2 = n_t1a_t2_want;
     }
+    if (do_prof) eng->prof_promo_scan_ms += now_ms(eng) - tp_scan0;
 
     if (need_sync_fallback) {
+        double tp_sy0 = do_prof ? now_ms(eng) : 0.0;
         eng->prof_promo_syncs++;
+        if (sync_reason == 1U)      eng->prof_promo_sync_gpu_st++;
+        else if (sync_reason == 2U) eng->prof_promo_sync_t1a_cap++;
+        else if (sync_reason == 3U) eng->prof_promo_sync_t1b_alias++;
+        else if (sync_reason == 4U) eng->prof_promo_sync_dem_alias++;
+        else if (sync_reason == 5U) eng->prof_promo_sync_no_st++;
         eng->open_cmd = cmd;
         flush_open_cmd(eng);
         execute_promotions(eng, promos, n_promos, eng->comp_val);
+        if (do_prof) eng->prof_promo_sync_ms += now_ms(eng) - tp_sy0;
         return false;
     }
 
     /* Step A (CPU, 4-core AVX2 parallel T1B->T2 + async worker staging->T2):
      * Never write T1B on CPU here — GPU Step B2 handles T1A/T1B at 62 GB/s after compute_to_transfer barrier! */
+    double tp_a0 = do_prof ? now_ms(eng) : 0.0;
     for (uint32_t i = 0; i < n_promos; ++i) {
         const sc_pending_promo_t *pr = &promos[i];
         const sc_cache_plan_t    *pl = &pr->plan;
@@ -6567,8 +6603,10 @@ static bool record_promotions_inline(
                     eng->prof_promo_t1bt2++;
                     if (xf->src.host_ptr && xf->dst.host_ptr) {
                         if (eng->pending_xfer_wait > 0ULL) {
+                            double tq0 = do_prof ? now_ms(eng) : 0.0;
                             xfer_wait(eng, eng->pending_xfer_wait);
                             eng->pending_xfer_wait = 0ULL;
+                            if (do_prof) eng->prof_promo_q1_ms += now_ms(eng) - tq0;
                         }
                         double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
                         promo_pool_submit_copy(&eng->promo_pool, xf->dst.host_ptr, xf->src.host_ptr, xf->nbytes);
@@ -6597,6 +6635,8 @@ static bool record_promotions_inline(
         }
     }
 
+    if (do_prof) eng->prof_promo_step_a_ms += now_ms(eng) - tp_a0;
+    double tp_g0 = do_prof ? now_ms(eng) : 0.0;
     /* Step B (GPU): offload non-aliasing promotions onto async Transfer Queue 1 (overlapping next layer Phase A!)
      * when Queue 1 is distinct and no deferred T1A->T2 host readback is queued; otherwise record inline on Queue 0. */
     bool has_gpu_work = (n_t1a_t2 > 0U);
@@ -6621,9 +6661,11 @@ static bool record_promotions_inline(
     VkCommandBuffer bcmd = cmd;
     bool q1_st_used[SC_STAGING_EXP_SLOTS];
     if (use_async_q1) {
+        double tq0 = do_prof ? now_ms(eng) : 0.0;
         memset(q1_st_used, 0, sizeof(q1_st_used));
         comp_done_for_q1 = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         bcmd = xfer_begin(eng);
+        if (do_prof) { eng->prof_promo_q1_ms += now_ms(eng) - tq0; eng->prof_promo_q1_cnt++; }
     }
 
     uint32_t gpu_copies = 0;
@@ -6834,8 +6876,10 @@ static bool record_promotions_inline(
             if (q1_st_used[s]) eng->st_busy_xfer[s] = xsig;
         }
         eng->pending_xfer_wait = xsig;
+        if (do_prof) eng->prof_promo_gpu_ms += now_ms(eng) - tp_g0;
         return false;
     }
+    if (do_prof) eng->prof_promo_gpu_ms += now_ms(eng) - tp_g0;
     if (did_repack_gpu) {
         cmd_barrier_compute_to_all(cmd);
         if (gpu_copies > 0U) sc_vk_cmd_barrier_transfer_to_compute(cmd);
@@ -8066,50 +8110,75 @@ static int run_gpu_layer(
     /* ---- Phase C: Plan S3-FIFO Promotions WHILE Hits Still Pinned (Zero Eviction of Active Slots!), Then Unpin ---- */
     uint32_t n_t1b_promos = 0U, n_t2_promos = 0U;
     if (!draft_co) {
+        const sc_pool_id_t cl_pool = sc_cache_pool_for_layer(cl);
+        const bool can_t1b_base = (cl_pool != SC_POOL_C) && (eng->step_t1a1b_swaps < SC_T1A1B_MAX_PER_STEP);
+        const bool can_t2_base  = (eng->step_t2b_promos < SC_T2B_MAX_PER_STEP);
+        const uint32_t cur_ep   = eng->decode_step_epoch;
         for (uint32_t u = 0; u < n_act; ++u) {
             const sc_active_exp_t *a = &act[u];
             if (a->is_miss_io) {
                 if (early_misses_done) continue;
                 if (save_ckpts && a->rw[0] == 0.0f && a->rw[1] == 0.0f) continue;
                 append_miss_promo(eng, cl, a, is_mtp_q4k, promos, &n_promos);
-            } else if (a->is_hit_gpu && a->cslot.tier == SC_TIER_1B && a->cslot.freq >= 3U &&
-                       eng->exp_freq[cl][a->eid] >= 4U && n_t1b_promos < 1U) {
-                /* GPU-only T1B <-> T1A swap with hysteresis: only evict colder T1A victim (freq <= 1) */
-                sc_pool_id_t pool = sc_cache_pool_for_layer(cl);
-                if (pool != SC_POOL_C) {
-                    uint32_t s = alloc_staging_slot(eng, st_used);
-                    if (s != UINT32_MAX) {
-                        sc_pending_promo_t *pr = &promos[n_promos];
-                        memset(pr, 0, sizeof(*pr));
-                        if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1A, 1U, &pr->plan) == 0 &&
-                            pr->plan.n_xfers > 0U) {
-                            sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
-                            st_used[s]             = true;
-                            pr->st_slot            = s;
-                            pr->is_repromote       = true;
-                            pr->stage_src_from_t1b = true;
-                            pr->cache_layer        = cl;
-                            pr->eid                = a->eid;
-                            n_promos++;
-                            n_t1b_promos++;
+                continue;
+            }
+            if (!can_t1b_base && !can_t2_base) continue;
+            if (n_t1b_promos >= 1U && n_t2_promos >= 1U) continue;
+            if (a->cslot.freq < 3U || eng->exp_freq[cl][a->eid] < 6U) continue;
+            uint32_t last_ep = eng->exp_swap_epoch[cl][a->eid];
+            if (last_ep != 0U && (cur_ep - last_ep) < SC_T1A1B_COOLDOWN) continue;
+
+            if (a->is_hit_gpu && can_t1b_base && n_t1b_promos < 1U && a->cslot.tier == SC_TIER_1B) {
+                /* GPU-only T1B <-> T1A swap with hysteresis + cooldown: only evict colder T1A victim (freq <= 1) */
+                uint32_t s = alloc_staging_slot(eng, st_used);
+                if (s != UINT32_MAX) {
+                    sc_pending_promo_t *pr = &promos[n_promos];
+                    memset(pr, 0, sizeof(*pr));
+                    if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1A, 1U, &pr->plan) == 0 &&
+                        pr->plan.n_xfers > 0U) {
+                        sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
+                        eng->exp_swap_epoch[cl][a->eid] = cur_ep;
+                        for (uint32_t xj = 0U; xj < pr->plan.n_xfers; ++xj) {
+                            const sc_cache_xfer_t *xf = &pr->plan.xfers[xj];
+                            if (xf->kind == SC_XFER_DEMOTE) {
+                                eng->exp_swap_epoch[xf->layer][xf->expert_id] = cur_ep;
+                            }
                         }
+                        st_used[s]             = true;
+                        pr->st_slot            = s;
+                        pr->is_repromote       = true;
+                        pr->stage_src_from_t1b = true;
+                        pr->cache_layer        = cl;
+                        pr->eid                = a->eid;
+                        n_promos++;
+                        n_t1b_promos++;
+                        eng->step_t1a1b_swaps++;
+                        eng->prof_promo_repromo_1b1a++;
                     }
                 }
-            } else if (a->is_hit_t2 && a->cslot.freq >= 3U &&
-                       eng->exp_freq[cl][a->eid] >= 4U && n_t2_promos < 1U) {
-                /* Promote repeat-hot T2 experts into T1B first with hysteresis (avoids T1A<->T1B<->T2 cascade) */
-                uint8_t mv = (eng->exp_freq[cl][a->eid] >= 6U) ? 1U : 0U;
+            } else if (a->is_hit_t2 && can_t2_base && n_t2_promos < 1U) {
+                /* Promote repeat-hot T2 experts into T1B first with hysteresis + cooldown (avoids T1A<->T1B<->T2 cascade) */
+                uint8_t mv = (eng->exp_freq[cl][a->eid] >= 8U) ? 1U : 0U;
                 sc_pending_promo_t *pr = &promos[n_promos];
                 memset(pr, 0, sizeof(*pr));
                 if (sc_cache_repromote_if_hotter(eng->cache, cl, a->eid, SC_TIER_1B, mv, &pr->plan) == 0 &&
                     pr->plan.n_xfers > 0U) {
                     sync_gpu_exp_bda_plan(eng, &pr->plan, cl, a->eid, a->is_q2k);
+                    eng->exp_swap_epoch[cl][a->eid] = cur_ep;
+                    for (uint32_t xj = 0U; xj < pr->plan.n_xfers; ++xj) {
+                        const sc_cache_xfer_t *xf = &pr->plan.xfers[xj];
+                        if (xf->kind == SC_XFER_DEMOTE) {
+                            eng->exp_swap_epoch[xf->layer][xf->expert_id] = cur_ep;
+                        }
+                    }
                     pr->st_slot      = a->st_slot;
                     pr->is_repromote = true;
                     pr->cache_layer  = cl;
                     pr->eid          = a->eid;
                     n_promos++;
                     n_t2_promos++;
+                    eng->step_t2b_promos++;
+                    eng->prof_promo_repromo_2b++;
                 }
             }
         }
@@ -8175,6 +8244,10 @@ static int forward_chunk_gpu(
     const uint32_t pos0    = eng->pos;
     eng->exp_freq_tokens  += eng->draft_cache_only ? 0ULL : M;
     if (!eng->draft_cache_only) {
+        eng->decode_step_epoch++;
+        if (eng->decode_step_epoch == 0U) eng->decode_step_epoch = 1U;
+        eng->step_t1a1b_swaps = 0U;
+        eng->step_t2b_promos  = 0U;
         eng->step_act_exps    = 0U;
         eng->step_miss_exps   = 0U;
         eng->step_mk_checked  = 0U;
@@ -11247,8 +11320,13 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->prof_qsa_ms = eng->prof_router_ms = eng->prof_moe_gpu_ms = 0.0;
     eng->prof_moe_io_ms = eng->prof_lm_head_ms = eng->prof_mtp_ms = 0.0;
     eng->prof_embd_ms = eng->prof_wave_b_gpu_ms = eng->prof_pf_reduce_ms = eng->prof_pf_sync_ms = 0.0;
-    eng->prof_promo_ms = eng->prof_promo_t1bt2_ms = eng->prof_promo_st_ms = 0.0;
+    eng->prof_promo_ms = eng->prof_promo_scan_ms = eng->prof_promo_step_a_ms = 0.0;
+    eng->prof_promo_gpu_ms = eng->prof_promo_sync_ms = eng->prof_promo_q1_ms = 0.0;
+    eng->prof_promo_t1bt2_ms = eng->prof_promo_st_ms = 0.0;
     eng->prof_promo_syncs = eng->prof_promo_t1bt2 = eng->prof_promo_t1at1b = 0ULL;
+    eng->prof_promo_sync_gpu_st = eng->prof_promo_sync_t1a_cap = 0ULL;
+    eng->prof_promo_sync_t1b_alias = eng->prof_promo_sync_dem_alias = eng->prof_promo_sync_no_st = 0ULL;
+    eng->prof_promo_repromo_1b1a = eng->prof_promo_repromo_2b = eng->prof_promo_q1_cnt = 0ULL;
 }
 
 void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out) {
@@ -11362,11 +11440,19 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
         double wall_ms = t.prefill_ms + t.decode_ms;
         fprintf(fp,
             "  profile (ms): PLE=%.2f HC=%.2f DeltaNet=%.2f QSA=%.2f Router=%.2f MoE_GPU=%.2f MoE_IO=%.2f LM=%.2f MTP=%.2f | Promo=%.2f (t1bt2=%.1f/%llu st=%.1f t1a1b=%llu sync=%llu)\n"
+            "  promo_split (ms): scan=%.2f stepA=%.2f gpu=%.2f (q1=%.2f/%llu) sync=%.2f (gst=%llu cap=%llu t1ba=%llu dema=%llu nost=%llu) | repromo=(1b1a=%llu 2b=%llu)\n"
             "  prefill_extra (ms): embd_ms=%.2f wave_b_gpu_ms=%.2f pf_reduce_ms=%.2f pf_sync_ms=%.2f | gpu_sum=%.1f wall=%.1f\n",
             t.prof_ple_ms, t.prof_hc_ms, t.prof_deltanet_ms, t.prof_qsa_ms,
             t.prof_router_ms, t.prof_moe_gpu_ms, t.prof_moe_io_ms, t.prof_lm_head_ms, t.prof_mtp_ms,
             eng->prof_promo_ms, eng->prof_promo_t1bt2_ms, (unsigned long long)eng->prof_promo_t1bt2,
             eng->prof_promo_st_ms, (unsigned long long)eng->prof_promo_t1at1b, (unsigned long long)eng->prof_promo_syncs,
+            eng->prof_promo_scan_ms, eng->prof_promo_step_a_ms, eng->prof_promo_gpu_ms,
+            eng->prof_promo_q1_ms, (unsigned long long)eng->prof_promo_q1_cnt,
+            eng->prof_promo_sync_ms,
+            (unsigned long long)eng->prof_promo_sync_gpu_st, (unsigned long long)eng->prof_promo_sync_t1a_cap,
+            (unsigned long long)eng->prof_promo_sync_t1b_alias, (unsigned long long)eng->prof_promo_sync_dem_alias,
+            (unsigned long long)eng->prof_promo_sync_no_st,
+            (unsigned long long)eng->prof_promo_repromo_1b1a, (unsigned long long)eng->prof_promo_repromo_2b,
             t.prof_embd_ms, t.prof_wave_b_gpu_ms, t.prof_pf_reduce_ms, t.prof_pf_sync_ms,
             gpu_sum, wall_ms);
     }

@@ -962,8 +962,9 @@ int sc_cache_repromote_if_hotter(
             c->st.t1b_demote_suppressed++;
             return 1;
         }
+        if (target == SC_TIER_1A && e->freq < 2U) return 1;
         if (e->freq == 0U && !(target == SC_TIER_1B && sess_hot)) return 1;
-        uint8_t lim = (e->freq > 0U) ? (uint8_t)(e->freq - 1U) : 0U;
+        uint8_t lim = (e->freq >= 2U) ? (uint8_t)(e->freq - 2U) : 0U;
         if (max_victim_freq < lim) lim = max_victim_freq;
         int32_t best = -1, fallback = -1;
         for (uint32_t i = 0; i < tx->n; ++i) {

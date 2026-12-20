@@ -749,6 +749,59 @@ static void test_p8_t1b_2hit_hysteresis(void) {
     sc_cache_destroy(c);
 }
 
+static void test_p9_pingpong_thrash(void) {
+    printf("[P9-2 strict freq-gap + ping-pong thrash]\n");
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 4U;
+    cfg.explicit_slots[SC_TIER_1B][SC_POOL_A] = 4U;
+    cfg.explicit_slots[SC_TIER_2][SC_POOL_A]  = 4U;
+    cfg.prefer_free_slot_on_evict = true;
+
+    sc_cache_t *c = NULL;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P9-2 cache");
+    if (!c) return;
+
+    /* Fill T1A (e=0..3) and T1B (e=4..7), then warm T1A to freq=2 and T1B to freq=3. */
+    for (uint32_t e = 0U; e < 4U; ++e) CHECK(sc_cache_prewarm_slot(c, 3U, e, SC_TIER_1A, NULL) == 0, "pw 1A %u", e);
+    for (uint32_t e = 4U; e < 8U; ++e) CHECK(sc_cache_prewarm_slot(c, 3U, e, SC_TIER_1B, NULL) == 0, "pw 1B %u", e);
+    for (uint32_t e = 0U; e < 4U; ++e) CHECK(sc_cache_lookup(c, 3U, e, NULL), "warm 1A f=2 %u", e);
+    for (uint32_t e = 4U; e < 8U; ++e) {
+        CHECK(sc_cache_lookup(c, 3U, e, NULL), "warm 1B f=2 %u", e);
+        CHECK(sc_cache_lookup(c, 3U, e, NULL), "warm 1B f=3 %u", e);
+    }
+
+    /* Alternating warm trace: with cand.freq=3 and T1A victims freq=2, gap=1 < 2 -> ZERO thrashing swaps! */
+    sc_cache_plan_t pl;
+    uint32_t swaps_gap1 = 0U;
+    for (uint32_t r = 0U; r < 64U; ++r) {
+        uint32_t e = 4U + (r & 3U);
+        CHECK(sc_cache_lookup(c, 3U, e, NULL), "alt lookup %u", e);
+        if (sc_cache_repromote_if_hotter(c, 3U, e, SC_TIER_1A, 2U, &pl) == 0 && pl.n_xfers > 0U) {
+            swaps_gap1++;
+        }
+    }
+    CHECK(swaps_gap1 == 0U, "freq=3 must not swap out freq=2 victims (swaps=%u)", swaps_gap1);
+    check_cache_invariants(c, 12U, "p9-2-gap1");
+
+    /* Drop one T1A victim (e=0) to freq=1 via direct repromote test: fill fresh cache with freq=1 victim */
+    sc_cache_destroy(c);
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create P9-2 swap cache");
+    if (!c) return;
+    for (uint32_t e = 0U; e < 4U; ++e) CHECK(sc_cache_prewarm_slot(c, 3U, e, SC_TIER_1A, NULL) == 0, "pw2 1A %u", e);
+    for (uint32_t e = 4U; e < 8U; ++e) CHECK(sc_cache_prewarm_slot(c, 3U, e, SC_TIER_1B, NULL) == 0, "pw2 1B %u", e);
+    /* T1A victims have freq=1 (prewarm sets freq=1); bump T1B e=4 to freq=2 -> gap=1 -> MUST refuse! */
+    CHECK(sc_cache_lookup(c, 3U, 4U, NULL), "bump 1B e=4 to f=2");
+    CHECK(sc_cache_repromote_if_hotter(c, 3U, 4U, SC_TIER_1A, 1U, &pl) == 1, "f=2 must not swap f=1");
+    /* Bump T1B e=4 to freq=3 -> gap=2 -> MUST promote cleanly with zero leaks/double-ownership! */
+    CHECK(sc_cache_lookup(c, 3U, 4U, NULL), "bump 1B e=4 to f=3");
+    CHECK(sc_cache_repromote_if_hotter(c, 3U, 4U, SC_TIER_1A, 1U, &pl) == 0 && pl.n_xfers > 0U, "f=3 must swap f=1");
+    sc_cache_slot_t s;
+    CHECK(sc_cache_lookup(c, 3U, 4U, &s) && s.tier == SC_TIER_1A, "e=4 now in T1A");
+    check_cache_invariants(c, 12U, "p9-2-gap2");
+    sc_cache_destroy(c);
+}
+
 int main(void) {
     test_sizing();
     test_lookup_full();
@@ -761,6 +814,7 @@ int main(void) {
     test_p7_session_affinity();
     test_p8_borrowable_slabs();
     test_p8_t1b_2hit_hysteresis();
+    test_p9_pingpong_thrash();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
