@@ -6501,7 +6501,7 @@ static bool record_promotions_inline(
     bool any_gpu_demote = false;
     uint32_t sync_reason = 0U; /* 1=gpu_st, 2=t1a_cap, 3=t1b_alias, 4=dem_alias, 5=no_st */
     uint32_t n_t1a_t2_want = 0U;
-    typedef struct { uint32_t pi, xj, st_slot; } sc_t1a_t2_req_t;
+    typedef struct { uint32_t pi, xj, st_slot; bool after_b2; } sc_t1a_t2_req_t;
     sc_t1a_t2_req_t t1a_t2_reqs[SC_DEFER_T1A_T2_MAX];
     uint32_t n_t1a_t2 = 0U;
     for (uint32_t i = 0; i < n_promos && !need_sync_fallback; ++i) {
@@ -6523,10 +6523,11 @@ static bool record_promotions_inline(
                 t1a_t2_reqs[n_t1a_t2_want].pi = i;
                 t1a_t2_reqs[n_t1a_t2_want].xj = j;
                 t1a_t2_reqs[n_t1a_t2_want].st_slot = UINT32_MAX;
+                t1a_t2_reqs[n_t1a_t2_want].after_b2 = false;
                 n_t1a_t2_want++;
             }
             if (xf->dst.tier == SC_TIER_2 && !(xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1A)) {
-                /* Guard WAW: if an earlier promo has a deferred T1A->T2 targeting this same T2 host_ptr,
+                /* Guard WAW: if an earlier promo has a deferred T1A/T1B->T2 targeting this same T2 host_ptr,
                  * finish_open_promo_gpu() would overwrite Step A's newer T2 write after GPU completion. */
                 for (uint32_t r = 0U; r < n_t1a_t2_want; ++r) {
                     const sc_cache_xfer_t *dxf = &promos[t1a_t2_reqs[r].pi].plan.xfers[t1a_t2_reqs[r].xj];
@@ -6539,7 +6540,10 @@ static bool record_promotions_inline(
                 if (need_sync_fallback) break;
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
-                /* Guard only if an EARLIER promo (pi < i) GPU-writes this exact T1B slot (RAW hazard vs Step A CPU read) */
+                /* Check if an EARLIER promo (pi < i) GPU-writes this exact T1B slot (RAW hazard vs Step A CPU read).
+                 * If so, defer T1B->T2 via staging after Step B2 instead of syncing the entire GPU pipeline. */
+                bool raw_alias = false;
+                int32_t last_b1 = -1, last_b2 = -1;
                 for (uint32_t pi = 0; pi < i; ++pi) {
                     const sc_cache_plan_t *ppl = &promos[pi].plan;
                     for (uint32_t pj = 0; pj < ppl->n_xfers; ++pj) {
@@ -6548,12 +6552,42 @@ static bool record_promotions_inline(
                             pxf->dst.pool == xf->src.pool &&
                             pxf->dst.slab_id == xf->src.slab_id &&
                             pxf->dst.slot_offset == xf->src.slot_offset) {
-                            need_sync_fallback = true;
-                            sync_reason = 3U;
-                            break;
+                            raw_alias = true;
+                            if (pxf->kind == SC_XFER_DEMOTE) last_b1 = (int32_t)pi;
+                            else                             last_b2 = (int32_t)pi;
                         }
                     }
-                    if (need_sync_fallback) break;
+                }
+                if (raw_alias) {
+                    /* Must fall back if Step B2 (pi2 < last_b1) would run AFTER Step B1 and overwrite last_b1,
+                     * or if THIS promo (li == i, lj != j) or ANY later promo (li > i) overwrites this T1B slot
+                     * before after-B2 read. */
+                    bool order_conflict = (last_b1 >= 0 && last_b2 >= 0 && last_b2 < last_b1);
+                    for (uint32_t li = i; li < n_promos && !order_conflict; ++li) {
+                        const sc_cache_plan_t *lpl = &promos[li].plan;
+                        for (uint32_t lj = 0; lj < lpl->n_xfers; ++lj) {
+                            if (li == i && lj == j) continue;
+                            const sc_cache_xfer_t *lxf = &lpl->xfers[lj];
+                            if (lxf->dst.tier == SC_TIER_1B &&
+                                lxf->dst.pool == xf->src.pool &&
+                                lxf->dst.slab_id == xf->src.slab_id &&
+                                lxf->dst.slot_offset == xf->src.slot_offset) {
+                                order_conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (order_conflict || !st_used ||
+                        eng->n_deferred_t1a_t2 + n_t1a_t2_want >= SC_DEFER_T1A_T2_MAX) {
+                        need_sync_fallback = true;
+                        sync_reason = 3U;
+                        break;
+                    }
+                    t1a_t2_reqs[n_t1a_t2_want].pi = i;
+                    t1a_t2_reqs[n_t1a_t2_want].xj = j;
+                    t1a_t2_reqs[n_t1a_t2_want].st_slot = UINT32_MAX;
+                    t1a_t2_reqs[n_t1a_t2_want].after_b2 = true;
+                    n_t1a_t2_want++;
                 }
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->dst.tier != SC_TIER_2) {
@@ -6619,6 +6653,14 @@ static bool record_promotions_inline(
             for (uint32_t j = 0; j < pl->n_xfers; ++j) {
                 const sc_cache_xfer_t *xf = &pl->xfers[j];
                 if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
+                    bool deferred_b2 = false;
+                    for (uint32_t r = 0U; r < n_t1a_t2; ++r) {
+                        if (t1a_t2_reqs[r].after_b2 && t1a_t2_reqs[r].pi == i && t1a_t2_reqs[r].xj == j) {
+                            deferred_b2 = true;
+                            break;
+                        }
+                    }
+                    if (deferred_b2) continue;
                     eng->prof_promo_t1bt2++;
                     if (xf->src.host_ptr && xf->dst.host_ptr) {
                         if (eng->xfer_val > eng->xfer_cpu_done) {
@@ -6693,6 +6735,7 @@ static bool record_promotions_inline(
     bool has_b0 = false;
     bool has_t1a_to_host = false;
     for (uint32_t r = 0U; r < n_t1a_t2; ++r) {
+        if (t1a_t2_reqs[r].after_b2) continue;
         const sc_cache_xfer_t *xf = &promos[t1a_t2_reqs[r].pi].plan.xfers[t1a_t2_reqs[r].xj];
         const sc_vk_slab_t *ss = cache_slab_for(eng, SC_TIER_1A, xf->src.pool, xf->src.slab_id);
         if (ss && xf->dst.host_ptr) {
@@ -6884,6 +6927,31 @@ static bool record_promotions_inline(
                     gpu_copies++;
                 }
             }
+        }
+    }
+    /* Deferred T1B->T2 copies that depended on Step B1/B2 GPU writes to T1B */
+    bool has_b2_t1b_to_host = false;
+    for (uint32_t r = 0U; r < n_t1a_t2; ++r) {
+        if (!t1a_t2_reqs[r].after_b2) continue;
+        const sc_cache_xfer_t *xf = &promos[t1a_t2_reqs[r].pi].plan.xfers[t1a_t2_reqs[r].xj];
+        const sc_vk_slab_t *ss = cache_slab_for(eng, SC_TIER_1B, xf->src.pool, xf->src.slab_id);
+        if (ss && xf->dst.host_ptr) {
+            if (!has_b2_t1b_to_host) {
+                if (did_repack_gpu) cmd_barrier_compute_to_all(bcmd);
+                if (gpu_copies > 0U) cmd_barrier_transfer(bcmd);
+                else if (!did_repack_gpu && !use_async_q1) sc_vk_cmd_barrier_compute_to_transfer(bcmd);
+            }
+            eng->prof_promo_t1bt2++;
+            uint32_t s = t1a_t2_reqs[r].st_slot;
+            VkBufferCopy reg = { xf->src.slot_offset, (uint64_t)s * SC_STAGING_SLOT_BYTES, xf->nbytes };
+            vkCmdCopyBuffer(bcmd, ss->buffer, eng->staging_slab.buffer, 1U, &reg);
+            eng->open_promo_slots[s] = true;
+            sc_deferred_t1a_t2_t *df = &eng->deferred_t1a_t2[eng->n_deferred_t1a_t2++];
+            df->st_slot = s;
+            df->dst     = xf->dst.host_ptr;
+            df->nbytes  = (uint32_t)xf->nbytes;
+            gpu_copies++;
+            has_b2_t1b_to_host = true;
         }
     }
     if (use_async_q1) {
