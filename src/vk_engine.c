@@ -52,10 +52,10 @@
 #define SC_MARKOV_SLOTS         8U
 #define SC_PF_MAX_SLOTS         8U
 #define SC_PF_PER_LAYER         4U
-#define SC_MK_GATE_WINDOW       64U
-#define SC_MK_GATE_PROBE        32U
-#define SC_MK_GATE_PAUSE_CALLS  1024U
-#define SC_MK_GATE_PAUSE_MAX    4096U
+#define SC_MK_GATE_WINDOW       32U
+#define SC_MK_GATE_PROBE        16U
+#define SC_MK_GATE_PAUSE_CALLS  128U
+#define SC_MK_GATE_PAUSE_MAX    512U
 #define SC_OPEN_T1B_WAIT_MAX    32U
 #define SC_COMP_CMDS            8U
 #define SC_XFER_CMDS            2U
@@ -617,6 +617,8 @@ typedef struct {
     bool           completed;
     bool           is_q2k;
     bool           is_lookahead;
+    bool           is_l2;
+    bool           skip_gate_pen;
     sc_slice_loc_t loc[SC_EXP_N_PROJS];
     uint32_t       data_off[SC_EXP_N_PROJS];
 } sc_markov_pf_t;
@@ -1061,10 +1063,14 @@ struct sc_engine {
     uint64_t           ace_k_cnt;
     uint64_t           markov_pf_submitted;
     uint64_t           markov_pf_hits;
+    uint64_t           markov_l2_submitted;
+    uint64_t           markov_l2_hits;
     uint64_t           la_pf_submitted;
     uint64_t           la_pf_hits;
     uint32_t           mk_gate_win_done;
     uint32_t           mk_gate_win_hit;
+    uint32_t           mk_gate_obs;
+    float              mk_gate_hit_ema;
     uint32_t           mk_gate_probe_sub;
     uint32_t           mk_gate_pause_left;
     uint32_t           mk_gate_pause_cur;
@@ -3034,6 +3040,46 @@ static uint32_t markov_predict_uncached(
     return n;
 }
 
+static uint32_t markov_predict_top_any(
+    const sc_engine_t *eng,
+    uint32_t           layer,
+    uint32_t           exp_id,
+    uint32_t          *out,
+    uint32_t           max_out
+) {
+    if (!eng->markov || layer >= SC_N_LAYERS || exp_id >= SC_N_EXPERTS || max_out == 0U) return 0U;
+    const sc_markov_entry_t *me = &eng->markov[layer * SC_N_EXPERTS + exp_id];
+    uint32_t n = 0U;
+    bool picked[SC_MARKOV_SLOTS] = { false };
+    while (n < max_out) {
+        uint32_t best_i = UINT32_MAX;
+        uint16_t best_c = 1U;
+        for (uint32_t i = 0; i < SC_MARKOV_SLOTS; ++i) {
+            if (picked[i]) continue;
+            uint32_t eid = me->exp[i];
+            if (me->cnt[i] > best_c &&
+                (me->obs == 0U || (uint32_t)me->cnt[i] * 2U >= me->obs) &&
+                eid < SC_N_EXPERTS) {
+                best_c = me->cnt[i];
+                best_i = i;
+            }
+        }
+        if (best_i == UINT32_MAX) break;
+        picked[best_i] = true;
+        out[n++] = me->exp[best_i];
+    }
+    return n;
+}
+
+static bool pf_is_inflight(const sc_engine_t *eng, uint32_t layer, uint32_t eid) {
+    for (uint32_t p = 0U; p < eng->pf_count; ++p) {
+        if (eng->pf_inflight[p].active && eng->pf_inflight[p].layer == layer && eng->pf_inflight[p].eid == eid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void handle_bg_io_tag(sc_engine_t *eng, uint64_t tag) {
     if (eng->ple_inflight && !eng->ple_completed && tag == eng->ple_io_tag) {
         eng->ple_completed = true;
@@ -3051,9 +3097,12 @@ static void handle_bg_io_tag(sc_engine_t *eng, uint64_t tag) {
 static void markov_gate_record(sc_engine_t *eng, bool hit) {
     eng->mk_gate_win_done++;
     if (hit) eng->mk_gate_win_hit++;
+    if (eng->mk_gate_obs == 0U) eng->mk_gate_hit_ema = hit ? 1.0f : 0.0f;
+    else                        eng->mk_gate_hit_ema = 0.85f * eng->mk_gate_hit_ema + (hit ? 0.15f : 0.0f);
+    if (eng->mk_gate_obs < 1000000U) eng->mk_gate_obs++;
     if (eng->mk_gate_probing) {
         if (eng->mk_gate_win_done >= SC_MK_GATE_PROBE) {
-            if (eng->mk_gate_win_hit * 4U >= eng->mk_gate_win_done) {
+            if (eng->mk_gate_win_hit * 5U >= eng->mk_gate_win_done) {
                 eng->mk_gate_paused    = false;
                 eng->mk_gate_probing   = false;
                 eng->mk_gate_pause_cur = SC_MK_GATE_PAUSE_CALLS;
@@ -3071,7 +3120,7 @@ static void markov_gate_record(sc_engine_t *eng, bool hit) {
         }
     } else if (!eng->mk_gate_paused) {
         if (eng->mk_gate_win_done >= SC_MK_GATE_WINDOW) {
-            if (eng->mk_gate_win_hit * 4U < eng->mk_gate_win_done) {
+            if (eng->mk_gate_win_hit * 5U < eng->mk_gate_win_done && eng->mk_gate_hit_ema < 0.25f) {
                 uint32_t cur_p = eng->mk_gate_pause_cur ? eng->mk_gate_pause_cur : SC_MK_GATE_PAUSE_CALLS;
                 eng->mk_gate_paused     = true;
                 eng->mk_gate_pause_cur  = cur_p;
@@ -3122,7 +3171,8 @@ static void markov_drain_layer(sc_engine_t *eng, uint32_t target_layer, bool dra
     }
     if (drain_all) {
         for (uint32_t i = 0; i < eng->pf_count; ++i) {
-            if (eng->pf_inflight[i].active && !eng->pf_inflight[i].is_lookahead) {
+            if (eng->pf_inflight[i].active && !eng->pf_inflight[i].is_lookahead &&
+                !eng->pf_inflight[i].skip_gate_pen && eng->decode_step_epoch > 4U) {
                 markov_gate_record(eng, false);
             }
         }
@@ -3132,7 +3182,8 @@ static void markov_drain_layer(sc_engine_t *eng, uint32_t target_layer, bool dra
     uint32_t keep = 0U;
     for (uint32_t i = 0; i < eng->pf_count; ++i) {
         bool expired_done = (eng->pf_inflight[i].layer <= target_layer && eng->pf_inflight[i].completed);
-        if (eng->pf_inflight[i].active && expired_done && !eng->pf_inflight[i].is_lookahead) {
+        if (eng->pf_inflight[i].active && expired_done && !eng->pf_inflight[i].is_lookahead &&
+            !eng->pf_inflight[i].skip_gate_pen && eng->decode_step_epoch > 4U) {
             markov_gate_record(eng, false);
         }
         if (eng->pf_inflight[i].active && !expired_done) {
@@ -3176,6 +3227,7 @@ static uint32_t submit_next_layer_prefetches(
     const uint32_t pf_ids[SC_MAX_BATCH_GPU][16],
     const float    pf_w[SC_MAX_BATCH_GPU][16],
     bool           has_lookahead,
+    uint32_t       cur_miss_io,
     bool          *st_used,
     uint32_t       budget
 ) {
@@ -3183,6 +3235,16 @@ static uint32_t submit_next_layer_prefetches(
     const uint32_t next_il = il + 1U;
     const uint32_t next_cl = cache_layer_id(eng, next_il);
     const uint32_t n_exp   = eng->hp.n_experts;
+
+    /* P9-3: protect predicted L+1 experts (both cached hits and prefetched misses) for 2 layers */
+    uint32_t top_l1_any[2] = { UINT32_MAX, UINT32_MAX };
+    uint32_t n_l1_any = 0U;
+    if (eng->markov && top_ids[0][0] < n_exp) {
+        n_l1_any = markov_predict_top_any(eng, il, top_ids[0][0], top_l1_any, 2U);
+        for (uint32_t i = 0U; i < n_l1_any; ++i) {
+            sc_cache_protect(eng->cache, next_cl, top_l1_any[i], 2U);
+        }
+    }
 
     uint32_t cands[16], n_cand = 0U;
     float    cand_w[16] = { 0.0f };
@@ -3193,7 +3255,9 @@ static uint32_t submit_next_layer_prefetches(
         for (uint32_t k = 0; k < la_topk && n_cand < la_budget; ++k) {
             for (uint32_t m = 0; m < M && n_cand < la_budget; ++m) {
                 uint32_t pe = pf_ids[m][k];
-                if (pe >= n_exp || eng->in_cache[next_cl][pe] || pf_w[m][k] < 0.16f) continue;
+                if (pe >= n_exp || pf_w[m][k] < 0.16f) continue;
+                sc_cache_protect(eng->cache, next_cl, pe, 2U);
+                if (eng->in_cache[next_cl][pe] || pf_is_inflight(eng, next_il, pe)) continue;
                 bool dup = false;
                 for (uint32_t j = 0; j < n_cand; ++j) {
                     if (cands[j] == pe) {
@@ -3226,6 +3290,7 @@ static uint32_t submit_next_layer_prefetches(
             uint32_t mp[SC_PF_PER_LAYER];
             uint32_t nm = markov_predict_uncached(eng, il, next_cl, top_ids[m][0], mp, budget - n_cand);
             for (uint32_t i = 0; i < nm && n_cand < budget; ++i) {
+                if (pf_is_inflight(eng, next_il, mp[i])) continue;
                 bool dup = false;
                 for (uint32_t j = 0; j < n_cand; ++j) if (cands[j] == mp[i]) { dup = true; break; }
                 if (!dup) { cand_w[n_cand] = 0.0f; cands[n_cand++] = mp[i]; }
@@ -3241,13 +3306,15 @@ static uint32_t submit_next_layer_prefetches(
         st_used[s] = true;
         sc_markov_pf_t *pf = &eng->pf_inflight[eng->pf_count];
         memset(pf, 0, sizeof(*pf));
-        pf->active      = true;
-        pf->layer       = next_il;
-        pf->cache_layer = next_cl;
-        pf->eid         = pe;
-        pf->st_slot      = s;
-        pf->io_tag       = ++eng->io_tag_seq;
-        pf->is_lookahead = has_lookahead;
+        pf->active        = true;
+        pf->layer         = next_il;
+        pf->cache_layer   = next_cl;
+        pf->eid           = pe;
+        pf->st_slot       = s;
+        pf->io_tag        = ++eng->io_tag_seq;
+        pf->is_lookahead  = has_lookahead;
+        pf->is_l2         = false;
+        pf->skip_gate_pen = (cur_miss_io >= 4U) || (eng->decode_step_epoch <= 4U);
         for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
             pf->loc[p] = eng->gguf->expert_loc[next_il][pe][p];
         }
@@ -3274,6 +3341,60 @@ static uint32_t submit_next_layer_prefetches(
             pf_sub++;
         } else {
             pf->active = false;
+        }
+    }
+
+    /* P9-3 SP-MoE bounded L+2 cutoff-layer prefetch when current layer is hit-only (NVMe idle) */
+    if (cur_miss_io == 0U && il + 2U < eng->n_trunk && eng->markov && !eng->mk_gate_paused &&
+        eng->mk_gate_obs >= 8U && eng->mk_gate_hit_ema >= 0.35f && eng->pf_count < SC_PF_MAX_SLOTS) {
+        uint32_t free_st = 0U;
+        for (uint32_t k = 0U; k < SC_STAGING_EXP_SLOTS; ++k) if (!st_used[k]) free_st++;
+        uint32_t l1_anchor = (n_l1_any > 0U) ? top_l1_any[0] : (has_lookahead ? pf_ids[0][0] : UINT32_MAX);
+        if (free_st >= 2U && l1_anchor < n_exp) {
+            const uint32_t l2_il = il + 2U;
+            const uint32_t l2_cl = cache_layer_id(eng, l2_il);
+            uint32_t l2_any[2] = { UINT32_MAX, UINT32_MAX };
+            uint32_t nl2_any = markov_predict_top_any(eng, next_il, l1_anchor, l2_any, 2U);
+            for (uint32_t i = 0U; i < nl2_any; ++i) {
+                sc_cache_protect(eng->cache, l2_cl, l2_any[i], 3U);
+            }
+            uint32_t l2_cands[2];
+            uint32_t nl2 = markov_predict_uncached(eng, next_il, l2_cl, l1_anchor, l2_cands, 2U);
+            for (uint32_t i = 0U; i < nl2 && eng->pf_count < SC_PF_MAX_SLOTS && free_st >= 2U; ++i) {
+                uint32_t pe = l2_cands[i];
+                if (pf_is_inflight(eng, l2_il, pe)) continue;
+                uint32_t s = alloc_staging_slot(eng, st_used);
+                if (s == UINT32_MAX) break;
+                st_used[s] = true;
+                free_st--;
+                sc_markov_pf_t *pf = &eng->pf_inflight[eng->pf_count];
+                memset(pf, 0, sizeof(*pf));
+                pf->active        = true;
+                pf->layer         = l2_il;
+                pf->cache_layer   = l2_cl;
+                pf->eid           = pe;
+                pf->st_slot       = s;
+                pf->io_tag        = ++eng->io_tag_seq;
+                pf->is_lookahead  = false;
+                pf->is_l2         = true;
+                pf->skip_gate_pen = false;
+                for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) {
+                    pf->loc[p] = eng->gguf->expert_loc[l2_il][pe][p];
+                }
+                bool use_q2k = eng->has_hobbit && (l2_il < eng->n_trunk) &&
+                               (eng->hobbit_off[pe & 1U][l2_il][pe] != UINT64_MAX);
+                bool force_b = use_q2k && eng->pool_b_q3s && (sc_cache_pool_for_layer(l2_cl) == SC_POOL_B);
+                if (use_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) use_q2k = false;
+                pf->is_q2k = use_q2k;
+                if (eng_submit_expert_io(eng, l2_il, pe, pf->loc, pf->data_off, s, pf->io_tag, use_q2k) == SC_IO_OK) {
+                    eng->pf_count++;
+                    eng->markov_l2_submitted++;
+                    eng->markov_pf_submitted++;
+                    pf_sub++;
+                } else {
+                    pf->active = false;
+                }
+            }
         }
     }
     return pf_sub;
@@ -5025,6 +5146,14 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     eng->decode_step_epoch = 0U;
     eng->step_t1a1b_swaps  = 0U;
     eng->step_t2b_promos   = 0U;
+    eng->mk_gate_paused     = false;
+    eng->mk_gate_probing    = false;
+    eng->mk_gate_pause_left = 0U;
+    eng->mk_gate_pause_cur  = SC_MK_GATE_PAUSE_CALLS;
+    eng->mk_gate_win_done   = 0U;
+    eng->mk_gate_win_hit    = 0U;
+    eng->mk_gate_probe_sub  = 0U;
+    if (eng->cache) sc_cache_prot_clear(eng->cache);
     if (eng->reap) eng->reap->pend_valid = false;
 }
 
@@ -7846,6 +7975,7 @@ static int run_gpu_layer(
                 if (pf->is_lookahead) eng->la_pf_hits++;
                 else {
                     eng->markov_pf_hits++;
+                    if (pf->is_l2) eng->markov_l2_hits++;
                     markov_gate_record(eng, true);
                 }
                 if (!a->io_done) n_miss_io++;
@@ -7948,7 +8078,7 @@ static int run_gpu_layer(
         bool la_ready = use_sync_la || (use_async_la && try_read_async_la(eng, M, top_k, fseq, pf_ids, pf_w));
         if (!use_async_la || la_ready) {
             uint32_t pf_s = submit_next_layer_prefetches(
-                eng, il, M, top_k, top_ids, pf_ids, pf_w, la_ready, st_used, SC_PF_PER_LAYER);
+                eng, il, M, top_k, top_ids, pf_ids, pf_w, la_ready, n_miss_io, st_used, SC_PF_PER_LAYER);
             n_io_submitted += pf_s;
             pf_early_done = true;
         }
@@ -8295,9 +8425,10 @@ static int run_gpu_layer(
     if (do_markov_pf && !pf_early_done) {
         bool la_ready = use_sync_la || (use_async_la && try_read_async_la(eng, M, top_k, fseq, pf_ids, pf_w));
         uint32_t pf_sub = submit_next_layer_prefetches(
-            eng, il, M, top_k, top_ids, pf_ids, pf_w, la_ready, st_used, SC_PF_PER_LAYER);
+            eng, il, M, top_k, top_ids, pf_ids, pf_w, la_ready, n_miss_io, st_used, SC_PF_PER_LAYER);
         if (pf_sub > 0U) sc_io_flush(eng->io);
     }
+    if (!draft_co && eng->cache) sc_cache_prot_tick(eng->cache);
 
     return eng->vk_fatal ? -20 : 0;
 }
@@ -11394,10 +11525,14 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->ace_k_cnt            = 0;
     eng->markov_pf_submitted  = 0;
     eng->markov_pf_hits       = 0;
+    eng->markov_l2_submitted  = 0;
+    eng->markov_l2_hits       = 0;
     eng->la_pf_submitted      = 0;
     eng->la_pf_hits           = 0;
     eng->mk_gate_win_done     = 0;
     eng->mk_gate_win_hit      = 0;
+    eng->mk_gate_obs          = 0;
+    eng->mk_gate_hit_ema      = 0.0f;
     eng->mk_gate_probe_sub    = 0;
     eng->mk_gate_pause_left   = 0;
     eng->mk_gate_pause_cur    = 0;
@@ -11499,6 +11634,10 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
     if (eng->mk_gate_pauses > 0ULL) {
         fprintf(fp, " (gate pause=%llu resume=%llu)",
                 (unsigned long long)eng->mk_gate_pauses, (unsigned long long)eng->mk_gate_resumes);
+    }
+    if (eng->markov_l2_submitted > 0ULL) {
+        fprintf(fp, " | markov_l2=%llu/%llu",
+                (unsigned long long)eng->markov_l2_hits, (unsigned long long)eng->markov_l2_submitted);
     }
     if (t.lookahead_prefetch_submitted > 0ULL) {
         fprintf(fp, " | lookahead=%llu/%llu",

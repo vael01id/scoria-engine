@@ -802,6 +802,37 @@ static void test_p9_pingpong_thrash(void) {
     sc_cache_destroy(c);
 }
 
+static void test_p9_markov_prot_eviction(void) {
+    printf("[P9-3 Markov-protected eviction + TTL + deadlock-free fallback]\n");
+    for (int pol = 0; pol < 2; ++pol) {
+        sc_cache_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 4U;
+        cfg.eviction_policy = (sc_cache_policy_t)pol;
+        cfg.prefer_free_slot_on_evict = true;
+        sc_cache_t *c = NULL;
+        CHECK(sc_cache_create(&c, &cfg) == 0, "create P9-3 cache pol=%d", pol);
+        if (!c) continue;
+        sc_cache_plan_t pl;
+        for (uint32_t e = 0U; e < 4U; ++e) CHECK(sc_cache_insert(c, 3U, e, &pl) == 0, "fill %u", e);
+        /* Protect e=0 for 2 ticks, then evict 3 slots -> e=0 must survive! */
+        sc_cache_protect(c, 3U, 0U, 2U);
+        CHECK(sc_cache_is_protected(c, 3U, 0U), "e=0 protected");
+        for (uint32_t e = 10U; e < 13U; ++e) CHECK(sc_cache_insert(c, 3U, e, &pl) == 0, "evict %u", e);
+        CHECK(sc_cache_is_gpu_hit(c, 3U, 0U, NULL), "protected e=0 survived pol=%d", pol);
+        /* Advance 2 ticks -> protection expires cleanly */
+        sc_cache_prot_tick(c);
+        CHECK(sc_cache_is_protected(c, 3U, 0U), "e=0 still protected after 1 tick");
+        sc_cache_prot_tick(c);
+        CHECK(!sc_cache_is_protected(c, 3U, 0U), "e=0 expired after 2 ticks");
+        /* Protect EVERY cached slot and insert -> must fall back without deadlock! */
+        for (uint32_t e = 0U; e < 20U; ++e) sc_cache_protect(c, 3U, e, 3U);
+        CHECK(sc_cache_insert(c, 3U, 99U, &pl) == 0, "fallback insert succeeds when all protected pol=%d", pol);
+        check_cache_invariants(c, 4U, "p9-3-prot");
+        sc_cache_destroy(c);
+    }
+}
+
 int main(void) {
     test_sizing();
     test_lookup_full();
@@ -815,6 +846,7 @@ int main(void) {
     test_p8_borrowable_slabs();
     test_p8_t1b_2hit_hysteresis();
     test_p9_pingpong_thrash();
+    test_p9_markov_prot_eviction();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

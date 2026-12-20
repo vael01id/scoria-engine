@@ -170,6 +170,8 @@ struct sc_cache {
     uint64_t          layer_misses[SC_N_LAYERS];
     uint64_t          floor_rebalance_ops;
     uint16_t          sess_ewma[SC_N_LAYERS][SC_N_EXPERTS];
+    uint32_t          prot_step;
+    uint32_t          prot_until[SC_N_LAYERS][SC_N_EXPERTS];
 };
 
 /* Exact preset slot splits [tier][pool]: MiB totals match the plan to the KiB. */
@@ -289,6 +291,7 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     c->prefer_free_slot_on_evict = cfg->prefer_free_slot_on_evict;
     c->policy = cfg->eviction_policy;
     c->session_affinity = cfg->session_affinity;
+    c->prot_step = 1U;
     compute_sizing(cfg, &c->sz);
     memset(c->lookup, 0xFF, sizeof(c->lookup));
 
@@ -685,69 +688,110 @@ static void rebalance_layer_floors(sc_cache_t *c, uint32_t p) {
     }
 }
 
-static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p) {
-    if (c->policy == SC_CACHE_POLICY_S3FIFO || c->in_prefill) {
-        return s3_evict(&c->s3[p], c->ents, &c->st.promotions);
-    }
-    s3_t *s = &c->s3[p];
-    ent_t *ents = c->ents;
+static inline bool is_prot_key(const sc_cache_t *c, uint32_t key) {
+    uint32_t l = key >> 8, e = key & 0xFFU;
+    if (l >= SC_N_LAYERS || e >= SC_N_EXPERTS) return false;
+    uint32_t u = c->prot_until[l][e];
+    return (u != 0U) && ((int32_t)(u - c->prot_step) > 0);
+}
+
+static int32_t s3_evict_prot(sc_cache_t *c, s3_t *s, ent_t *ents, uint64_t *promotions, bool use_prot) {
     for (uint32_t guard = 4U * (s->small.len + s->main.len) + 8U; guard; --guard) {
         if (s->small.len && (s->small.len >= s->small_cap || !s->main.len)) {
             uint32_t e = q_pop(&s->small);
-            if (ents[e].freq || ents[e].pinned || ents[e].rw_ema >= 0.20f) {
-                if (ents[e].freq == 0U && !ents[e].pinned) ents[e].rw_ema *= 0.5f;
-                else ents[e].freq = 0;
+            if (ents[e].freq || ents[e].pinned || (use_prot && is_prot_key(c, ents[e].key))) {
+                if (ents[e].freq) ents[e].freq = 0;
                 ents[e].in_main = 1;
                 q_push(&s->main, e);
-                c->st.promotions++;
+                ++*promotions;
                 continue;
             }
             ghost_put(s, ents[e].key);
             return (int32_t)e;
         }
         if (!s->main.len) return -1;
-        uint32_t cands[16], nc = 0U;
-        uint32_t scan = s->main.len;
-        while (scan-- && nc < 16U) {
-            uint32_t e = q_pop(&s->main);
-            if (ents[e].pinned || ents[e].freq >= 2U) {
-                if (!ents[e].pinned) ents[e].freq--;
-                q_push(&s->main, e);
-                continue;
-            }
-            cands[nc++] = e;
+        uint32_t e = q_pop(&s->main);
+        if (ents[e].pinned || ents[e].freq || (use_prot && is_prot_key(c, ents[e].key))) {
+            if (!ents[e].pinned && ents[e].freq) ents[e].freq--;
+            q_push(&s->main, e);
+            continue;
         }
-        if (nc == 0U) continue;
-        uint32_t best_idx = 0U;
-        float best_score = -1.0f;
-        for (uint32_t i = 0U; i < nc; ++i) {
-            uint32_t ci = cands[i];
-            uint32_t L = ents[ci].key >> 8;
-            float age = (float)(c->access_step - ents[ci].last_step + 1U);
-            float f_prot = (ents[ci].freq > 0U) ? (1.0f + 2.0f * (float)ents[ci].freq) : 1.0f;
-            float w_prot = 1.0f + 4.0f * ents[ci].rw_ema;
-            float fl_prot = (c->layer_res[L] <= c->layer_floor[L]) ? 3.0f : 1.0f;
-            float s_prot = c->session_affinity
-                         ? (1.0f + (float)c->sess_ewma[L][ents[ci].key & 0xFFU] * (1.0f / 64.0f))
-                         : 1.0f;
-            float score = age / (f_prot * w_prot * fl_prot * s_prot);
-            if (score > best_score) {
-                best_score = score;
-                best_idx = i;
-            }
-        }
-        for (uint32_t i = nc; i > 0U; --i) {
-            uint32_t idx = i - 1U;
-            if (idx != best_idx) {
-                uint32_t ci = cands[idx];
-                if (ents[ci].freq == 1U &&
-                    (float)(c->access_step - ents[ci].last_step + 1U) > (float)c->sz.pool_slots[p]) {
-                    ents[ci].freq = 0U;
+        return (int32_t)e;
+    }
+    return -1;
+}
+
+static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p) {
+    if (c->policy == SC_CACHE_POLICY_S3FIFO || c->in_prefill) {
+        int32_t v = s3_evict_prot(c, &c->s3[p], c->ents, &c->st.promotions, true);
+        if (v < 0) v = s3_evict_prot(c, &c->s3[p], c->ents, &c->st.promotions, false);
+        return v;
+    }
+    s3_t *s = &c->s3[p];
+    ent_t *ents = c->ents;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool use_prot = (pass == 0);
+        for (uint32_t guard = 4U * (s->small.len + s->main.len) + 8U; guard; --guard) {
+            if (s->small.len && (s->small.len >= s->small_cap || !s->main.len)) {
+                uint32_t e = q_pop(&s->small);
+                if (ents[e].freq || ents[e].pinned || ents[e].rw_ema >= 0.20f ||
+                    (use_prot && is_prot_key(c, ents[e].key))) {
+                    if (ents[e].freq == 0U && !ents[e].pinned && !(use_prot && is_prot_key(c, ents[e].key)))
+                        ents[e].rw_ema *= 0.5f;
+                    else if (ents[e].freq)
+                        ents[e].freq = 0;
+                    ents[e].in_main = 1;
+                    q_push(&s->main, e);
+                    c->st.promotions++;
+                    continue;
                 }
-                q_push_front(&s->main, ci);
+                ghost_put(s, ents[e].key);
+                return (int32_t)e;
             }
+            if (!s->main.len) return -1;
+            uint32_t cands[16], nc = 0U;
+            uint32_t scan = s->main.len;
+            while (scan-- && nc < 16U) {
+                uint32_t e = q_pop(&s->main);
+                if (ents[e].pinned || ents[e].freq >= 2U || (use_prot && is_prot_key(c, ents[e].key))) {
+                    if (!ents[e].pinned && ents[e].freq >= 2U) ents[e].freq--;
+                    q_push(&s->main, e);
+                    continue;
+                }
+                cands[nc++] = e;
+            }
+            if (nc == 0U) continue;
+            uint32_t best_idx = 0U;
+            float best_score = -1.0f;
+            for (uint32_t i = 0U; i < nc; ++i) {
+                uint32_t ci = cands[i];
+                uint32_t L = ents[ci].key >> 8;
+                float age = (float)(c->access_step - ents[ci].last_step + 1U);
+                float f_prot = (ents[ci].freq > 0U) ? (1.0f + 2.0f * (float)ents[ci].freq) : 1.0f;
+                float w_prot = 1.0f + 4.0f * ents[ci].rw_ema;
+                float fl_prot = (c->layer_res[L] <= c->layer_floor[L]) ? 3.0f : 1.0f;
+                float s_prot = c->session_affinity
+                             ? (1.0f + (float)c->sess_ewma[L][ents[ci].key & 0xFFU] * (1.0f / 64.0f))
+                             : 1.0f;
+                float score = age / (f_prot * w_prot * fl_prot * s_prot);
+                if (score > best_score) {
+                    best_score = score;
+                    best_idx = i;
+                }
+            }
+            for (uint32_t i = nc; i > 0U; --i) {
+                uint32_t idx = i - 1U;
+                if (idx != best_idx) {
+                    uint32_t ci = cands[idx];
+                    if (ents[ci].freq == 1U &&
+                        (float)(c->access_step - ents[ci].last_step + 1U) > (float)c->sz.pool_slots[p]) {
+                        ents[ci].freq = 0U;
+                    }
+                    q_push_front(&s->main, ci);
+                }
+            }
+            return (int32_t)cands[best_idx];
         }
-        return (int32_t)cands[best_idx];
     }
     return -1;
 }
@@ -1016,6 +1060,31 @@ void sc_cache_tick(sc_cache_t *c) {
     }
 }
 void sc_cache_set_prefill_mode(sc_cache_t *c, bool in_prefill) { if (c) c->in_prefill = in_prefill; }
+void sc_cache_protect(sc_cache_t *c, uint32_t layer, uint32_t expert, uint32_t ttl_steps) {
+    if (!c || !key_ok(layer, expert) || ttl_steps == 0U) return;
+    if (ttl_steps > 16U) ttl_steps = 16U;
+    uint32_t exp_step = c->prot_step + ttl_steps;
+    if (exp_step == 0U) exp_step = 1U;
+    uint32_t cur = c->prot_until[layer][expert];
+    if (cur == 0U || (int32_t)(exp_step - cur) > 0) c->prot_until[layer][expert] = exp_step;
+}
+void sc_cache_prot_tick(sc_cache_t *c) {
+    if (!c) return;
+    c->prot_step++;
+    if (c->prot_step == 0U) {
+        c->prot_step = 1U;
+        memset(c->prot_until, 0, sizeof(c->prot_until));
+    }
+}
+void sc_cache_prot_clear(sc_cache_t *c) {
+    if (!c) return;
+    c->prot_step = 1U;
+    memset(c->prot_until, 0, sizeof(c->prot_until));
+}
+bool sc_cache_is_protected(const sc_cache_t *c, uint32_t layer, uint32_t expert) {
+    if (!c || !key_ok(layer, expert)) return false;
+    return is_prot_key(c, (layer << 8) | expert);
+}
 void sc_cache_record_weight(sc_cache_t *c, uint32_t layer, uint32_t expert, float router_weight) {
     if (!c || c->in_prefill || !key_ok(layer, expert) || router_weight <= 0.0f) return;
     int32_t ei = c->lookup[layer][expert];
