@@ -801,6 +801,7 @@ struct sc_engine {
     uint32_t           xfer_cur;
     VkSemaphore        xfer_sem;
     uint64_t           xfer_val;
+    uint64_t           xfer_cpu_done;        /* highest xfer_sem value already waited on by CPU */
     uint64_t           pending_xfer_wait;    /* P6-1: Queue 1 promo val Queue 0 Wave-A must wait on */
     uint64_t           open_cmd_wait_xfer;   /* P6-1: latched wait val for next comp_submit */
     bool               vk_fatal;
@@ -1600,7 +1601,10 @@ static void comp_wait_tutti(sc_engine_t *eng, uint64_t fence_seq, uint64_t vr) {
 }
 
 static void xfer_wait(sc_engine_t *eng, uint64_t val) {
-    if (val > 0) sc_vk_timeline_wait(&eng->vk, eng->xfer_sem, val, UINT64_MAX);
+    if (val > 0ULL && val > eng->xfer_cpu_done) {
+        sc_vk_timeline_wait(&eng->vk, eng->xfer_sem, val, UINT64_MAX);
+        eng->xfer_cpu_done = val;
+    }
 }
 
 static VkCommandBuffer xfer_begin(sc_engine_t *eng) {
@@ -6440,7 +6444,9 @@ static void run_promo_t1bt2_cpu_safe(
                 const sc_cache_plan_t *ppl = &promos[pi].plan;
                 for (uint32_t pj = 0; pj < ppl->n_xfers; ++pj) {
                     const sc_cache_xfer_t *pxf = &ppl->xfers[pj];
-                    if (pxf->kind == SC_XFER_LOAD_NVME && pxf->dst.tier == SC_TIER_2 &&
+                    /* Guard WAW on T2: any earlier promo (LOAD_NVME or DEMOTE) writing the same T2 slot
+                     * must not run after this early T1B->T2 copy (e.g. if fallback or Step A runs it later). */
+                    if (pxf->dst.tier == SC_TIER_2 &&
                         pxf->dst.host_ptr == xf->dst.host_ptr) {
                         safe = false;
                         break;
@@ -6456,8 +6462,8 @@ static void run_promo_t1bt2_cpu_safe(
             }
         }
         if (!has_t1bt2 || !safe) continue;
-        if (eng->pending_xfer_wait > 0ULL) {
-            xfer_wait(eng, eng->pending_xfer_wait);
+        if (eng->xfer_val > eng->xfer_cpu_done) {
+            xfer_wait(eng, eng->xfer_val);
             eng->pending_xfer_wait = 0ULL;
         }
         for (uint32_t j = 0; j < pl->n_xfers; ++j) {
@@ -6518,6 +6524,19 @@ static bool record_promotions_inline(
                 t1a_t2_reqs[n_t1a_t2_want].xj = j;
                 t1a_t2_reqs[n_t1a_t2_want].st_slot = UINT32_MAX;
                 n_t1a_t2_want++;
+            }
+            if (xf->dst.tier == SC_TIER_2 && !(xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1A)) {
+                /* Guard WAW: if an earlier promo has a deferred T1A->T2 targeting this same T2 host_ptr,
+                 * finish_open_promo_gpu() would overwrite Step A's newer T2 write after GPU completion. */
+                for (uint32_t r = 0U; r < n_t1a_t2_want; ++r) {
+                    const sc_cache_xfer_t *dxf = &promos[t1a_t2_reqs[r].pi].plan.xfers[t1a_t2_reqs[r].xj];
+                    if (dxf->dst.host_ptr == xf->dst.host_ptr) {
+                        need_sync_fallback = true;
+                        sync_reason = 4U;
+                        break;
+                    }
+                }
+                if (need_sync_fallback) break;
             }
             if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
                 /* Guard only if an EARLIER promo (pi < i) GPU-writes this exact T1B slot (RAW hazard vs Step A CPU read) */
@@ -6602,9 +6621,9 @@ static bool record_promotions_inline(
                 if (xf->kind == SC_XFER_DEMOTE && xf->src.tier == SC_TIER_1B && xf->dst.tier == SC_TIER_2) {
                     eng->prof_promo_t1bt2++;
                     if (xf->src.host_ptr && xf->dst.host_ptr) {
-                        if (eng->pending_xfer_wait > 0ULL) {
+                        if (eng->xfer_val > eng->xfer_cpu_done) {
                             double tq0 = do_prof ? now_ms(eng) : 0.0;
-                            xfer_wait(eng, eng->pending_xfer_wait);
+                            xfer_wait(eng, eng->xfer_val);
                             eng->pending_xfer_wait = 0ULL;
                             if (do_prof) eng->prof_promo_q1_ms += now_ms(eng) - tq0;
                         }
@@ -6882,9 +6901,13 @@ static bool record_promotions_inline(
     if (do_prof) eng->prof_promo_gpu_ms += now_ms(eng) - tp_g0;
     if (did_repack_gpu) {
         cmd_barrier_compute_to_all(cmd);
-        if (gpu_copies > 0U) sc_vk_cmd_barrier_transfer_to_compute(cmd);
+        if (gpu_copies > 0U) {
+            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            cmd_barrier_transfer_to_host(cmd);
+        }
     } else if (gpu_copies > 0U) {
         sc_vk_cmd_barrier_transfer_to_compute(cmd);
+        cmd_barrier_transfer_to_host(cmd);
     } else if (need_compute_barrier) {
         sc_vk_cmd_barrier_compute(cmd);
     }
