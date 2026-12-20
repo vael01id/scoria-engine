@@ -11,6 +11,7 @@
 #define UD_REGISTER   ((UINT_PTR)0xFFFFFFF0u)
 #define MAX_OPS       SC_IO_MAX_INFLIGHT_OPS
 #define MAX_SUBS      SC_IO_MAX_INFLIGHT_SQES
+#define MAX_RINGS     4U
 #define ST_EOF        0xC0000011L /* STATUS_END_OF_FILE */
 
 typedef struct {
@@ -21,6 +22,7 @@ typedef struct {
     uint32_t   need; /* head_pad + logical_len: minimum bytes for a valid payload */
     uint32_t   op;
     uint32_t   shard;
+    uint32_t   ring_idx;
 } sc_sub_t;
 
 typedef struct {
@@ -29,19 +31,34 @@ typedef struct {
     int32_t  status;
 } sc_op_t;
 
+typedef struct {
+    HIORING  ring;
+    HANDLE   cq_event;
+    DWORD    vol_serial;
+    HANDLE   reg_handles[SC_MAX_SHARDS];
+    uint32_t n_files;
+    uint32_t sq_size;
+    uint32_t cq_size;
+    uint32_t n_pend;
+    uint32_t inflight_subs;
+    bool     files_registered;
+    bool     reg_done;
+    HRESULT  reg_hr;
+} sc_ring_ctx_t;
+
 struct sc_io {
     sc_io_backend_t backend;
     HANDLE          files[SC_MAX_SHARDS];
     uint64_t        sizes[SC_MAX_SHARDS];
+    uint32_t        shard_ring[SC_MAX_SHARDS];
+    uint32_t        shard_reg_idx[SC_MAX_SHARDS];
     uint32_t        n_shards;
 
-    HIORING         ring;
+    sc_ring_ctx_t   rings[MAX_RINGS];
+    uint32_t        n_rings;
     IORING_VERSION  ver;
-    HANDLE          cq_event;
-    bool            files_registered;
     bool            um_emu;
-    bool            reg_done;
-    HRESULT         reg_hr;
+    bool            has_cq_events;
 
     HANDLE          iocp;
     uint32_t        sq_size, cq_size, sub_cap;
@@ -92,6 +109,9 @@ static void complete_sub(sc_io_t *io, uint32_t si, bool ok, uint32_t bytes) {
     io->st.sqes_completed++;
     io->sub_free[io->sub_free_n++] = si;
     io->inflight_subs--;
+    if (io->backend == SC_IO_BACKEND_IORING && s->ring_idx < io->n_rings && io->rings[s->ring_idx].inflight_subs > 0U) {
+        io->rings[s->ring_idx].inflight_subs--;
+    }
     if (--o->remaining == 0) op_finish(io, s->op);
 }
 
@@ -103,19 +123,27 @@ static int abort_rest(sc_io_t *io, uint32_t op, uint32_t unqueued, int rc) {
     return rc;
 }
 
+static uint32_t reap_ring(sc_io_t *io, sc_ring_ctx_t *r) {
+    uint32_t n = 0;
+    IORING_CQE cqe;
+    while (r->ring && PopIoRingCompletion(r->ring, &cqe) == S_OK) {
+        if (cqe.UserData == UD_REGISTER) {
+            r->reg_hr   = cqe.ResultCode;
+            r->reg_done = true;
+            continue;
+        }
+        complete_sub(io, (uint32_t)(cqe.UserData - 1U), SUCCEEDED(cqe.ResultCode), (uint32_t)cqe.Information);
+        ++n;
+    }
+    return n;
+}
+
 /* Drain completions; timeout_ms only applies to the IOCP backend. Returns #CQEs reaped. */
 static uint32_t reap(sc_io_t *io, DWORD timeout_ms) {
     uint32_t n = 0;
     if (io->backend == SC_IO_BACKEND_IORING) {
-        IORING_CQE cqe;
-        while (PopIoRingCompletion(io->ring, &cqe) == S_OK) {
-            if (cqe.UserData == UD_REGISTER) {
-                io->reg_hr   = cqe.ResultCode;
-                io->reg_done = true;
-                continue;
-            }
-            complete_sub(io, (uint32_t)(cqe.UserData - 1U), SUCCEEDED(cqe.ResultCode), (uint32_t)cqe.Information);
-            ++n;
+        for (uint32_t ri = 0U; ri < io->n_rings; ++ri) {
+            n += reap_ring(io, &io->rings[ri]);
         }
         return n;
     }
@@ -157,20 +185,42 @@ static uint32_t min_subs_for_ops(const sc_io_t *io, uint32_t need_ops) {
 
 /* Block (bounded) until at least `wait_subs` more CQEs are available. */
 static void wait_some(sc_io_t *io, DWORD ms, uint32_t wait_subs) {
-    if (io->backend != SC_IO_BACKEND_IORING) return; /* IOCP waits inside reap() */
+    if (io->backend != SC_IO_BACKEND_IORING || io->n_rings == 0U) return; /* IOCP waits inside reap() */
     if (wait_subs < 1U) wait_subs = 1U;
     if (wait_subs > io->inflight_subs && io->inflight_subs > 0) wait_subs = io->inflight_subs;
-    if (io->ver >= IORING_VERSION_2 && wait_subs > 0) {
-        /* Kernel waits directly for `wait_subs` CQEs in 1 syscall (avoids 3x per-sub-read event wakeups) */
-        HRESULT hr = SubmitIoRing(io->ring, wait_subs, ms, NULL);
-        if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) return;
+
+    uint32_t active_rings = 0U, only_ri = 0U;
+    HANDLE   evs[MAX_RINGS];
+    uint32_t n_evs = 0U;
+    for (uint32_t ri = 0U; ri < io->n_rings; ++ri) {
+        if (io->rings[ri].inflight_subs > 0U) {
+            active_rings++;
+            only_ri = ri;
+            if (io->rings[ri].cq_event) evs[n_evs++] = io->rings[ri].cq_event;
+        }
     }
-    if (io->cq_event) {
-        /* IORING_VERSION_1 may miss the event edge: cap the wait at 1 ms */
-        WaitForSingleObject(io->cq_event, io->ver < IORING_VERSION_2 && ms > 1 ? 1 : ms);
-    } else {
-        SubmitIoRing(io->ring, 1, ms, NULL);
+    if (active_rings == 0U) return;
+    if (active_rings == 1U) {
+        sc_ring_ctx_t *r = &io->rings[only_ri];
+        uint32_t ws = (wait_subs > r->inflight_subs) ? r->inflight_subs : wait_subs;
+        if (io->ver >= IORING_VERSION_2 && ws > 0U) {
+            HRESULT hr = SubmitIoRing(r->ring, ws, ms, NULL);
+            if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) return;
+        }
+        if (r->cq_event) {
+            WaitForSingleObject(r->cq_event, io->ver < IORING_VERSION_2 && ms > 1 ? 1 : ms);
+        } else {
+            SubmitIoRing(r->ring, 1, ms, NULL);
+        }
+        return;
     }
+    if (n_evs == active_rings) {
+        /* Wake immediately as soon as ANY active volume's NVMe IoRing completes! */
+        DWORD wms = (io->ver < IORING_VERSION_2 && ms > 1U) ? 1U : ms;
+        WaitForMultipleObjects(n_evs, evs, FALSE, wms);
+        return;
+    }
+    SubmitIoRing(io->rings[only_ri].ring, 1U, ms > 1U ? 1U : ms, NULL);
 }
 
 /* ---------------- submission ---------------- */
@@ -178,10 +228,17 @@ static void wait_some(sc_io_t *io, DWORD ms, uint32_t wait_subs) {
 int sc_io_flush(sc_io_t *io) {
     if (!io || io->n_pend == 0) return SC_IO_OK;
     if (io->backend == SC_IO_BACKEND_IORING) {
-        UINT32 submitted = 0;
-        HRESULT hr = SubmitIoRing(io->ring, 0, 0, &submitted);
-        if (FAILED(hr)) { io->last_err = (int32_t)hr; return SC_IO_ESYS; }
-        io->st.sqes_submitted += submitted;
+        for (uint32_t ri = 0U; ri < io->n_rings; ++ri) {
+            sc_ring_ctx_t *r = &io->rings[ri];
+            if (r->n_pend == 0U) continue;
+            UINT32 submitted = 0;
+            HRESULT hr = SubmitIoRing(r->ring, 0, 0, &submitted);
+            if (FAILED(hr)) { io->last_err = (int32_t)hr; return SC_IO_ESYS; }
+            io->st.sqes_submitted += submitted;
+            if (io->n_pend >= r->n_pend) io->n_pend -= r->n_pend;
+            else                         io->n_pend = 0U;
+            r->n_pend = 0U;
+        }
     } else {
         for (uint32_t i = 0; i < io->n_pend; ++i) {
             uint32_t  si = io->pend[i];
@@ -233,16 +290,19 @@ static int begin_op(sc_io_t *io, uint32_t n, uint64_t tag, uint32_t *out_op) {
 }
 
 static int push_sub(sc_io_t *io, uint32_t op, uint32_t shard, const sc_slice_loc_t *l, void *dst, uint32_t reg_idx) {
+    uint32_t  ri = (io->backend == SC_IO_BACKEND_IORING) ? io->shard_ring[shard] : 0U;
     uint32_t  si = io->sub_free[--io->sub_free_n];
     sc_sub_t *s  = &io->subs[si];
     s->dst = dst; s->off = l->aligned_off; s->len = l->aligned_len;
-    s->need = (uint32_t)l->head_pad + l->logical_len; s->op = op; s->shard = shard;
+    s->need = (uint32_t)l->head_pad + l->logical_len; s->op = op; s->shard = shard; s->ring_idx = ri;
     io->inflight_subs++;
     if (io->backend == SC_IO_BACKEND_IORING) {
+        sc_ring_ctx_t *r = &io->rings[ri];
+        r->inflight_subs++;
         IORING_HANDLE_REF f;
         IORING_BUFFER_REF b;
-        if (io->files_registered) { f.Kind = IORING_REF_REGISTERED; f.Handle.Index = shard; }
-        else                      { f.Kind = IORING_REF_RAW;        f.Handle.Handle = io->files[shard]; }
+        if (r->files_registered) { f.Kind = IORING_REF_REGISTERED; f.Handle.Index = io->shard_reg_idx[shard]; }
+        else                     { f.Kind = IORING_REF_RAW;        f.Handle.Handle = io->files[shard]; }
         if (reg_idx != SC_IO_UNREGISTERED_BUF) {
             b.Kind = IORING_REF_REGISTERED;
             b.Buffer.IndexAndOffset.BufferIndex = reg_idx;
@@ -251,10 +311,11 @@ static int push_sub(sc_io_t *io, uint32_t op, uint32_t shard, const sc_slice_loc
             b.Kind = IORING_REF_RAW;
             b.Buffer.Address = dst;
         }
-        HRESULT hr = BuildIoRingReadFile(io->ring, f, b, s->len, s->off, (UINT_PTR)si + 1U, IOSQE_FLAGS_NONE);
+        HRESULT hr = BuildIoRingReadFile(r->ring, f, b, s->len, s->off, (UINT_PTR)si + 1U, IOSQE_FLAGS_NONE);
         if (hr == IORING_E_SUBMISSION_QUEUE_FULL && sc_io_flush(io) == SC_IO_OK)
-            hr = BuildIoRingReadFile(io->ring, f, b, s->len, s->off, (UINT_PTR)si + 1U, IOSQE_FLAGS_NONE);
+            hr = BuildIoRingReadFile(r->ring, f, b, s->len, s->off, (UINT_PTR)si + 1U, IOSQE_FLAGS_NONE);
         if (FAILED(hr)) { io->last_err = (int32_t)hr; complete_sub(io, si, false, 0); return SC_IO_ESYS; }
+        r->n_pend++;
     }
     io->pend[io->n_pend++] = si;
     return SC_IO_OK;
@@ -370,15 +431,52 @@ int sc_io_poll_completions(sc_io_t *io, uint64_t *out_tags, uint32_t max_tags, u
 /* ---------------- setup ---------------- */
 
 /* Submit queued control SQE (register files/buffers) and wait for its CQE. */
-static HRESULT sync_register(sc_io_t *io) {
-    io->reg_done = false;
-    HRESULT hr = SubmitIoRing(io->ring, 0, 0, NULL);
+static HRESULT sync_register(sc_io_t *io, sc_ring_ctx_t *r) {
+    r->reg_done = false;
+    HRESULT hr = SubmitIoRing(r->ring, 0, 0, NULL);
     if (FAILED(hr)) return hr;
-    for (int i = 0; i < 5000 && !io->reg_done; ++i) {
-        reap(io, 0);
-        if (!io->reg_done) SubmitIoRing(io->ring, 1, 1, NULL);
+    for (int i = 0; i < 5000 && !r->reg_done; ++i) {
+        reap_ring(io, r);
+        if (!r->reg_done) SubmitIoRing(r->ring, 1, 1, NULL);
     }
-    return io->reg_done ? io->reg_hr : HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    return r->reg_done ? r->reg_hr : HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+}
+
+static void close_rings(sc_io_t *io) {
+    for (uint32_t ri = 0U; ri < io->n_rings; ++ri) {
+        if (io->rings[ri].ring)     { CloseIoRing(io->rings[ri].ring); io->rings[ri].ring = NULL; }
+        if (io->rings[ri].cq_event) { CloseHandle(io->rings[ri].cq_event); io->rings[ri].cq_event = NULL; }
+    }
+    io->n_rings = 0U;
+    io->has_cq_events = false;
+}
+
+static int init_one_ring(sc_io_t *io, sc_ring_ctx_t *r, const IORING_CAPABILITIES *caps, uint32_t sq, uint32_t cq) {
+    static const IORING_VERSION vers[] = { IORING_VERSION_3, IORING_VERSION_2, IORING_VERSION_1 };
+    IORING_CREATE_FLAGS fl = { IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_CREATE_ADVISORY_FLAGS_NONE };
+    HRESULT hr = E_FAIL;
+    IORING_VERSION got_ver = IORING_VERSION_1;
+    for (uint32_t i = 0; i < 3 && FAILED(hr); ++i) {
+        if (vers[i] > caps->MaxVersion) continue;
+        hr = CreateIoRing(vers[i], fl, sq, cq, &r->ring);
+        if (SUCCEEDED(hr)) got_ver = vers[i];
+    }
+    if (FAILED(hr)) { r->ring = NULL; return -1; }
+    if (io->ver == 0 || got_ver < io->ver) io->ver = got_ver;
+    IORING_INFO info;
+    if (SUCCEEDED(GetIoRingInfo(r->ring, &info))) { sq = info.SubmissionQueueSize; cq = info.CompletionQueueSize; }
+    r->sq_size = sq;
+    r->cq_size = cq;
+    if (caps->FeatureFlags & IORING_FEATURE_SET_COMPLETION_EVENT) {
+        r->cq_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (r->cq_event && FAILED(SetIoRingCompletionEvent(r->ring, r->cq_event))) {
+            CloseHandle(r->cq_event);
+            r->cq_event = NULL;
+        }
+    }
+    if (r->n_files > 0U && SUCCEEDED(BuildIoRingRegisterFileHandles(r->ring, r->n_files, r->reg_handles, UD_REGISTER)))
+        r->files_registered = SUCCEEDED(sync_register(io, r));
+    return 0;
 }
 
 static int init_ioring(sc_io_t *io, uint32_t sq, uint32_t cq) {
@@ -387,31 +485,102 @@ static int init_ioring(sc_io_t *io, uint32_t sq, uint32_t cq) {
     io->um_emu = (caps.FeatureFlags & IORING_FEATURE_UM_EMULATION) != 0;
     if (sq > caps.MaxSubmissionQueueSize) sq = caps.MaxSubmissionQueueSize;
     if (cq > caps.MaxCompletionQueueSize) cq = caps.MaxCompletionQueueSize;
-    static const IORING_VERSION vers[] = { IORING_VERSION_3, IORING_VERSION_2, IORING_VERSION_1 };
-    IORING_CREATE_FLAGS fl = { IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_CREATE_ADVISORY_FLAGS_NONE };
-    HRESULT hr = E_FAIL;
-    for (uint32_t i = 0; i < 3 && FAILED(hr); ++i) {
-        if (vers[i] > caps.MaxVersion) continue;
-        hr = CreateIoRing(vers[i], fl, sq, cq, &io->ring);
-        if (SUCCEEDED(hr)) io->ver = vers[i];
+    io->ver = 0;
+
+    /* P9-4: Group handles by distinct physical volume serial -> 1 independent HIORING per NVMe drive. */
+    uint32_t n_vol = 0U;
+    for (uint32_t i = 0U; i < io->n_shards; ++i) {
+        DWORD serial = 0U;
+        BY_HANDLE_FILE_INFORMATION bhfi;
+        if (GetFileInformationByHandle(io->files[i], &bhfi)) serial = bhfi.dwVolumeSerialNumber;
+        uint32_t vi = UINT32_MAX;
+        if (serial != 0U) {
+            for (uint32_t k = 0U; k < n_vol; ++k) {
+                if (io->rings[k].vol_serial == serial) { vi = k; break; }
+            }
+        }
+        if (vi == UINT32_MAX) {
+            if (n_vol < MAX_RINGS) {
+                vi = n_vol++;
+                memset(&io->rings[vi], 0, sizeof(io->rings[vi]));
+                io->rings[vi].vol_serial = serial;
+            } else {
+                vi = 0U;
+            }
+        }
+        sc_ring_ctx_t *r = &io->rings[vi];
+        io->shard_ring[i]    = vi;
+        io->shard_reg_idx[i] = r->n_files;
+        r->reg_handles[r->n_files++] = io->files[i];
     }
-    if (FAILED(hr)) { io->ring = NULL; return -1; }
-    IORING_INFO info;
-    if (SUCCEEDED(GetIoRingInfo(io->ring, &info))) { sq = info.SubmissionQueueSize; cq = info.CompletionQueueSize; }
-    io->sq_size = sq;
-    io->cq_size = cq;
-    io->sub_cap = cq < MAX_SUBS ? cq : MAX_SUBS;
-    io->backend = SC_IO_BACKEND_IORING;
-    if (caps.FeatureFlags & IORING_FEATURE_SET_COMPLETION_EVENT) {
-        io->cq_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (io->cq_event && FAILED(SetIoRingCompletionEvent(io->ring, io->cq_event))) {
-            CloseHandle(io->cq_event);
-            io->cq_event = NULL;
+    io->n_rings = n_vol;
+
+    bool multi_ok = true;
+    for (uint32_t ri = 0U; ri < io->n_rings; ++ri) {
+        if (init_one_ring(io, &io->rings[ri], &caps, sq, cq) != 0) {
+            multi_ok = false;
+            break;
         }
     }
-    if (SUCCEEDED(BuildIoRingRegisterFileHandles(io->ring, io->n_shards, io->files, UD_REGISTER)))
-        io->files_registered = SUCCEEDED(sync_register(io));
+    if (!multi_ok) {
+        close_rings(io);
+        if (n_vol <= 1U) return -1;
+        /* Fallback cleanly to 1 shared ring across all shards. */
+        memset(&io->rings[0], 0, sizeof(io->rings[0]));
+        io->ver = 0;
+        io->n_rings = 1U;
+        for (uint32_t i = 0U; i < io->n_shards; ++i) {
+            io->shard_ring[i]    = 0U;
+            io->shard_reg_idx[i] = i;
+            io->rings[0].reg_handles[io->rings[0].n_files++] = io->files[i];
+        }
+        if (init_one_ring(io, &io->rings[0], &caps, sq, cq) != 0) {
+            close_rings(io);
+            return -1;
+        }
+    }
+
+    uint32_t min_sq = io->rings[0].sq_size, min_cq = io->rings[0].cq_size;
+    bool all_ev = true;
+    for (uint32_t ri = 0U; ri < io->n_rings; ++ri) {
+        if (io->rings[ri].sq_size < min_sq) min_sq = io->rings[ri].sq_size;
+        if (io->rings[ri].cq_size < min_cq) min_cq = io->rings[ri].cq_size;
+        if (!io->rings[ri].cq_event) all_ev = false;
+    }
+    io->sq_size = min_sq;
+    io->cq_size = min_cq;
+    io->sub_cap = min_cq < MAX_SUBS ? min_cq : MAX_SUBS;
+    io->has_cq_events = all_ev;
+    io->backend = SC_IO_BACKEND_IORING;
+    if (io->n_rings > 1U) {
+        fprintf(stderr, "[io] dual-volume IoRing: %u independent rings across %u handles\n",
+                io->n_rings, io->n_shards);
+    }
     return 0;
+}
+
+static bool try_set_io_prio_high(HANDLE h) {
+    /* Try kernel IoPriorityHigh (3) via NtSetInformationFile(FileIoPriorityHintInformation=43).
+     * Requires SeIncreaseBasePriorityPrivilege on Windows; silently falls back to Normal if denied. */
+    typedef struct { LONG_PTR Status; ULONG_PTR Information; } sc_iosb_t;
+    typedef LONG (NTAPI *sc_nt_set_info_file_fn)(HANDLE, sc_iosb_t *, PVOID, ULONG, ULONG);
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (ntdll) {
+        FARPROC proc = GetProcAddress(ntdll, "NtSetInformationFile");
+        if (proc) {
+            sc_nt_set_info_file_fn fn = NULL;
+            memcpy(&fn, &proc, sizeof(fn));
+            sc_iosb_t iosb = { 0, 0 };
+            ULONG hint = 3U; /* IoPriorityHigh */
+            if (fn(h, &iosb, &hint, sizeof(hint), 43U) >= 0) {
+                return true;
+            }
+        }
+    }
+    FILE_IO_PRIORITY_HINT_INFO prio;
+    prio.PriorityHint = IoPriorityHintNormal;
+    (void)SetFileInformationByHandle(h, FileIoPriorityHintInfo, &prio, sizeof(prio));
+    return false;
 }
 
 static void try_enable_bypass_io(HANDLE h, uint32_t *n_active, uint32_t *n_vetoed,
@@ -471,6 +640,7 @@ int sc_io_open_shards(sc_io_t **out_io, const char *const *paths, uint32_t n_pat
             sc_io_close(io);
             return SC_IO_EOPEN;
         }
+        (void)try_set_io_prio_high(h);
         try_enable_bypass_io(h, &bpio_active, &bpio_vetoed, bpio_veto_drv, 64U);
         io->files[i] = h;
         io->sizes[i] = (uint64_t)sz.QuadPart;
@@ -527,9 +697,11 @@ int sc_io_register_buffers(sc_io_t *io, void *const *addrs, const uint32_t *lens
     }
     io->n_reg = count;
     if (io->backend != SC_IO_BACKEND_IORING) return SC_IO_OK;
-    HRESULT hr = BuildIoRingRegisterBuffers(io->ring, count, io->reg, UD_REGISTER);
-    if (SUCCEEDED(hr)) hr = sync_register(io);
-    if (FAILED(hr)) { io->last_err = (int32_t)hr; io->n_reg = 0; return SC_IO_ESYS; }
+    for (uint32_t ri = 0U; ri < io->n_rings; ++ri) {
+        HRESULT hr = BuildIoRingRegisterBuffers(io->rings[ri].ring, count, io->reg, UD_REGISTER);
+        if (SUCCEEDED(hr)) hr = sync_register(io, &io->rings[ri]);
+        if (FAILED(hr)) { io->last_err = (int32_t)hr; io->n_reg = 0; return SC_IO_ESYS; }
+    }
     return SC_IO_OK;
 }
 
@@ -539,8 +711,7 @@ void sc_io_close(sc_io_t *io) {
     for (int i = 0; i < 10000 && io->active_ops; ++i) {
         if (!reap(io, 1)) wait_some(io, 1, 1U);
     }
-    if (io->ring)     CloseIoRing(io->ring);
-    if (io->cq_event) CloseHandle(io->cq_event);
+    close_rings(io);
     if (io->iocp)     CloseHandle(io->iocp);
     for (uint32_t i = 0; i < SC_MAX_SHARDS; ++i)
         if (io->files[i] && io->files[i] != INVALID_HANDLE_VALUE) CloseHandle(io->files[i]);
@@ -556,7 +727,7 @@ void sc_io_get_info(const sc_io_t *io, sc_io_info_t *o) {
     o->cq_size = io->cq_size;
     o->n_shards = io->n_shards;
     o->n_reg_bufs = io->n_reg;
-    o->has_completion_event = io->cq_event != NULL;
+    o->has_completion_event = io->has_cq_events;
     o->is_um_emulated = io->um_emu;
     for (uint32_t i = 0; i < SC_MAX_SHARDS; ++i) o->shard_sizes[i] = io->sizes[i];
 }

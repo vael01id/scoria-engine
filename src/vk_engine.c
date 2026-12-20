@@ -8241,7 +8241,17 @@ static int run_gpu_layer(
             double io_t0 = now_ms(eng);
             uint64_t done_tags[40];
             int32_t  done_st[40];
-            uint32_t wait_min = (remain_io >= 2U) ? 2U : 1U;
+            uint32_t wait_min = 1U;
+            if (eng->has_expert_stripe || eng->has_hobbit) {
+                uint32_t n_even = 0U, n_odd = 0U;
+                for (uint32_t u = 0U; u < n_act; ++u) {
+                    if (act[u].is_miss_io && !act[u].io_done) {
+                        if (act[u].eid & 1U) n_odd++;
+                        else                 n_even++;
+                    }
+                }
+                if (n_even > 0U && n_odd > 0U) wait_min = 2U;
+            }
             int got = sc_io_poll_completions_ex(eng->io, done_tags, done_st, 40U, wait_min, INFINITE);
             eng->prof_moe_io_ms += now_ms(eng) - io_t0;
             if (got <= 0) return -13;

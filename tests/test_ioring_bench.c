@@ -35,12 +35,17 @@ static uint64_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= 
 static uint64_t rnd_range(uint64_t lo, uint64_t hi) { return lo + rnd() % (hi - lo + 1U); }
 static double   now_s(void) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (double)t.QuadPart / (double)f.QuadPart; }
 
-static void cleanup(void) { DeleteFileA(BENCH_PATH); }
+static const char *g_bench_path = BENCH_PATH;
+static const char *g_dual_path2 = NULL;
+
+static void cleanup(void) { DeleteFileA(g_bench_path); }
 
 static int make_file(void) {
-    CreateDirectoryA("C:\\models", NULL);
-    CreateDirectoryA("C:\\models\\qwen4-35b-a3b", NULL);
-    HANDLE h = CreateFileA(BENCH_PATH, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+    if (strcmp(g_bench_path, BENCH_PATH) == 0) {
+        CreateDirectoryA("C:\\models", NULL);
+        CreateDirectoryA("C:\\models\\qwen4-35b-a3b", NULL);
+    }
+    HANDLE h = CreateFileA(g_bench_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, NULL);
     if (h == INVALID_HANDLE_VALUE) return -1;
     uint8_t *b = g_buf[0];
@@ -53,7 +58,7 @@ static int make_file(void) {
     }
     CloseHandle(h);
     /* trim to unaligned EOF via a buffered handle (NO_BUFFERING requires sector-aligned file pointers) */
-    h = CreateFileA(BENCH_PATH, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    h = CreateFileA(g_bench_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return -1;
     LARGE_INTEGER end;
     end.QuadPart = (LONGLONG)FILE_BYTES;
@@ -252,7 +257,7 @@ static void run_backend(bool fallback, sc_gguf_index_t *idx, double *gbs) {
     sc_io_t *io = NULL;
     char err[256] = { 0 };
     printf("[%s]\n", fallback ? "OVERLAPPED ReadFile + IOCP fallback (--force-fallback)" : "Win11 IoRing");
-    if (sc_io_open(&io, BENCH_PATH, BENCH_PATH, &opts, err, sizeof(err)) != SC_IO_OK) { CHECK(0, "sc_io_open: %s", err); return; }
+    if (sc_io_open(&io, g_bench_path, g_dual_path2 ? g_dual_path2 : g_bench_path, &opts, err, sizeof(err)) != SC_IO_OK) { CHECK(0, "sc_io_open: %s", err); return; }
     sc_io_info_t info;
     sc_io_get_info(io, &info);
     printf("  backend=%s ioring_version=%u sq=%u cq=%u completion_event=%d um_emulated=%d shard_size=%llu\n",
@@ -269,10 +274,44 @@ static void run_backend(bool fallback, sc_gguf_index_t *idx, double *gbs) {
     sc_io_close(io);
 }
 
+static void run_dual_parity(const char *p1, const char *p2) {
+    sc_io_opts_t opts = { 0, 0, false };
+    sc_io_t *io = NULL;
+    char err[256] = { 0 };
+    printf("[P9-4 Dual-Volume Parallel Parity] %s + %s\n", p1, p2);
+    if (sc_io_open(&io, p1, p2, &opts, err, sizeof(err)) != SC_IO_OK) { CHECK(0, "dual sc_io_open: %s", err); return; }
+    uint32_t lens[NBUF];
+    for (uint32_t i = 0; i < NBUF; ++i) lens[i] = BUF_BYTES;
+    CHECK(sc_io_register_buffers(io, (void *const *)g_buf, lens, NBUF) == SC_IO_OK, "dual register buffers");
+    const uint32_t rounds = 4U, batch = 8U;
+    uint32_t total_ok = 0U;
+    for (uint32_t r = 0U; r < rounds; ++r) {
+        uint64_t tags[8]; int32_t st[8];
+        for (uint32_t j = 0U; j < batch; ++j) {
+            uint32_t shard = j & 1U;
+            uint32_t len = EXP_PROJ;
+            uint64_t off = ((uint64_t)r * 16ULL + j) * 4096ULL;
+            CHECK(sc_io_submit_expert_contig(io, shard, off, len, g_buf[j], j, (uint64_t)(r * batch + j + 1U)) == SC_IO_OK, "dual submit");
+        }
+        CHECK(sc_io_flush(io) == SC_IO_OK, "dual flush");
+        int w = wait_all(io, batch, tags, st);
+        CHECK(w == 0, "dual wait");
+        for (uint32_t j = 0U; j < batch; ++j) {
+            if (st[j] == SC_IO_OK && tags[j] >= 1ULL && tags[j] <= rounds * batch) total_ok++;
+        }
+    }
+    printf("  dual parity ops completed: %u/%u (0 lost tags)\n", total_ok, rounds * batch);
+    CHECK(total_ok == rounds * batch, "dual lost tags or IO errors");
+    sc_io_close(io);
+}
+
 int main(int argc, char **argv) {
     bool only_fallback = false;
+    bool dual_only = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--force-fallback") == 0) only_fallback = true;
+        else if (strcmp(argv[i], "--local") == 0) { g_bench_path = "_scoria_ioring_bench.tmp"; }
+        else if (strcmp(argv[i], "--dual") == 0 && i + 2 < argc) { g_bench_path = argv[++i]; g_dual_path2 = argv[++i]; dual_only = true; }
         else if (strncmp(argv[i], "--qd=", 5) == 0) g_qd = (uint32_t)atoi(argv[i] + 5);
     }
     if (g_qd < 1 || g_qd > NBUF) g_qd = NBUF;
@@ -282,10 +321,16 @@ int main(int argc, char **argv) {
         if (!g_buf[i]) { printf("alloc failed\n"); return 1; }
         memset(g_buf[i], 0, BUF_BYTES);
     }
+    if (dual_only) {
+        run_dual_parity(g_bench_path, g_dual_path2);
+        for (uint32_t i = 0; i < NBUF; ++i) sc_io_free_4k(g_buf[i]);
+        printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     atexit(cleanup);
     double tw = now_s();
-    if (make_file() != 0) { printf("FAIL: cannot create %s (err %lu)\n", BENCH_PATH, GetLastError()); return 1; }
-    printf("created %s (%llu B, deterministic splitmix pattern) in %.2f s\n", BENCH_PATH, (unsigned long long)FILE_BYTES, now_s() - tw);
+    if (make_file() != 0) { printf("FAIL: cannot create %s (err %lu)\n", g_bench_path, GetLastError()); return 1; }
+    printf("created %s (%llu B, deterministic splitmix pattern) in %.2f s\n", g_bench_path, (unsigned long long)FILE_BYTES, now_s() - tw);
 
     sc_gguf_index_t *idx = (sc_gguf_index_t *)calloc(1, sizeof(sc_gguf_index_t));
     idx->ple_table = (sc_ple_table_t){ 192, 0, (FILE_BYTES - 192) / 80U, SC_PLE_DIM, 80, 1, SC_TYPE_Q4_1, true };
@@ -298,7 +343,7 @@ int main(int argc, char **argv) {
     free(idx);
     for (uint32_t i = 0; i < NBUF; ++i) sc_io_free_4k(g_buf[i]);
     cleanup();
-    CHECK(GetFileAttributesA(BENCH_PATH) == INVALID_FILE_ATTRIBUTES, "temp file not deleted");
+    CHECK(GetFileAttributesA(g_bench_path) == INVALID_FILE_ATTRIBUTES, "temp file not deleted");
     if (!only_fallback)
         printf("gate: IoRing %.3f GB/s (target >= 2.5) -> %s | fallback %.3f GB/s\n", g_ring, g_ring >= 2.5 ? "MET" : "BELOW", g_fb);
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
