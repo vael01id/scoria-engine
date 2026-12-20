@@ -45,15 +45,28 @@ static bool write_exact(HANDLE h, const void *src, size_t nbytes) {
     return true;
 }
 
+static void iq4xs_repack_soa_cpu(uint8_t *dst, const uint8_t *src, size_t nbytes) {
+    size_t n_blks = nbytes / 136U;
+    uint8_t *d_qs = dst;
+    uint8_t *d_hd = dst + n_blks * 128U;
+    for (size_t b = 0U; b < n_blks; ++b) {
+        const uint8_t *sb = src + b * 136U;
+        memcpy(d_hd + b * 8U,   sb,      8U);
+        memcpy(d_qs + b * 128U, sb + 8U, 128U);
+    }
+}
+
 static void usage(void) {
     fprintf(stderr,
-        "Usage: scoria_pack -m <shard1.gguf> <shard2.gguf> --even <even.scpack> --odd <odd.scpack>\n"
+        "Usage: scoria_pack -m <shard1.gguf> <shard2.gguf> --even <even.scpack> --odd <odd.scpack> [--soa]\n"
         "  Streams raw routed experts [gate|up|down] contiguously (4KB-aligned, 100%% lossless).\n"
+        "  --soa: pre-repack Class-A IQ4_XS gate/up into 16B-aligned SoA layout (scpack v5).\n"
         "  Never modifies or deletes source GGUF shards.\n");
 }
 
 int main(int argc, char **argv) {
     const char *s1 = NULL, *s2 = NULL, *even_path = NULL, *odd_path = NULL;
+    bool pack_soa = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-m") == 0 && i + 2 < argc) {
             s1 = argv[++i];
@@ -62,6 +75,8 @@ int main(int argc, char **argv) {
             even_path = argv[++i];
         } else if (strcmp(argv[i], "--odd") == 0 && i + 1 < argc) {
             odd_path = argv[++i];
+        } else if (strcmp(argv[i], "--soa") == 0) {
+            pack_soa = true;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage();
             return 0;
@@ -113,10 +128,11 @@ int main(int argc, char **argv) {
         hdr[p] = (sc_scpack_hdr_t *)calloc(1U, sizeof(sc_scpack_hdr_t));
         if (!hdr[p] || !hdr_pad) { fprintf(stderr, "[scoria_pack] OOM\n"); return 5; }
         hdr[p]->magic         = SC_SCPACK_MAGIC;
-        hdr[p]->version       = SC_SCPACK_VERSION;
+        hdr[p]->version       = pack_soa ? SC_SCPACK_VERSION_SOA : SC_SCPACK_VERSION;
         hdr[p]->n_layers      = n_layers;
         hdr[p]->n_experts     = n_experts;
         hdr[p]->stripe_parity = p;
+        if (pack_soa) hdr[p]->reserved[0] = (uint64_t)SC_TYPE_IQ4_XS;
         for (uint32_t il = 0U; il < SC_N_LAYERS; ++il) {
             for (uint32_t eid = 0U; eid < SC_N_EXPERTS; ++eid) {
                 hdr[p]->offset_table[il][eid] = UINT64_MAX;
@@ -210,8 +226,17 @@ int main(int argc, char **argv) {
 
                 size_t total = (size_t)lg->logical_len + lu->logical_len + ld->logical_len;
                 size_t aligned = (total + (size_t)(SC_SECTOR_SIZE - 1ULL)) & ~(size_t)(SC_SECTOR_SIZE - 1ULL);
-                memcpy(exp_buf,                                     proj_buf[0] + (size_t)k * stride_g, lg->logical_len);
-                memcpy(exp_buf + lg->logical_len,                   proj_buf[1] + (size_t)k * stride_u, lu->logical_len);
+                bool do_soa = pack_soa &&
+                              lg->ggml_type == SC_TYPE_IQ4_XS && lu->ggml_type == SC_TYPE_IQ4_XS &&
+                              ld->ggml_type == SC_TYPE_Q4_K &&
+                              (lg->logical_len % 136U) == 0U && (lu->logical_len % 136U) == 0U;
+                if (do_soa) {
+                    iq4xs_repack_soa_cpu(exp_buf,                   proj_buf[0] + (size_t)k * stride_g, lg->logical_len);
+                    iq4xs_repack_soa_cpu(exp_buf + lg->logical_len, proj_buf[1] + (size_t)k * stride_u, lu->logical_len);
+                } else {
+                    memcpy(exp_buf,                                 proj_buf[0] + (size_t)k * stride_g, lg->logical_len);
+                    memcpy(exp_buf + lg->logical_len,               proj_buf[1] + (size_t)k * stride_u, lu->logical_len);
+                }
                 memcpy(exp_buf + lg->logical_len + lu->logical_len, proj_buf[2] + (size_t)k * stride_d, ld->logical_len);
                 if (aligned > total) memset(exp_buf + total, 0, aligned - total);
 

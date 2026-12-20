@@ -619,6 +619,7 @@ typedef struct {
     bool           is_lookahead;
     bool           is_l2;
     bool           skip_gate_pen;
+    bool           from_soa;
     sc_slice_loc_t loc[SC_EXP_N_PROJS];
     uint32_t       data_off[SC_EXP_N_PROJS];
 } sc_markov_pf_t;
@@ -708,6 +709,7 @@ struct sc_engine {
 
     /* LL9 optional dual-NVMe contiguous 1-SQE expert striping (shards 2=even C:, 3=odd D:) */
     bool               has_expert_stripe;
+    bool               stripe_is_soa; /* P9-5: true when .scpack v5 pre-repacked IQ4_XS 16B-SoA */
     uint32_t           stripe_shard_base;
     uint64_t           stripe_off[2][SC_N_LAYERS][SC_N_EXPERTS];
 
@@ -1748,6 +1750,7 @@ static void collect_prev_moe_ts(sc_engine_t *eng, bool has_main_ts, uint32_t n_p
 }
 
 static bool is_iq4xs_class_a(const sc_engine_t *eng, uint32_t il, uint32_t eid, bool is_q2k);
+static bool eng_expert_is_soa_stripe(const sc_engine_t *eng, uint32_t il, uint32_t eid, bool is_q2k);
 
 static void finish_open_promo_gpu(sc_engine_t *eng) {
     memset(eng->open_promo_slots, 0, sizeof(eng->open_promo_slots));
@@ -2793,6 +2796,7 @@ typedef struct {
     bool            stage_src_from_t1b;
     bool            gpu_written_staging;
     bool            t1bt2_done;
+    bool            from_soa;
 } sc_pending_promo_t;
 
 static bool copy_buf_on_compute(
@@ -2902,8 +2906,9 @@ static void execute_promotions(
                     }
                 }
             } else if (xf->kind == SC_XFER_LOAD_NVME) {
-                bool do_rp = is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
-                                              eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
+                bool is_soa_src = pr->from_soa;
+                bool do_rp = !is_soa_src && is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
+                                                             eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
                 if (xf->dst.tier == SC_TIER_2) {
                     if (xf->dst.host_ptr) {
                         uint8_t *dst_p = (uint8_t *)xf->dst.host_ptr;
@@ -2916,7 +2921,7 @@ static void execute_promotions(
                             }
                             dst_p += pr->loc[p].logical_len;
                         }
-                        if (do_rp) eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
+                        if (do_rp || is_soa_src) eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
                     }
                 } else {
                     const sc_vk_slab_t *ds = cache_slab_for(eng, xf->dst.tier, xf->dst.pool, xf->dst.slab_id);
@@ -2956,6 +2961,12 @@ static void execute_promotions(
                                 dst_cur += pr->loc[p].logical_len;
                             }
                             vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
+                            if (is_soa_src) {
+                                eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
+                                if (eng->gpu_exp_bda_ptr) {
+                                    eng->gpu_exp_bda_ptr[pr->cache_layer * SC_N_EXPERTS + pr->eid] |= 2ULL;
+                                }
+                            }
                         }
                         gpu_copies++;
                     }
@@ -3324,7 +3335,8 @@ static uint32_t submit_next_layer_prefetches(
         if (use_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) {
             if (!has_lookahead || cand_w[i] >= eng->cfg.hobbit_full_thresh * 0.70f) use_q2k = false;
         }
-        pf->is_q2k = use_q2k;
+        pf->is_q2k   = use_q2k;
+        pf->from_soa = eng_expert_is_soa_stripe(eng, next_il, pe, use_q2k);
         uint32_t orig_len = pf->loc[0].logical_len + pf->loc[1].logical_len + pf->loc[2].logical_len;
         if (eng_submit_expert_io(eng, next_il, pe, pf->loc, pf->data_off, s, pf->io_tag, use_q2k) == SC_IO_OK) {
             if (use_q2k) {
@@ -3385,7 +3397,8 @@ static uint32_t submit_next_layer_prefetches(
                                (eng->hobbit_off[pe & 1U][l2_il][pe] != UINT64_MAX);
                 bool force_b = use_q2k && eng->pool_b_q3s && (sc_cache_pool_for_layer(l2_cl) == SC_POOL_B);
                 if (use_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) use_q2k = false;
-                pf->is_q2k = use_q2k;
+                pf->is_q2k   = use_q2k;
+                pf->from_soa = eng_expert_is_soa_stripe(eng, l2_il, pe, use_q2k);
                 if (eng_submit_expert_io(eng, l2_il, pe, pf->loc, pf->data_off, s, pf->io_tag, use_q2k) == SC_IO_OK) {
                     eng->pf_count++;
                     eng->markov_l2_submitted++;
@@ -4892,6 +4905,13 @@ static bool is_iq4xs_class_a(const sc_engine_t *eng, uint32_t il, uint32_t eid, 
            (lg->logical_len % 136U) == 0U && (lu->logical_len % 136U) == 0U;
 }
 
+static bool eng_expert_is_soa_stripe(const sc_engine_t *eng, uint32_t il, uint32_t eid, bool is_q2k) {
+    if (is_q2k || !eng || !eng->stripe_is_soa || !eng->has_expert_stripe) return false;
+    if (il >= SC_N_LAYERS || eid >= SC_N_EXPERTS) return false;
+    if (eng->stripe_off[eid & 1U][il][eid] == UINT64_MAX) return false;
+    return is_iq4xs_class_a(eng, il, eid, false);
+}
+
 static void cmd_qsa_qkv_proj(
     const sc_engine_t    *eng,
     VkCommandBuffer       cmd,
@@ -5465,7 +5485,8 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
                 const sc_vk_slab_t *ds = cache_slab_for(eng, SC_TIER_1A, it->dst.pool, it->dst.slab_id);
                 if (ds) {
                     if (cmd == VK_NULL_HANDLE) cmd = comp_begin(eng);
-                    bool do_rp = is_iq4xs_class_a(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
+                    bool is_soa_src = eng_expert_is_soa_stripe(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
+                    bool do_rp = !is_soa_src && is_iq4xs_class_a(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
                     if (do_rp) {
                         if (!did_h2g) { cmd_barrier_host_to_gpu(cmd); did_h2g = true; }
                         uint32_t l0 = it->loc[SC_EXP_GATE].logical_len;
@@ -5499,6 +5520,10 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
                             total_bytes       += it->loc[pr].logical_len;
                         }
                         vkCmdCopyBuffer(cmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
+                        if (is_soa_src) {
+                            eng->in_cache_soa[it->cl][it->eid] = 1U;
+                            if (eng->gpu_exp_bda_ptr) eng->gpu_exp_bda_ptr[it->cl * SC_N_EXPERTS + it->eid] |= 2ULL;
+                        }
                     }
                 }
             }
@@ -5523,7 +5548,8 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
             } else if (it->dst.tier != SC_TIER_1A && it->dst.host_ptr != NULL) {
                 uint8_t       *dst_p = (uint8_t *)it->dst.host_ptr;
                 const uint8_t *src_p = staging_slot_ptr(eng, s);
-                bool do_rp = is_iq4xs_class_a(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
+                bool is_soa_src = eng_expert_is_soa_stripe(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
+                bool do_rp = !is_soa_src && is_iq4xs_class_a(eng, it->il, it->eid, eng->in_cache_q2k[it->cl][it->eid] != 0U);
                 for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
                     if (do_rp && pr < 2U) {
                         iq4xs_repack_soa_cpu(dst_p, src_p + it->data_off[pr], it->loc[pr].logical_len);
@@ -5533,7 +5559,7 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
                     dst_p       += it->loc[pr].logical_len;
                     total_bytes += it->loc[pr].logical_len;
                 }
-                if (do_rp) {
+                if (do_rp || is_soa_src) {
                     eng->in_cache_soa[it->cl][it->eid] = 1U;
                     if (it->dst.tier == SC_TIER_1B && eng->gpu_exp_bda_ptr) {
                         eng->gpu_exp_bda_ptr[it->cl * SC_N_EXPERTS + it->eid] |= 2ULL;
@@ -5582,7 +5608,20 @@ static bool load_scpack_stripes(
                        shdr->n_layers >= eng->n_trunk && shdr->n_experts == eng->hp.n_experts);
         if (ver_ok) {
             if (!is_shadow) {
-                ver_ok = (shdr->version == want_version);
+                if (want_version == SC_SCPACK_VERSION &&
+                    (shdr->version == SC_SCPACK_VERSION || shdr->version == SC_SCPACK_VERSION_SOA)) {
+                    if (shdr->version == SC_SCPACK_VERSION_SOA &&
+                        shdr->reserved[0] != 0ULL && shdr->reserved[0] != (uint64_t)SC_TYPE_IQ4_XS) {
+                        ver_ok = false;
+                    } else if (p == 0U) {
+                        detected_ver = shdr->version;
+                        if (shdr->version == SC_SCPACK_VERSION_SOA) eng->stripe_is_soa = true;
+                    } else {
+                        ver_ok = (detected_ver == shdr->version);
+                    }
+                } else {
+                    ver_ok = (shdr->version == want_version);
+                }
             } else if (shdr->version == SC_SCPACK_VERSION_Q2K &&
                        shdr->reserved[0] == (uint64_t)SC_TYPE_Q2_K) {
                 if (p == 0U) detected_ver = SC_SCPACK_VERSION_Q2K;
@@ -6106,7 +6145,8 @@ int sc_engine_create(
         return -12;
     }
     if (eng->has_expert_stripe) {
-        fprintf(stderr, "[scoria] dual-NVMe expert striping ON (1-SQE contiguous even/odd)\n");
+        fprintf(stderr, "[scoria] dual-NVMe expert striping ON (1-SQE contiguous even/odd%s)\n",
+                eng->stripe_is_soa ? ", 16B-SoA v5" : "");
     }
     if (eng->has_hobbit) {
         const char *mode_s = eng->has_q3s ? "Q3_S" : (eng->has_kbvq ? "KBVQ-MoE" : "HOBBIT Q2_K");
@@ -6305,6 +6345,7 @@ typedef struct {
     bool            is_miss_io;   /* IoRing in-flight */
     bool            io_done;
     bool            is_q2k;       /* P4-5b HOBBIT 2-bit Q2_K */
+    bool            from_soa;     /* P9-5: staging payload is already IQ4_XS 16B-SoA */
     uint32_t        st_slot;
     uint64_t        io_tag;
     sc_cache_slot_t cslot;
@@ -6420,6 +6461,7 @@ static void cmd_dispatch_expert_batch(
             g_b = sb + a->data_off[SC_EXP_GATE];
             u_b = sb + a->data_off[SC_EXP_UP];
             d_b = sb + a->data_off[SC_EXP_DOWN];
+            if (exp_class == 0U && !a->is_q2k && a->from_soa) g_b |= 1ULL;
         }
         VkDeviceAddress eb = eng->bda_moe_exp + (uint64_t)u * exp_slot_stride;
         sc_moe_desc_t *ed = &descs[i];
@@ -6812,13 +6854,14 @@ static bool record_promotions_inline(
                     double t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
                     uint32_t seg_lens[SC_EXP_N_PROJS];
                     for (uint32_t p = 0; p < SC_EXP_N_PROJS; ++p) seg_lens[p] = pr->loc[p].logical_len;
-                    bool do_rp = is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
-                                                  eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
+                    bool is_soa_src = pr->from_soa;
+                    bool do_rp = !is_soa_src && is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
+                                                                 eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
                     promo_pool_wait_dst(&eng->promo_pool, xf->dst.host_ptr);
                     promo_pool_enqueue_async(&eng->promo_pool, xf->dst.host_ptr,
                                              staging_slot_ptr(eng, pr->st_slot),
                                              SC_EXP_N_PROJS, pr->data_off, seg_lens, pr->st_slot, do_rp);
-                    if (do_rp) eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
+                    if (do_rp || is_soa_src) eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
                     if (eng->cfg.enable_profile) eng->prof_promo_st_ms += now_ms(eng) - t0;
                 }
             }
@@ -6956,8 +6999,10 @@ static bool record_promotions_inline(
                             alias = true; break;
                         }
                     }
-                    bool do_rp = !use_async_q1 && is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
-                                                                   eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
+                    bool is_soa_src = pr->from_soa;
+                    bool do_rp = !use_async_q1 && !is_soa_src &&
+                                 is_iq4xs_class_a(eng, pr->cache_layer, pr->eid,
+                                                  eng->in_cache_q2k[pr->cache_layer][pr->eid] != 0U);
                     if (gpu_copies == 0U && !use_async_q1) {
                         if (do_rp) sc_vk_cmd_barrier_compute(bcmd);
                         else       sc_vk_cmd_barrier_compute_to_transfer(bcmd);
@@ -7000,6 +7045,12 @@ static bool record_promotions_inline(
                             dst_cur += pr->loc[p].logical_len;
                         }
                         vkCmdCopyBuffer(bcmd, eng->staging_slab.buffer, ds->buffer, SC_EXP_N_PROJS, regs);
+                        if (is_soa_src) {
+                            eng->in_cache_soa[pr->cache_layer][pr->eid] = 1U;
+                            if (eng->gpu_exp_bda_ptr) {
+                                eng->gpu_exp_bda_ptr[pr->cache_layer * SC_N_EXPERTS + pr->eid] |= 2ULL;
+                            }
+                        }
                     }
                     if (xf->dst.tier == SC_TIER_1B && xf->dst.host_ptr) {
                         if (use_async_q1) {
@@ -7134,6 +7185,7 @@ static void append_miss_promo(
         pr->st_slot             = a->st_slot;
         pr->src_is_padded       = true;
         pr->gpu_written_staging = is_mtp_q4k;
+        pr->from_soa            = a->from_soa;
         pr->cache_layer         = cl;
         pr->eid                 = a->eid;
         memcpy(pr->loc, a->loc, sizeof(pr->loc));
@@ -7969,6 +8021,7 @@ static int run_gpu_layer(
                 a->st_slot    = pf->st_slot;
                 a->io_tag     = pf->io_tag;
                 a->is_q2k     = pf->is_q2k;
+                a->from_soa   = pf->from_soa;
                 memcpy(a->loc, pf->loc, sizeof(a->loc));
                 memcpy(a->data_off, pf->data_off, sizeof(a->data_off));
                 pf->active    = false; /* ownership transferred */
@@ -8037,7 +8090,8 @@ static int run_gpu_layer(
             }
             if (max_rw >= eng->cfg.hobbit_full_thresh) use_q2k = false;
         }
-        a->is_q2k = use_q2k;
+        a->is_q2k   = use_q2k;
+        a->from_soa = eng_expert_is_soa_stripe(eng, il, a->eid, use_q2k);
         uint32_t orig_len = a->loc[0].logical_len + a->loc[1].logical_len + a->loc[2].logical_len;
         if (eng_submit_expert_io(eng, il, a->eid, a->loc, a->data_off, s, a->io_tag, use_q2k) != SC_IO_OK) {
             return -11;
@@ -8904,6 +8958,7 @@ typedef struct {
     bool            is_hit_t2;
     bool            is_miss;
     bool            is_q2k;
+    bool            from_soa;
 } sc_pf_exp_t;
 
 static int cmp_pf_exp_eid_asc(const void *pa, const void *pb) {
@@ -9892,6 +9947,7 @@ static int forward_prefill_chunk_gpu(
         uint64_t _tag = ++eng->io_tag_seq; \
         slot_tag[_s]  = _tag; \
         slot_done[_s] = false; \
+        _e->from_soa  = eng_expert_is_soa_stripe(eng, il, _e->eid, _e->is_q2k); \
         if (eng_submit_expert_io(eng, il, _e->eid, _e->loc, _e->data_off, _s, _tag, _e->is_q2k) != SC_IO_OK) { rc = -11; break; } \
     } \
     if (rc == 0 && _cnt > 0U && sc_io_flush(eng->io) != SC_IO_OK) rc = -12; \
@@ -10117,8 +10173,10 @@ static int forward_prefill_chunk_gpu(
                     const sc_pf_exp_t *e = &exps[eid_to_u[miss_eids[bank_start[cur_b] + k]]];
                     if ((e->is_q2k ? 1 : 0) != q2p) continue;
                     VkDeviceAddress sb = staging_slot_bda(eng, base + k);
+                    VkDeviceAddress g_b = sb + e->data_off[SC_EXP_GATE];
+                    if (exp_class == 0U && !e->is_q2k && e->from_soa) g_b |= 1ULL;
                     build_pf_exp_descs_split(eng, e,
-                                             sb + e->data_off[SC_EXP_GATE],
+                                             g_b,
                                              sb + e->data_off[SC_EXP_UP],
                                              sb + e->data_off[SC_EXP_DOWN],
                                              descs_base, &desc_used, gdescs_base, &gdesc_used);
@@ -10154,6 +10212,7 @@ static int forward_prefill_chunk_gpu(
                     sync_gpu_exp_bda_plan(eng, &pr->plan, cl, e->eid, e->is_q2k);
                     pr->st_slot       = base + k;
                     pr->src_is_padded = true;
+                    pr->from_soa      = e->from_soa;
                     pr->cache_layer   = cl;
                     pr->eid           = e->eid;
                     memcpy(pr->loc, e->loc, sizeof(pr->loc));
