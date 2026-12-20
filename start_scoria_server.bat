@@ -3,7 +3,7 @@ setlocal
 
 if not defined HOST set "HOST=0.0.0.0"
 if not defined PORT set "PORT=8080"
-if not defined CTX set "CTX=131072"
+if not defined CTX set "CTX=65536"
 if not defined PREFIX_SLOTS set "PREFIX_SLOTS=2"
 if not defined MAX_CACHE_MIB set "MAX_CACHE_MIB=7600"
 if not defined MAX_TOK set "MAX_TOK=32768"
