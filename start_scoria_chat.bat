@@ -1,7 +1,7 @@
 @echo off
 setlocal
 
-if not defined CTX set "CTX=32768"
+if not defined CTX set "CTX=131072"
 if not defined MAX_CACHE_MIB set "MAX_CACHE_MIB=7600"
 if not defined MAX_TOK set "MAX_TOK=32768"
 if not defined THINK_BUDGET set "THINK_BUDGET=2048"
