@@ -454,3 +454,29 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dflash2_loader.c"
         target_link_libraries(test_dflash2_pack PRIVATE m)
     endif()
 endif()
+
+# DFlash2 DF-2: Vulkan DFlash2 forward engine & Host CandidateSelector parity test
+if(DEFINED SCORIA_VK_LIB
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dflash2_vk.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dflash2_gpu.c")
+    add_executable(test_dflash2_gpu
+        src/quant_cpu.c
+        src/dflash2_loader.c
+        src/vk_core.c
+        src/dflash2_vk.c
+        tests/test_dflash2_gpu.c
+    )
+    target_include_directories(test_dflash2_gpu PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${SCORIA_VK_INCLUDE}"
+    )
+    target_link_libraries(test_dflash2_gpu PRIVATE "${SCORIA_VK_LIB}")
+    if(WIN32)
+        target_link_libraries(test_dflash2_gpu PRIVATE kernel32)
+    else()
+        target_link_libraries(test_dflash2_gpu PRIVATE m)
+    endif()
+    if(TARGET scoria_shaders)
+        add_dependencies(test_dflash2_gpu scoria_shaders)
+    endif()
+endif()

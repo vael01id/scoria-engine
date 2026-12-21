@@ -888,6 +888,7 @@ struct sc_engine {
     uint64_t           off_res_hc;
     VkDeviceAddress    bda_res_hc;
     VkDeviceAddress    bda_b0, bda_b1, bda_b2, bda_b3, bda_b4, bda_b5;
+    uint64_t           off_cur;
     VkDeviceAddress    bda_cur, bda_out, bda_cur_q8, bda_tmp_q8, bda_inject;
     VkDeviceAddress    bda_ple_emb;
     VkDeviceAddress    bda_qsa_scores, bda_qsa_sel_cells, bda_qsa_sel_cnts;
@@ -930,6 +931,12 @@ struct sc_engine {
     VkDeviceAddress    bda_moe_ind_desc_shexp; /* P6-3: DEVICE_LOCAL ExpDesc[1] for fused shexp Stage 1 */
     uint64_t           off_moe_ind_cmd;        /* P6-3: scratch_slab offset for 6 x VkDispatchIndirectCommand */
     VkDeviceAddress    bda_moe_ind_cmd;
+    /* DFlash2 DF-2: trunk hidden-state tap buffer ([5, SC_SPEC_MAX_VERIFY_M, D] F32) */
+    uint64_t           off_df2_taps;
+    VkDeviceAddress    bda_df2_taps;
+    uint32_t           df2_tap_layers[5];
+    uint32_t           df2_n_taps;
+    bool               df2_taps_enabled;
 
     /* Fixed sub-allocations in bar_slab (heap[2], CPU->GPU) */
     uint64_t           bar_res_off;
@@ -4327,6 +4334,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     uint64_t pf_moe_sz       = (uint64_t)SC_PREFILL_MAX_P * pf_topk * D * 4ULL;
     uint64_t pf_inj_tmp_sz   = (uint64_t)SC_PF_SUB * hc * 4ULL;
     if (pf_inj_tmp_sz < 4096ULL) pf_inj_tmp_sz = 4096ULL;
+    uint64_t df2_taps_sz = 5ULL * (uint64_t)SC_SPEC_MAX_VERIFY_M * (uint64_t)D * 4ULL;
     uint64_t scratch_need =
         max_act + pf_b0_sz + pf_b1_sz + pf_b2_sz + pf_b3_sz + pf_b4_sz + max_act +
         2ULL * pf_cur_sz + pf_q8_sz + pf_tq8_sz + pf_inj_tmp_sz + max_act + scores_sz + sel_sz + 256ULL +
@@ -4338,6 +4346,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         (uint64_t)(SC_SPEC_MAX_VERIFY_M + 2U) * hc_dim * 4ULL + (uint64_t)hc * 2ULL * D * 4ULL +
         (uint64_t)SC_SPEC_MAX_VERIFY_M * 256ULL * (6ULL + 2ULL * SC_GPU_TOPK_MAX + 2ULL) * 4ULL +
         2ULL * (uint64_t)SC_MAX_ACTIVE_EXPS * sizeof(sc_moe_desc_t) + 128ULL + 256ULL +
+        df2_taps_sz + 64ULL +
         1572864ULL + 16384ULL + 1024ULL * 1024ULL;
     uint64_t scratch_sz = (scratch_need + 4095ULL) & ~4095ULL;
     if (!sc_vk_slab_alloc(&eng->vk, scratch_sz, SC_VK_MEM_DEVICE_LOCAL, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &eng->scratch_slab)) {
@@ -4351,7 +4360,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_b3_sz,  64, NULL, &eng->bda_b3, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_b4_sz,  64, NULL, &eng->bda_b4, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, max_act,   64, NULL, &eng->bda_b5, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, pf_cur_sz, 64, NULL, &eng->bda_cur, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_cur_sz, 64, &eng->off_cur, &eng->bda_cur, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_cur_sz, 64, NULL, &eng->bda_out, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_q8_sz,  64, NULL, &eng->bda_cur_q8, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_tq8_sz, 64, NULL, &eng->bda_tmp_q8, NULL);
@@ -4386,6 +4395,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->scratch_slab, (uint64_t)SC_MAX_ACTIVE_EXPS * sizeof(sc_moe_desc_t), 64, NULL, &eng->bda_moe_ind_desc_q2k, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, 128ULL, 64, NULL, &eng->bda_moe_ind_desc_shexp, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, 256ULL, 64, &eng->off_moe_ind_cmd, &eng->bda_moe_ind_cmd, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, df2_taps_sz, 64, &eng->off_df2_taps, &eng->bda_df2_taps, NULL);
     if (!sc_vk_slab_suballoc(&eng->scratch_slab, 1572864ULL + 16384ULL, 64, NULL, &eng->bda_qsa_split, NULL)) {
         set_err(err_buf, err_cap, "scratch_slab suballoc overflow");
         return -4;
@@ -7404,6 +7414,21 @@ static int run_gpu_layer(
         sc_vk_cmd_barrier_compute(cmd);
         cmd_ts_mark(eng, cmd, 4U);
     }
+    if (eng->df2_taps_enabled && M <= SC_SPEC_MAX_VERIFY_M) {
+        for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
+            if (eng->df2_tap_layers[ti] == il) {
+                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                VkBufferCopy c_tap = {
+                    eng->off_cur,
+                    eng->off_df2_taps + (uint64_t)ti * SC_SPEC_MAX_VERIFY_M * D * 4ULL,
+                    (uint64_t)M * D * 4ULL
+                };
+                vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_tap);
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                break;
+            }
+        }
+    }
 
     if (is_recr) {
         const sc_gpu_recr_t *rs = &eng->recr[eng->recr_slot[il]];
@@ -9491,6 +9516,23 @@ static int forward_prefill_chunk_gpu(
             cmd_hc_mix(eng, cmd, res_sub, L->hc_attn_norm, &L->hc_attn_down_inj, NULL, &L->hc_attn_up,
                        eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, sm);
             sc_vk_cmd_barrier_compute(cmd);
+            if (eng->df2_taps_enabled && sub < SC_SPEC_MAX_VERIFY_M) {
+                uint32_t cap_m = SC_SPEC_MAX_VERIFY_M - sub;
+                uint32_t cpy_m = (sm < cap_m) ? sm : cap_m;
+                for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
+                    if (eng->df2_tap_layers[ti] == il) {
+                        sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                        VkBufferCopy c_tap = {
+                            eng->off_cur,
+                            eng->off_df2_taps + ((uint64_t)ti * SC_SPEC_MAX_VERIFY_M + sub) * D * 4ULL,
+                            (uint64_t)cpy_m * D * 4ULL
+                        };
+                        vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_tap);
+                        sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                        break;
+                    }
+                }
+            }
 
             if (is_recr) {
                 const sc_gpu_recr_t *rs = &eng->recr[eng->recr_slot[il]];
@@ -11863,4 +11905,27 @@ int sc_engine_get_reap_calib(const sc_engine_t *eng, sc_reap_calib_file_t *out) 
     if (!eng || !eng->reap || !out) return -1;
     *out = eng->reap->file;
     return 0;
+}
+
+int sc_engine_df2_enable_taps(sc_engine_t *eng, const int32_t *target_layer_ids, uint32_t n_taps) {
+    if (!eng || !target_layer_ids || n_taps == 0U || n_taps > 5U) return -1;
+    if (eng->bda_df2_taps == 0ULL) return -2;
+    for (uint32_t i = 0U; i < n_taps; ++i) {
+        int32_t tid = target_layer_ids[i];
+        /* SGLang qwen4_exp.py captures attn_hyper_connection.mix at entry of (target_layer_id + 1). */
+        if (tid < 0 || (uint32_t)(tid + 1) >= eng->hp.n_layers) return -3;
+        eng->df2_tap_layers[i] = (uint32_t)(tid + 1);
+    }
+    eng->df2_n_taps       = n_taps;
+    eng->df2_taps_enabled = true;
+    return 0;
+}
+
+uint64_t sc_engine_df2_tap_bda(const sc_engine_t *eng) {
+    return (eng && eng->df2_taps_enabled) ? (uint64_t)eng->bda_df2_taps : 0ULL;
+}
+
+uint32_t sc_engine_df2_tap_stride_toks(const sc_engine_t *eng) {
+    (void)eng;
+    return SC_SPEC_MAX_VERIFY_M;
 }

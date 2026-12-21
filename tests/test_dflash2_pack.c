@@ -219,6 +219,10 @@ static int verify_pack(
             CHECK(min_row_cos > min_gemm_cos,
                   "%s (%s) row min cosine %.6f <= %.6f",
                   t->name, pack_path, min_row_cos, min_gemm_cos);
+        } else if (t->ggml_type == SC_TYPE_Q8_0 && t->placement == SC_DF2_PLACE_GPU) {
+            CHECK(min_row_cos > 0.9999,
+                  "%s promoted Q8_0 row min cosine %.6f <= 0.9999",
+                  t->name, min_row_cos);
         } else if (t->ggml_type == SC_TYPE_F16 && t->placement == SC_DF2_PLACE_GPU) {
             CHECK(min_row_cos > 0.99999,
                   "%s F16 row min cosine %.7f <= 0.99999", t->name, min_row_cos);

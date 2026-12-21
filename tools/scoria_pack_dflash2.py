@@ -42,10 +42,14 @@ Reference SGLang    : sgl-project/sglang commit c19e9c7d19a873498c4fee1d789596c1
 
 2. Verified Tensor Placement & Quantization Split (DF-1 .scdf2 v1)
 --------------------------------------------------------------------------------
-  GPU Q4_K (default) or Q8_0 (reference) — 36 tensors (267,493,376 params):
+  GPU Q4_K (default: hybrid fc + layers.0 promoted to Q8_0, layers.1..4 Q4_K)
+  or pure Q8_0 (reference) — 36 tensors (267,493,376 params):
     fc.weight                                   [2048, 10240]
     layers.{0..4}.self_attn.{q,k,v,o}_proj.weight
     layers.{0..4}.mlp.{gate,up,down}_proj.weight
+  Note (DF-2): Promoting fc.weight + layers.0.* to Q8_0 adds +32.5 MiB
+  (159.2 -> 191.7 MiB GPU slab, within 150-210 MiB target) and lifts Q4_K
+  end-to-end cosine vs BF16 from 0.9316 to 0.9983.
   GPU F32 (lossless BF16->F32) — 32 tensors (107,648 params, ~420 KiB):
     hidden_norm.weight, norm.weight
     layers.{0..4}.{input_layernorm,post_attention_layernorm}.weight
@@ -278,7 +282,12 @@ def quantize_q4_k_rows(x: np.ndarray, chunk_superblocks: int = 32768) -> bytes:
     return out.tobytes()
 
 
-def classify_tensor(name: str, main_gemm_type: int, selector_type: int) -> tuple[int, int]:
+def classify_tensor(
+    name: str,
+    main_gemm_type: int,
+    selector_type: int,
+    hybrid_fc_l0_q8: bool = True,
+) -> tuple[int, int]:
     """Return (ggml_type, placement) for each of the 81 DFlash2 tensors."""
     if name in (
         "candidate_selector.predecessor_codebook",
@@ -303,6 +312,12 @@ def classify_tensor(name: str, main_gemm_type: int, selector_type: int) -> tuple
         or ".self_attn." in name and name.endswith("_proj.weight")
         or ".mlp." in name and name.endswith("_proj.weight")
     ):
+        if (
+            hybrid_fc_l0_q8
+            and main_gemm_type == SC_TYPE_Q4_K
+            and (name == "fc.weight" or name.startswith("layers.0."))
+        ):
+            return SC_TYPE_Q8_0, SC_DF2_PLACE_GPU
         return main_gemm_type, SC_DF2_PLACE_GPU
 
     raise ValueError(f"Unclassified tensor: {name}")
@@ -348,7 +363,13 @@ def inspect_checkpoint(model_dir: str) -> int:
     return 0
 
 
-def pack_scdf2(model_dir: str, out_path: str, gemm_mode: str, selector_mode: str) -> int:
+def pack_scdf2(
+    model_dir: str,
+    out_path: str,
+    gemm_mode: str,
+    selector_mode: str,
+    hybrid_fc_l0_q8: bool = True,
+) -> int:
     t0 = time.perf_counter()
     cfg_path = os.path.join(model_dir, "config.json")
     st_path = os.path.join(model_dir, "model.safetensors")
@@ -374,7 +395,7 @@ def pack_scdf2(model_dir: str, out_path: str, gemm_mode: str, selector_mode: str
             info = st_hdr[k]
             assert info["dtype"] == "BF16", f"{k} expected BF16 got {info['dtype']}"
             py_shape = tuple(int(d) for d in info["shape"])
-            gtype, placement = classify_tensor(k, main_gemm_type, selector_type)
+            gtype, placement = classify_tensor(k, main_gemm_type, selector_type, hybrid_fc_l0_q8)
             s, e = info["data_offsets"]
             sf.seek(data_base + s)
             raw = sf.read(e - s)
@@ -517,7 +538,7 @@ def pack_scdf2(model_dir: str, out_path: str, gemm_mode: str, selector_mode: str
     dt = time.perf_counter() - t0
     print(
         f"[scoria_pack_dflash2] wrote {out_path} in {dt:.2f}s | "
-        f"gemm={gemm_mode} sel={selector_mode} | tensors={n_tensors} "
+        f"gemm={gemm_mode}{'+fcL0_q8' if (gemm_mode == 'q4k' and hybrid_fc_l0_q8) else ''} sel={selector_mode} | tensors={n_tensors} "
         f"(gpu={len(gpu_entries)} {gpu_data_bytes / (1024*1024):.2f} MiB, "
         f"host={len(host_entries)} {host_data_bytes / (1024*1024):.2f} MiB) | "
         f"total={total_file_bytes / (1024*1024):.2f} MiB | fnv64=0x{payload_fnv64:016X}"
@@ -531,6 +552,7 @@ def main() -> int:
     ap.add_argument("--out", default="", help="Output .scdf2 file path")
     ap.add_argument("--gemm-dtype", choices=["q4k", "q8_0"], default="q4k", help="Main 2D GEMM quant type (default: q4k)")
     ap.add_argument("--selector-dtype", choices=["q8_0", "f16"], default="q8_0", help="Host CandidateSelector codebook dtype (default: q8_0)")
+    ap.add_argument("--no-hybrid-fc-l0-q8", action="store_true", help="Disable promoting fc.weight and layers.0.* to Q8_0 in q4k packs")
     ap.add_argument("--inspect-only", action="store_true", help="Validate config.json and model.safetensors schema")
     args = ap.parse_args()
 
@@ -541,7 +563,13 @@ def main() -> int:
     if not out_path:
         tag = "q4k" if args.gemm_dtype == "q4k" else "q8"
         out_path = os.path.join(os.path.dirname(os.path.normpath(args.model_dir)), f"dflash2_{tag}.scdf2")
-    return pack_scdf2(args.model_dir, out_path, args.gemm_dtype, args.selector_dtype)
+    return pack_scdf2(
+        args.model_dir,
+        out_path,
+        args.gemm_dtype,
+        args.selector_dtype,
+        hybrid_fc_l0_q8=(not args.no_hybrid_fc_l0_q8),
+    )
 
 
 if __name__ == "__main__":

@@ -118,6 +118,11 @@ int  sc_engine_create(
 void sc_engine_destroy(sc_engine_t *eng);
 void sc_engine_reset_state(sc_engine_t *eng);
 
+/* DFlash2 DF-2: Trunk hidden-state taps ([n_taps, SC_SPEC_MAX_VERIFY_M, hidden_size] F32). */
+int      sc_engine_df2_enable_taps(sc_engine_t *eng, const int32_t *target_layer_ids, uint32_t n_taps);
+uint64_t sc_engine_df2_tap_bda(const sc_engine_t *eng);
+uint32_t sc_engine_df2_tap_stride_toks(const sc_engine_t *eng);
+
 const sc_hparams_t *sc_engine_hparams(const sc_engine_t *eng);
 uint32_t            sc_engine_pos(const sc_engine_t *eng);
 uint32_t            sc_engine_mtp_pos(const sc_engine_t *eng);
