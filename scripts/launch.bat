@@ -88,8 +88,19 @@ if "%SHADOW_PACK%"=="none" (
     )
 )
 
+set "DFLASH2_PACK=none"
+if not "%SCORIA_USE_DFLASH2%"=="0" (
+    if exist "%MODEL_DIR%\dflash2_q4k.scdf2" (
+        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_q4k.scdf2" --dflash2-conf-thresh 0.25"
+        set "DFLASH2_PACK=Q4_K"
+    ) else if exist "%MODEL_DIR%\dflash2_q8.scdf2" (
+        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_q8.scdf2" --dflash2-conf-thresh 0.25"
+        set "DFLASH2_PACK=Q8_0"
+    )
+)
+
 echo [Scoria] %SCORIA_BANNER%
-echo [Scoria] Model: "%SHARD1%" (%PREFIX%, stripe=%STRIPE_PACK%, shadow=%SHADOW_PACK%, cache="%CACHE_DIR%")
+echo [Scoria] Model: "%SHARD1%" (%PREFIX%, stripe=%STRIPE_PACK%, shadow=%SHADOW_PACK%, dflash2=%DFLASH2_PACK%, cache="%CACHE_DIR%")
 .\build\scoria.exe -m "%SHARD1%" "%SHARD2%" %SCORIA_ARGS% %EXTRA_PACK_ARGS% %*
 exit /b %ERRORLEVEL%
 
