@@ -438,3 +438,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reap_calib.c")
         add_dependencies(test_reap_calib scoria_reap_prune)
     endif()
 endif()
+
+# DFlash2 DF-1: Zero-mmap .scdf2 loader & pack parity tests
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dflash2_loader.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dflash2_pack.c")
+    add_executable(test_dflash2_pack
+        src/quant_cpu.c
+        src/dflash2_loader.c
+        tests/test_dflash2_pack.c
+    )
+    target_include_directories(test_dflash2_pack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(WIN32)
+        target_link_libraries(test_dflash2_pack PRIVATE kernel32)
+    else()
+        target_link_libraries(test_dflash2_pack PRIVATE m)
+    endif()
+endif()
