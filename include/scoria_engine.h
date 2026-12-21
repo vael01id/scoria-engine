@@ -36,7 +36,7 @@ typedef struct {
     double      max_cache_mib;      /* 0.0 = full auto <=10.0 GB budget; >0 = cap for tests */
     uint32_t    n_threads;          /* 0 -> auto CPU threads for startup requant */
     const char *warm_cache_path;         /* optional ~42 KB hot-expert frequency file to pre-warm at startup */
-    int32_t     max_ckpt_slots;          /* <0 -> SC_MTP_MAX_CKPTS (5), 0 -> disabled, 1..5 -> exact cap */
+    int32_t     max_ckpt_slots;          /* <0 -> SC_MTP_MAX_CKPTS (8), 0 -> disabled, 1..8 -> exact cap */
     const char *expert_stripe_even_path; /* LL9 optional: even-eid contiguous .scpack (C:) */
     const char *expert_stripe_odd_path;  /* LL9 optional: odd-eid contiguous .scpack (D:) */
     const char *hobbit_even_path;        /* P4-5b opt-in: even-eid Q2_K shadow .scpack (C:) */
@@ -53,6 +53,11 @@ typedef struct {
     float       prefill_shadow_thresh;   /* P7-6 opt-in P>16 max router weight allowed for shadow (def 0.12) */
     bool        pool_b_q3s;              /* P7-5b opt-in compressed Pool B cache slots via Q3_S (needs --q3s) */
     bool        session_affinity;        /* P7-9 opt-in session-aware fast-decay domain affinity EWMA */
+    const char *dflash2_path;            /* DF-3 optional .scdf2 block-diffusion drafter (NULL = OFF) */
+    uint32_t    dflash2_max_k;           /* DF-3 hard cap on drafted tokens per block (0 -> 7) */
+    float       dflash2_conf_thresh;     /* DF-3/4 cumulative confidence cutoff (0 -> 0.25) */
+    bool        dflash2_governor;        /* DF-4 roofline miss-risk governor & blk.40 cold fallback */
+    bool        dflash2_turbo;           /* DF-4 opt-in tail-slot Q3_S shadow read (default OFF) */
 } sc_engine_config_t;
 
 typedef struct {
@@ -102,6 +107,7 @@ typedef struct {
     double   prof_wave_b_gpu_ms;
     double   prof_pf_reduce_ms;
     double   prof_pf_sync_ms;
+    double   prof_df2_ms;
 } sc_engine_telemetry_t;
 
 typedef struct sc_engine            sc_engine_t;
@@ -118,10 +124,21 @@ int  sc_engine_create(
 void sc_engine_destroy(sc_engine_t *eng);
 void sc_engine_reset_state(sc_engine_t *eng);
 
-/* DFlash2 DF-2: Trunk hidden-state taps ([n_taps, SC_SPEC_MAX_VERIFY_M, hidden_size] F32). */
+/* DFlash2 DF-2/DF-3: Trunk hidden-state taps + integrated block-diffusion drafter. */
 int      sc_engine_df2_enable_taps(sc_engine_t *eng, const int32_t *target_layer_ids, uint32_t n_taps);
 uint64_t sc_engine_df2_tap_bda(const sc_engine_t *eng);
 uint32_t sc_engine_df2_tap_stride_toks(const sc_engine_t *eng);
+bool     sc_engine_has_dflash2(const sc_engine_t *eng);
+int      sc_engine_df2_draft_block(
+    sc_engine_t *eng,
+    int32_t      anchor_tok,
+    uint32_t     max_draft_k,
+    uint32_t     h_select_idx,
+    int32_t     *out_draft_ids,
+    float       *out_draft_confs,
+    uint32_t    *out_k_drafted
+);
+int      sc_engine_df2_commit(sc_engine_t *eng, uint32_t pre_pos, uint32_t n_verified);
 
 const sc_hparams_t *sc_engine_hparams(const sc_engine_t *eng);
 uint32_t            sc_engine_pos(const sc_engine_t *eng);

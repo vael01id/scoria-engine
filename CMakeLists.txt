@@ -200,6 +200,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             src/io_win32_ioring.c
             src/cache_s3fifo.c
             src/reap_calib.c
+            src/dflash2_loader.c
+            src/dflash2_vk.c
             src/vk_engine.c
         )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/requant_backbone.c")
@@ -242,6 +244,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             src/cache_s3fifo.c
             src/requant_backbone.c
             src/reap_calib.c
+            src/dflash2_loader.c
+            src/dflash2_vk.c
             src/mtp_spec.c
             src/http_server.c
             src/vk_engine.c

@@ -122,6 +122,23 @@ static float vk_draft_miss_risk(void *ctx, int32_t token, uint32_t step_idx) {
     return sc_engine_draft_miss_risk((const sc_engine_t *)ctx, token, step_idx);
 }
 
+static int vk_df2_draft_block(
+    void     *ctx,
+    int32_t   anchor_tok,
+    uint32_t  max_draft_k,
+    uint32_t  h_select_idx,
+    int32_t  *out_draft_ids,
+    float    *out_draft_confs,
+    uint32_t *out_k_drafted
+) {
+    return sc_engine_df2_draft_block((sc_engine_t *)ctx, anchor_tok, max_draft_k,
+                                     h_select_idx, out_draft_ids, out_draft_confs, out_k_drafted);
+}
+
+static int vk_df2_commit(void *ctx, uint32_t pre_pos, uint32_t n_verified) {
+    return sc_engine_df2_commit((sc_engine_t *)ctx, pre_pos, n_verified);
+}
+
 static int vk_fb_topk(
     void                          *ctx,
     const int32_t                 *tokens,
@@ -2514,6 +2531,11 @@ static void print_usage(void) {
         "  --ssm-q5k-fallback       Keep DeltaNet attn_qkv_gate/ssm_out in Q5_K under hybrid-q4\n"
         "  --lm-q4k                 P5-3 opt-in Q4_K SOA LM head (-18.2%% output.weight size)\n"
         "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
+        "  --dflash2 <path.scdf2>   DF-3 DFlash2 block-diffusion speculative drafter\n"
+        "  --dflash2-max-k <1..7>   Max drafted tokens per DFlash2 block (default 7)\n"
+        "  --dflash2-conf-thresh <f> Cumulative confidence cutoff (default 0.25; 0=OFF)\n"
+        "  --dflash2-governor <0|1> DF-4 miss-risk roofline governor (default 1)\n"
+        "  --dflash2-turbo          DF-4 opt-in tail-slot Q3_S shadow read (default OFF)\n"
         "  --adaptive-k             Adaptive MTP K via EMA acceptance rate\n"
         "  --prompt-lookup          Phase 6 0-cost N-gram prompt lookup drafting\n"
         "  --suffix-tree            P4-4 opt-in SuffixDecoding multi-branch CPU suffix tree\n"
@@ -2565,7 +2587,7 @@ static void print_usage(void) {
 
 static void print_spec_stats(const sc_spec_ctx_t *spec, const sc_spec_config_t *scfg, FILE *fp) {
     if (!spec || !scfg || !fp) return;
-    if (scfg->max_draft_k == 0U && !scfg->enable_prompt_lookup && scfg->self_draft_k == 0U) return;
+    if (scfg->max_draft_k == 0U && !scfg->enable_prompt_lookup && scfg->self_draft_k == 0U && scfg->dflash2_max_k == 0U) return;
     sc_spec_stats_t ss;
     sc_spec_get_stats(spec, &ss);
     fprintf(fp,
@@ -2582,6 +2604,12 @@ static void print_spec_stats(const sc_spec_ctx_t *spec, const sc_spec_config_t *
         fprintf(fp, " | SELF accept=%.1f%% (%llu/%llu)",
                 ss.self_accept_rate * 100.0,
                 (unsigned long long)ss.self_accepted, (unsigned long long)ss.self_drafted);
+    }
+    if (ss.df2_drafted > 0ULL || scfg->dflash2_max_k > 0U) {
+        fprintf(fp, " | DF2 accept=%.1f%% (%llu/%llu) | replays=%llu",
+                ss.df2_accept_rate * 100.0,
+                (unsigned long long)ss.df2_accepted, (unsigned long long)ss.df2_drafted,
+                (unsigned long long)ss.replay_count);
     }
     if (ss.evict_truncated > 0ULL) {
         fprintf(fp, " | EVICT_trunc=%llu", (unsigned long long)ss.evict_truncated);
@@ -2917,6 +2945,19 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) {
             scfg.max_draft_k = (uint32_t)strtoul(argv[++i], NULL, 10);
             if (scfg.max_draft_k > SC_MTP_MAX_K) scfg.max_draft_k = SC_MTP_MAX_K;
+        } else if (strcmp(argv[i], "--dflash2") == 0 && i + 1 < argc) {
+            ecfg.dflash2_path = argv[++i];
+        } else if (strcmp(argv[i], "--dflash2-max-k") == 0 && i + 1 < argc) {
+            ecfg.dflash2_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (ecfg.dflash2_max_k < 1U) ecfg.dflash2_max_k = 1U;
+            if (ecfg.dflash2_max_k > 7U) ecfg.dflash2_max_k = 7U;
+        } else if (strcmp(argv[i], "--dflash2-conf-thresh") == 0 && i + 1 < argc) {
+            ecfg.dflash2_conf_thresh = (float)atof(argv[++i]);
+            if (ecfg.dflash2_conf_thresh < 0.0f) ecfg.dflash2_conf_thresh = 0.0f;
+        } else if (strcmp(argv[i], "--dflash2-governor") == 0 && i + 1 < argc) {
+            ecfg.dflash2_governor = (strtoul(argv[++i], NULL, 10) != 0UL);
+        } else if (strcmp(argv[i], "--dflash2-turbo") == 0) {
+            ecfg.dflash2_turbo = true;
         } else if (strcmp(argv[i], "--adaptive-k") == 0) {
             scfg.adaptive_k = true;
         } else if (strcmp(argv[i], "--prompt-lookup") == 0) {
@@ -3044,8 +3085,17 @@ int main(int argc, char **argv) {
     if (scfg.adaptive_k && scfg.max_draft_k == 0U) {
         scfg.max_draft_k = 3U;
     }
+    if (ecfg.dflash2_path && ecfg.dflash2_path[0] != '\0') {
+        scfg.dflash2_max_k       = ecfg.dflash2_max_k ? ecfg.dflash2_max_k : 7U;
+        scfg.dflash2_conf_thresh = ecfg.dflash2_conf_thresh;
+    } else {
+        scfg.dflash2_max_k = 0U;
+    }
     uint32_t pld_k = scfg.enable_prompt_lookup ? scfg.pld_max_k : 0U;
-    ecfg.max_ckpt_slots = (int32_t)((scfg.max_draft_k > pld_k) ? scfg.max_draft_k : pld_k);
+    uint32_t df2_k = scfg.dflash2_max_k;
+    uint32_t max_ck = (scfg.max_draft_k > pld_k) ? scfg.max_draft_k : pld_k;
+    if (df2_k > max_ck) max_ck = df2_k;
+    ecfg.max_ckpt_slots = (int32_t)max_ck;
 
     char auto_s1[512], auto_s2[512];
     if (!ecfg.shard1_path || !ecfg.shard2_path) {
@@ -3116,7 +3166,9 @@ int main(int argc, char **argv) {
         .forward_batch_topk          = vk_fb_topk,
         .mtp_step_topk               = sc_engine_has_mtp(app.eng) ? vk_mtp_topk : NULL,
         .self_draft_cache_only_topk  = vk_self_draft_cache_only_topk,
-        .draft_miss_risk             = vk_draft_miss_risk
+        .draft_miss_risk             = vk_draft_miss_risk,
+        .dflash2_draft_block         = sc_engine_has_dflash2(app.eng) ? vk_df2_draft_block : NULL,
+        .dflash2_commit              = sc_engine_has_dflash2(app.eng) ? vk_df2_commit : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");
@@ -3463,8 +3515,8 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
 
-        fprintf(stderr, "[scoria] prompt=%d tok, max_gen=%d, mtp_k=%u, pld=%d, stree=%d, asd=%.2f, markov=%d\n",
-                n_ids, max_tok, scfg.max_draft_k, scfg.enable_prompt_lookup ? 1 : 0,
+        fprintf(stderr, "[scoria] prompt=%d tok, max_gen=%d, mtp_k=%u, df2_k=%u, pld=%d, stree=%d, asd=%.2f, markov=%d\n",
+                n_ids, max_tok, scfg.max_draft_k, scfg.dflash2_max_k, scfg.enable_prompt_lookup ? 1 : 0,
                 scfg.enable_suffix_tree ? 1 : 0, scfg.asd_regret_thresh,
                 ecfg.prefetch_markov ? 1 : 0);
         int rc = run_generation(&app, pids, (size_t)n_ids, max_tok, &sp,

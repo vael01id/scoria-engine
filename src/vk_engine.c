@@ -4,6 +4,7 @@
 
 #include "scoria_cache.h"
 #include "scoria_cpu_ref.h"
+#include "scoria_dflash2_vk.h"
 #include "scoria_engine.h"
 #include "scoria_gguf.h"
 #include "scoria_io.h"
@@ -61,7 +62,8 @@
 #define SC_XFER_CMDS            2U
 #define SC_TS_CAP               64U
 #define SC_MOE_TS_MAX_PAIRS     24U
-#define SC_MTP_MAX_CKPTS        5U
+#define SC_MTP_MAX_CKPTS        8U
+#define SC_DF2_PF_CHUNK         256U
 #define SC_MAX_ACTIVE_EXPS      40U
 
 typedef struct {
@@ -931,12 +933,25 @@ struct sc_engine {
     VkDeviceAddress    bda_moe_ind_desc_shexp; /* P6-3: DEVICE_LOCAL ExpDesc[1] for fused shexp Stage 1 */
     uint64_t           off_moe_ind_cmd;        /* P6-3: scratch_slab offset for 6 x VkDispatchIndirectCommand */
     VkDeviceAddress    bda_moe_ind_cmd;
-    /* DFlash2 DF-2: trunk hidden-state tap buffer ([5, SC_SPEC_MAX_VERIFY_M, D] F32) */
+    /* DFlash2 DF-2/DF-3: trunk hidden-state tap buffer + integrated Vulkan drafter */
     uint64_t           off_df2_taps;
     VkDeviceAddress    bda_df2_taps;
     uint32_t           df2_tap_layers[5];
     uint32_t           df2_n_taps;
     bool               df2_taps_enabled;
+    char               spv_dir[512];
+    sc_df2_vk_t        df2;
+    bool               df2_loaded;
+    uint32_t           df2_synced_pos;
+    uint32_t           df2_max_k;
+    float             *df2_taps_host;
+    float             *df2_blk_emb_host;
+    float             *df2_draft_hid_host;
+    float             *df2_mask_emb;
+    bool               df2_mask_ready;
+    sc_vk_slab_t       df2_pf_slab;
+    uint32_t           df2_pf_cap;
+    bool               df2_pf_active;
 
     /* Fixed sub-allocations in bar_slab (heap[2], CPU->GPU) */
     uint64_t           bar_res_off;
@@ -1100,6 +1115,7 @@ struct sc_engine {
     double             prof_wave_b_gpu_ms;
     double             prof_pf_reduce_ms;
     double             prof_pf_sync_ms;
+    double             prof_df2_ms;
     double             prof_promo_ms;
     double             prof_promo_scan_ms;
     double             prof_promo_step_a_ms;
@@ -4558,6 +4574,43 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     }
     eng->tutti_seq = 0ULL;
 
+    /* 5b. DFlash2 DF-3: initialize packed .scdf2 drafter BEFORE cache budget sizing */
+    if (eng->cfg.dflash2_path && eng->cfg.dflash2_path[0] != '\0') {
+        if (sc_df2_vk_init(&eng->vk, eng->cfg.dflash2_path, eng->spv_dir,
+                           &eng->df2, err_buf, err_cap) != 0) {
+            return -6;
+        }
+        eng->df2_loaded = true;
+        if (eng->df2.hdr.hidden_size != D || eng->df2.hdr.vocab_size != hp->vocab_size ||
+            eng->df2.hdr.n_taps == 0U || eng->df2.hdr.n_taps > 5U ||
+            eng->df2.hdr.block_size < 2U || eng->df2.hdr.block_size > 8U) {
+            set_err(err_buf, err_cap, "DFlash2 checkpoint incompatible with trunk (H=%u V=%u taps=%u B=%u)",
+                    eng->df2.hdr.hidden_size, eng->df2.hdr.vocab_size,
+                    eng->df2.hdr.n_taps, eng->df2.hdr.block_size);
+            return -6;
+        }
+        if (sc_engine_df2_enable_taps(eng, eng->df2.hdr.target_layer_ids, eng->df2.hdr.n_taps) != 0) {
+            set_err(err_buf, err_cap, "sc_engine_df2_enable_taps failed");
+            return -6;
+        }
+        uint32_t max_blk_k = eng->df2.hdr.block_size - 1U;
+        uint32_t req_k = eng->cfg.dflash2_max_k ? eng->cfg.dflash2_max_k : max_blk_k;
+        eng->df2_max_k = (req_k > max_blk_k) ? max_blk_k : req_k;
+        eng->df2_taps_host      = (float *)malloc((size_t)SC_SPEC_MAX_VERIFY_M * eng->df2.hdr.n_taps * D * sizeof(float));
+        eng->df2_blk_emb_host   = (float *)malloc((size_t)eng->df2.hdr.block_size * D * sizeof(float));
+        eng->df2_draft_hid_host = (float *)malloc((size_t)eng->df2.hdr.block_size * D * sizeof(float));
+        eng->df2_mask_emb       = (float *)malloc((size_t)D * sizeof(float));
+        if (!eng->df2_taps_host || !eng->df2_blk_emb_host ||
+            !eng->df2_draft_hid_host || !eng->df2_mask_emb) {
+            set_err(err_buf, err_cap, "DFlash2 host scratch alloc failed");
+            return -6;
+        }
+        fprintf(stderr, "[scoria] dflash2 loaded: dev=%.1f MiB host=%.1f MiB (block=%u max_k=%u taps=%u)\n",
+                (double)sc_df2_vk_device_bytes(&eng->df2) / 1048576.0,
+                (double)sc_df2_vk_host_bytes(&eng->df2) / 1048576.0,
+                eng->df2.hdr.block_size, eng->df2_max_k, eng->df2.hdr.n_taps);
+    }
+
     /* 6. Dynamic S3-FIFO 3-Tier Expert Cache Sizing strictly clamped <= 90% heap & <= 10.0 GB */
     sc_vk_mem_status_t ms;
     sc_vk_query_mem_status(&eng->vk, &ms);
@@ -4578,6 +4631,9 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     if (h1_free_mib < 0.0) h1_free_mib = 0.0;
 
     double host_rt_mib = 128.5;
+    if (eng->df2_loaded) {
+        host_rt_mib += (double)sc_df2_vk_host_bytes(&eng->df2) / MiB;
+    }
     double vk_fixed_mib = (double)eng->vk.total_allocated_bytes / MiB;
     double non_cache_mib = vk_fixed_mib + host_rt_mib;
 
@@ -4861,6 +4917,11 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.prefill_shadow_thresh  = 0.12f;
     c.pool_b_q3s             = false;
     c.session_affinity       = false;
+    c.dflash2_path           = NULL;
+    c.dflash2_max_k          = 7U;
+    c.dflash2_conf_thresh    = 0.25f;
+    c.dflash2_governor       = true;
+    c.dflash2_turbo          = false;
     return c;
 }
 
@@ -5166,6 +5227,8 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     eng->pos                 = 0U;
     eng->mtp_pos             = 0U;
     eng->kv_len              = 0U;
+    eng->df2_synced_pos      = 0U;
+    if (eng->df2_loaded) sc_df2_vk_reset_kv(&eng->df2);
     eng->ple_prev_tok[0]     = -1;
     eng->ple_prev_tok[1]     = -1;
     eng->ckpt_count          = 0U;
@@ -6057,6 +6120,7 @@ int sc_engine_create(
         sc_engine_destroy(eng);
         return -7;
     }
+    snprintf(eng->spv_dir, sizeof(eng->spv_dir), "%s", spv_dir);
 
     /* 3. Persistent command buffers, timeline semaphores, and timestamp pool */
     if (!sc_vk_timeline_create(&eng->vk, 0, &eng->comp_sem) ||
@@ -6232,6 +6296,15 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_slab_free(&eng->vk, &eng->ckpt_slab);
     sc_vk_slab_free(&eng->vk, &eng->conv_alt_slab);
     sc_vk_slab_free(&eng->vk, &eng->state_slab);
+    if (eng->df2_pf_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->df2_pf_slab);
+    if (eng->df2_loaded) {
+        sc_df2_vk_destroy(&eng->df2);
+        eng->df2_loaded = false;
+    }
+    free(eng->df2_taps_host);
+    free(eng->df2_blk_emb_host);
+    free(eng->df2_draft_hid_host);
+    free(eng->df2_mask_emb);
     for (uint32_t s = 0; s < eng->n_kv_slabs; ++s)  sc_vk_slab_free(&eng->vk, &eng->kv_slabs[s]);
     for (uint32_t c = 0; c < SC_KV_MAX_CHUNKS; ++c) {
         if (eng->kv_extra_slabs[c].buffer != VK_NULL_HANDLE) {
@@ -9516,7 +9589,23 @@ static int forward_prefill_chunk_gpu(
             cmd_hc_mix(eng, cmd, res_sub, L->hc_attn_norm, &L->hc_attn_down_inj, NULL, &L->hc_attn_up,
                        eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, sm);
             sc_vk_cmd_barrier_compute(cmd);
-            if (eng->df2_taps_enabled && sub < SC_SPEC_MAX_VERIFY_M) {
+            if (eng->df2_pf_active && eng->df2_taps_enabled && sub < eng->df2_pf_cap) {
+                uint32_t cap_m = eng->df2_pf_cap - sub;
+                uint32_t cpy_m = (sm < cap_m) ? sm : cap_m;
+                for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
+                    if (eng->df2_tap_layers[ti] == il) {
+                        sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                        VkBufferCopy c_tap = {
+                            eng->off_cur,
+                            ((uint64_t)ti * eng->df2_pf_cap + sub) * D * 4ULL,
+                            (uint64_t)cpy_m * D * 4ULL
+                        };
+                        vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->df2_pf_slab.buffer, 1U, &c_tap);
+                        sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                        break;
+                    }
+                }
+            } else if (eng->df2_taps_enabled && sub < SC_SPEC_MAX_VERIFY_M) {
                 uint32_t cap_m = SC_SPEC_MAX_VERIFY_M - sub;
                 uint32_t cpy_m = (sm < cap_m) ? sm : cap_m;
                 for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
@@ -10517,6 +10606,36 @@ static int forward_prefill_chunk_gpu(
     return eng->vk_fatal ? -20 : 0;
 }
 
+static int df2_ingest_planar(sc_engine_t *eng, const float *planar,
+                             uint32_t stride_toks, uint32_t n_toks, uint32_t pos0) {
+    if (!eng->df2_loaded || !planar || n_toks == 0U) return 0;
+    const uint32_t D      = eng->hp.hidden_size;
+    const uint32_t n_taps = eng->df2_n_taps;
+    const uint32_t tap_d  = n_taps * D;
+    uint32_t done = 0U;
+    char err[192] = {0};
+    while (done < n_toks) {
+        uint32_t m = n_toks - done;
+        if (m > SC_SPEC_MAX_VERIFY_M) m = SC_SPEC_MAX_VERIFY_M;
+        for (uint32_t i = 0U; i < m; ++i) {
+            float *dst = eng->df2_taps_host + (size_t)i * tap_d;
+            for (uint32_t ti = 0U; ti < n_taps; ++ti) {
+                memcpy(dst + (size_t)ti * D,
+                       planar + ((size_t)ti * stride_toks + done + i) * D,
+                       (size_t)D * sizeof(float));
+            }
+        }
+        int rc = sc_df2_vk_ingest_context(&eng->df2, eng->df2_taps_host, m, pos0 + done, NULL, err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "[scoria] dflash2 ingest failed: %s\n", err);
+            return rc;
+        }
+        done += m;
+    }
+    eng->df2_synced_pos = eng->df2.kv_pos;
+    return 0;
+}
+
 int sc_engine_prefill(
     sc_engine_t   *eng,
     const int32_t *tokens,
@@ -10530,14 +10649,36 @@ int sc_engine_prefill(
     eng->ckpt_count   = 0U;
     eng->in_mtp_draft = false;
 
+    const bool df2_pf = eng->df2_loaded && eng->df2_taps_enabled;
+    const uint32_t df2_win = df2_pf ? eng->df2.hdr.sliding_window : 0U;
+    const uint32_t df2_tail_start = (df2_pf && n_tokens > df2_win) ? (n_tokens - df2_win) : 0U;
+    const uint32_t D = eng->hp.hidden_size;
+
     double t0 = now_ms(eng);
     if (eng->cache) sc_cache_set_prefill_mode(eng->cache, true);
     int rc = 0;
     uint32_t done = 0;
     while (done < n_tokens) {
         uint32_t remain = n_tokens - done;
+        uint32_t pf_pos0 = eng->pos;
         if (remain > SC_MAX_BATCH_GPU) {
             uint32_t chunk = (remain > SC_PREFILL_MAX_P) ? SC_PREFILL_MAX_P : remain;
+            bool need_df2_cap = false;
+            if (df2_pf) {
+                if (done < df2_tail_start && done + chunk > df2_tail_start) {
+                    chunk = df2_tail_start - done;
+                } else if (done >= df2_tail_start) {
+                    if (chunk > SC_DF2_PF_CHUNK) chunk = SC_DF2_PF_CHUNK;
+                    if (eng->df2_pf_slab.buffer == VK_NULL_HANDLE) {
+                        uint64_t sz = (uint64_t)eng->df2_n_taps * SC_DF2_PF_CHUNK * D * 4ULL;
+                        if (sc_vk_slab_alloc(&eng->vk, sz, SC_VK_MEM_HOST_CACHED, 0, &eng->df2_pf_slab)) {
+                            eng->df2_pf_cap = SC_DF2_PF_CHUNK;
+                        }
+                    }
+                    need_df2_cap = (eng->df2_pf_slab.buffer != VK_NULL_HANDLE && eng->df2_pf_cap >= chunk);
+                }
+            }
+            eng->df2_pf_active = need_df2_cap;
             bool is_last = (done + chunk == n_tokens);
             rc = forward_prefill_chunk_gpu(eng, tokens + done, chunk,
                                            false, is_last && (out_last_logits != NULL),
@@ -10546,7 +10687,15 @@ int sc_engine_prefill(
                                            is_last ? out_last_h_nextn : NULL,
                                            true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
                                            false, false, 0U, 0U);
+            eng->df2_pf_active = false;
             if (rc != 0) break;
+            if (need_df2_cap) {
+                double td0 = now_ms(eng);
+                rc = df2_ingest_planar(eng, (const float *)eng->df2_pf_slab.mapped,
+                                       eng->df2_pf_cap, chunk, pf_pos0);
+                eng->prof_df2_ms += now_ms(eng) - td0;
+                if (rc != 0) break;
+            }
             done += chunk;
         } else {
             uint32_t chunk = remain;
@@ -10559,8 +10708,16 @@ int sc_engine_prefill(
                                    true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
                                    false, 0U, 0U, 0U);
             if (rc != 0) break;
+            if (df2_pf && done + chunk > df2_tail_start) {
+                rc = sc_engine_df2_commit(eng, pf_pos0, chunk);
+                if (rc != 0) break;
+            }
             done += chunk;
         }
+    }
+    if (eng->df2_pf_slab.buffer != VK_NULL_HANDLE) {
+        sc_vk_slab_free(&eng->vk, &eng->df2_pf_slab);
+        eng->df2_pf_cap = 0U;
     }
     if (eng->cache) sc_cache_set_prefill_mode(eng->cache, false);
     if (rc != 0) return rc;
@@ -11243,6 +11400,10 @@ int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t 
     eng->pos             = snap->pos;
     eng->mtp_pos         = snap->mtp_pos;
     eng->kv_len          = snap->pos;
+    if (eng->df2_loaded) {
+        sc_df2_vk_set_kv_pos(&eng->df2, snap->pos);
+        if (eng->df2_synced_pos > snap->pos) eng->df2_synced_pos = snap->pos;
+    }
     eng->ple_prev_tok[0] = snap->ple_prev_tok[0];
     eng->ple_prev_tok[1] = snap->ple_prev_tok[1];
     eng->ckpt_count      = 0U;
@@ -11301,6 +11462,10 @@ int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
     if (eng->mtp_pos > new_pos) eng->mtp_pos = new_pos;
 
     if (eng->kv_len > new_pos) eng->kv_len = new_pos;
+    if (eng->df2_loaded) {
+        sc_df2_vk_set_kv_pos(&eng->df2, new_pos);
+        if (eng->df2_synced_pos > new_pos) eng->df2_synced_pos = new_pos;
+    }
     eng->ckpt_count = 0U;
     if (rolled_back > 0U) {
         if (eng->decode_tokens >= rolled_back) eng->decode_tokens -= rolled_back;
@@ -11657,6 +11822,7 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->prof_qsa_ms = eng->prof_router_ms = eng->prof_moe_gpu_ms = 0.0;
     eng->prof_moe_io_ms = eng->prof_lm_head_ms = eng->prof_mtp_ms = 0.0;
     eng->prof_embd_ms = eng->prof_wave_b_gpu_ms = eng->prof_pf_reduce_ms = eng->prof_pf_sync_ms = 0.0;
+    eng->prof_df2_ms = 0.0;
     eng->prof_promo_ms = eng->prof_promo_scan_ms = eng->prof_promo_step_a_ms = 0.0;
     eng->prof_promo_gpu_ms = eng->prof_promo_sync_ms = eng->prof_promo_q1_ms = 0.0;
     eng->prof_promo_t1bt2_ms = eng->prof_promo_st_ms = 0.0;
@@ -11708,7 +11874,8 @@ void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out)
     out->peak_host_mb = eng->peak_host_mb;
     /* Total engine footprint = Vulkan slabs (excl. double-counted ext_host) + Tier-2 + runtime */
     double tier2_mb = sz.tier_mib[SC_TIER_2] * 1.048576;
-    out->total_mem_gb = (eng->peak_vk_mb + tier2_mb + 20.0) / 1000.0;
+    double df2_host_mb = eng->df2_loaded ? ((double)sc_df2_vk_host_bytes(&eng->df2) / 1e6) : 0.0;
+    out->total_mem_gb = (eng->peak_vk_mb + tier2_mb + df2_host_mb + 20.0) / 1000.0;
     out->backbone_mib = eng->backbone_mib;
     out->requant_ms   = eng->requant_ms;
 
@@ -11728,6 +11895,7 @@ void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out)
     out->prof_wave_b_gpu_ms = eng->prof_wave_b_gpu_ms;
     out->prof_pf_reduce_ms  = eng->prof_pf_reduce_ms;
     out->prof_pf_sync_ms    = eng->prof_pf_sync_ms;
+    out->prof_df2_ms        = eng->prof_df2_ms;
 }
 
 void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
@@ -11780,11 +11948,11 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
                          t.prof_router_ms + t.prof_moe_gpu_ms + t.prof_lm_head_ms + t.prof_mtp_ms;
         double wall_ms = t.prefill_ms + t.decode_ms;
         fprintf(fp,
-            "  profile (ms): PLE=%.2f HC=%.2f DeltaNet=%.2f QSA=%.2f Router=%.2f MoE_GPU=%.2f MoE_IO=%.2f LM=%.2f MTP=%.2f | Promo=%.2f (t1bt2=%.1f/%llu st=%.1f t1a1b=%llu sync=%llu)\n"
+            "  profile (ms): PLE=%.2f HC=%.2f DeltaNet=%.2f QSA=%.2f Router=%.2f MoE_GPU=%.2f MoE_IO=%.2f LM=%.2f MTP=%.2f DF2=%.2f | Promo=%.2f (t1bt2=%.1f/%llu st=%.1f t1a1b=%llu sync=%llu)\n"
             "  promo_split (ms): scan=%.2f stepA=%.2f gpu=%.2f (q1=%.2f/%llu) sync=%.2f (gst=%llu cap=%llu t1ba=%llu dema=%llu nost=%llu) | repromo=(1b1a=%llu 2b=%llu)\n"
             "  prefill_extra (ms): embd_ms=%.2f wave_b_gpu_ms=%.2f pf_reduce_ms=%.2f pf_sync_ms=%.2f | gpu_sum=%.1f wall=%.1f\n",
             t.prof_ple_ms, t.prof_hc_ms, t.prof_deltanet_ms, t.prof_qsa_ms,
-            t.prof_router_ms, t.prof_moe_gpu_ms, t.prof_moe_io_ms, t.prof_lm_head_ms, t.prof_mtp_ms,
+            t.prof_router_ms, t.prof_moe_gpu_ms, t.prof_moe_io_ms, t.prof_lm_head_ms, t.prof_mtp_ms, t.prof_df2_ms,
             eng->prof_promo_ms, eng->prof_promo_t1bt2_ms, (unsigned long long)eng->prof_promo_t1bt2,
             eng->prof_promo_st_ms, (unsigned long long)eng->prof_promo_t1at1b, (unsigned long long)eng->prof_promo_syncs,
             eng->prof_promo_scan_ms, eng->prof_promo_step_a_ms, eng->prof_promo_gpu_ms,
@@ -11928,4 +12096,210 @@ uint64_t sc_engine_df2_tap_bda(const sc_engine_t *eng) {
 uint32_t sc_engine_df2_tap_stride_toks(const sc_engine_t *eng) {
     (void)eng;
     return SC_SPEC_MAX_VERIFY_M;
+}
+
+bool sc_engine_has_dflash2(const sc_engine_t *eng) {
+    return eng ? eng->df2_loaded : false;
+}
+
+int sc_engine_df2_commit(sc_engine_t *eng, uint32_t pre_pos, uint32_t n_verified) {
+    if (!eng || !eng->df2_loaded || !eng->df2_taps_enabled) return 0;
+    if (n_verified == 0U) return 0;
+    if (n_verified > SC_SPEC_MAX_VERIFY_M) return -1;
+    if (pre_pos != eng->df2.kv_pos) return 0;
+
+    double t0 = now_ms(eng);
+    flush_open_cmd(eng);
+    comp_wait(eng, eng->comp_val);
+
+    const uint32_t D      = eng->hp.hidden_size;
+    const uint32_t n_taps = eng->df2_n_taps;
+    const uint32_t tap_d  = n_taps * D;
+    const uint64_t row_b  = (uint64_t)D * 4ULL;
+    const uint64_t io_cap_rows = eng->df2.io_slab.alloc_size / row_b;
+    const uint32_t chunk_m = (io_cap_rows >= 1ULL && io_cap_rows < n_verified)
+                           ? (uint32_t)io_cap_rows : n_verified;
+
+    for (uint32_t ti = 0U; ti < n_taps; ++ti) {
+        for (uint32_t m0 = 0U; m0 < n_verified; m0 += chunk_m) {
+            uint32_t cm = n_verified - m0;
+            if (cm > chunk_m) cm = chunk_m;
+            uint64_t src_off = eng->off_df2_taps +
+                               ((uint64_t)ti * SC_SPEC_MAX_VERIFY_M + m0) * row_b;
+            if (!sc_vk_copy_buffer_sync(&eng->vk, eng->scratch_slab.buffer, src_off,
+                                        eng->df2.io_slab.buffer, 0ULL, (uint64_t)cm * row_b)) {
+                return -2;
+            }
+            const float *src = (const float *)eng->df2.io_slab.mapped;
+            for (uint32_t m = 0U; m < cm; ++m) {
+                memcpy(eng->df2_taps_host + (size_t)(m0 + m) * tap_d + (size_t)ti * D,
+                       src + (size_t)m * D, (size_t)row_b);
+            }
+        }
+    }
+
+    char err[192] = {0};
+    int rc = sc_df2_vk_ingest_context(&eng->df2, eng->df2_taps_host, n_verified,
+                                      pre_pos, NULL, err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "[scoria] sc_engine_df2_commit failed: %s\n", err);
+        return rc;
+    }
+    eng->df2_synced_pos = eng->df2.kv_pos;
+    eng->prof_df2_ms += now_ms(eng) - t0;
+    return 0;
+}
+
+static void df2_merge_specials_topk(
+    sc_gpu_topk_row_t *row,
+    const float       *spec40,
+    uint32_t           r1_start,
+    uint32_t           r1_len,
+    uint32_t           top_k
+) {
+    for (uint32_t s = 0U; s < r1_len; ++s) {
+        float v = spec40[s];
+        if (!isfinite(v)) continue;
+        int32_t id = (int32_t)(r1_start + s);
+        uint32_t pos = row->k;
+        while (pos > 0U &&
+               (v > row->vals[pos - 1U] || (v == row->vals[pos - 1U] && id < row->ids[pos - 1U]))) {
+            pos--;
+        }
+        if (pos >= top_k) continue;
+        uint32_t new_k = (row->k < top_k) ? (row->k + 1U) : top_k;
+        for (uint32_t j = new_k - 1U; j > pos; --j) {
+            row->vals[j] = row->vals[j - 1U];
+            row->ids[j]  = row->ids[j - 1U];
+        }
+        row->vals[pos] = v;
+        row->ids[pos]  = id;
+        row->k = new_k;
+    }
+}
+
+int sc_engine_df2_draft_block(
+    sc_engine_t *eng,
+    int32_t      anchor_tok,
+    uint32_t     max_draft_k,
+    uint32_t     h_select_idx,
+    int32_t     *out_draft_ids,
+    float       *out_draft_confs,
+    uint32_t    *out_k_drafted
+) {
+    (void)h_select_idx;
+    if (!eng || !out_draft_ids || !out_draft_confs || !out_k_drafted) return -1;
+    *out_k_drafted = 0U;
+    if (!eng->df2_loaded || max_draft_k == 0U) return -2;
+    if (eng->df2.kv_pos != eng->pos) return -3;
+
+    uint32_t k_max = max_draft_k;
+    if (k_max > eng->df2_max_k) k_max = eng->df2_max_k;
+    if (k_max == 0U) return -2;
+    const uint32_t block_len = 1U + k_max;
+    const uint32_t D         = eng->hp.hidden_size;
+    const uint32_t top_k     = eng->df2.hdr.selector_top_k;
+    if (top_k == 0U || top_k > SC_GPU_TOPK_MAX) return -2;
+
+    double t0 = now_ms(eng);
+    flush_open_cmd(eng);
+    comp_wait(eng, eng->comp_val);
+
+    if (!eng->df2_mask_ready) {
+        int32_t mid = (int32_t)eng->df2.hdr.mask_token_id;
+        if (!fetch_token_embeddings(eng, &mid, 1U, eng->df2_mask_emb)) return -4;
+        eng->df2_mask_ready = true;
+    }
+    if (!fetch_token_embeddings(eng, &anchor_tok, 1U, eng->df2_blk_emb_host)) return -4;
+    for (uint32_t s = 1U; s < block_len; ++s) {
+        memcpy(eng->df2_blk_emb_host + (size_t)s * D, eng->df2_mask_emb, (size_t)D * sizeof(float));
+    }
+
+    char err[192] = {0};
+    int rc = sc_df2_vk_forward_block(&eng->df2, eng->df2_blk_emb_host, block_len,
+                                     eng->pos, eng->df2_draft_hid_host, err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "[scoria] sc_df2_vk_forward_block failed: %s\n", err);
+        return rc;
+    }
+
+    /* Reuse already-resident output.weight for all k_max masked slots in ONE batched pass */
+    const float *pred_hidden = eng->df2_draft_hid_host + D;
+    const uint64_t h_bytes = (uint64_t)k_max * D * 4ULL;
+    const bool use_pruned = (eng->hp.vocab_size >= 248080U) &&
+                            !(anchor_tok >= 96000 && anchor_tok < 248040);
+    const uint32_t r0_len   = use_pruned ? 96000U : eng->hp.vocab_size;
+    const uint32_t r1_start = 248040U;
+    const uint32_t r1_len   = 40U;
+    const bool lm_q8 = mat_needs_q8_1(eng->output_weight.type);
+
+    memcpy(eng->bar_pf_res_ptr, pred_hidden, (size_t)h_bytes);
+    VkCommandBuffer cmd = comp_begin(eng);
+    VkBufferCopy c_in = { eng->bar_pf_res_off, eng->off_cur, h_bytes };
+    vkCmdCopyBuffer(cmd, eng->bar_slab.buffer, eng->scratch_slab.buffer, 1U, &c_in);
+    sc_vk_cmd_barrier_transfer_to_compute(cmd);
+    if (lm_q8) {
+        cmd_quant_q8_1(eng, cmd, eng->bda_cur, eng->bda_cur_q8, D, k_max);
+        sc_vk_cmd_barrier_compute(cmd);
+    }
+
+    sc_spec_sample_params_t sp_df2 = {
+        .temperature = 0.0f, .top_k = (int32_t)top_k, .top_p = 1.0f,
+        .repeat_penalty = 1.0f, .presence_penalty = 0.0f
+    };
+    const uint64_t spec_off = (uint64_t)k_max * r0_len * 4ULL;
+    const uint64_t spec_bytes = (uint64_t)k_max * r1_len * 4ULL;
+    if (use_pruned) {
+        cmd_matvec_rows(eng, cmd, &eng->output_weight, 0U, r0_len,
+                        eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
+                        eng->bda_pf_moe_exp, k_max, 0U, 1.0f);
+        cmd_matvec_rows(eng, cmd, &eng->output_weight, r1_start, r1_len,
+                        eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
+                        eng->bda_pf_moe_exp + spec_off, k_max, 0U, 1.0f);
+        cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, k_max, r0_len,
+                            r0_len, 0U, 0U, &sp_df2, 0ULL, false, false);
+        sc_vk_cmd_barrier_compute_to_transfer(cmd);
+        VkBufferCopy c_sp = { eng->off_pf_moe_exp + spec_off, eng->rb_logits_off, spec_bytes };
+        vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->rb_slab.buffer, 1U, &c_sp);
+    } else {
+        cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur,
+                   lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->bda_pf_moe_exp, k_max, 0U, 1.0f);
+        cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, k_max, eng->hp.vocab_size,
+                            eng->hp.vocab_size, 0U, 0U, &sp_df2, 0ULL, false, false);
+    }
+
+    uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+    comp_wait(eng, vh);
+
+    int32_t cand_ids[7U * 32U];
+    float   unary_logits[7U * 32U];
+    for (uint32_t e = 0U; e < k_max; ++e) {
+        sc_gpu_topk_row_t row = eng->rb_topk[e];
+        if (use_pruned) {
+            df2_merge_specials_topk(&row, eng->rb_logits + (size_t)e * r1_len, r1_start, r1_len, top_k);
+        }
+        for (uint32_t c = 0U; c < top_k; ++c) {
+            if (c < row.k) {
+                cand_ids[(size_t)e * top_k + c]     = row.ids[c];
+                unary_logits[(size_t)e * top_k + c] = row.vals[c];
+            } else {
+                cand_ids[(size_t)e * top_k + c]     = 0;
+                unary_logits[(size_t)e * top_k + c] = -1e30f;
+            }
+        }
+    }
+
+    rc = sc_df2_vk_selector_walk(&eng->df2, pred_hidden, k_max, anchor_tok,
+                                 cand_ids, unary_logits, NULL, NULL,
+                                 out_draft_ids, out_draft_confs, err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "[scoria] sc_df2_vk_selector_walk failed: %s\n", err);
+        return rc;
+    }
+
+    *out_k_drafted = k_max;
+    double elapsed = now_ms(eng) - t0;
+    eng->prof_df2_ms += elapsed;
+    eng->decode_ms   += elapsed;
+    return 0;
 }

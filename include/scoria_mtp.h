@@ -14,7 +14,8 @@ typedef enum {
     SC_DRAFT_MTP        = 1,
     SC_DRAFT_PLD        = 2,
     SC_DRAFT_TR         = 3,
-    SC_DRAFT_SELF_CACHE = 4
+    SC_DRAFT_SELF_CACHE = 4,
+    SC_DRAFT_DFLASH2    = 5
 } sc_draft_source_t;
 
 #define SC_GPU_TOPK_MAX         32U
@@ -127,6 +128,17 @@ typedef struct sc_spec_backend {
     );
     /* P8-3D tier-aware NVMe miss risk in [0.0, 1.0] for additional draft depth */
     float (*draft_miss_risk)(void *ctx, int32_t token, uint32_t step_idx);
+    /* DFlash2 DF-3 block-diffusion drafter & post-verify KV commit hooks */
+    int (*dflash2_draft_block)(
+        void     *ctx,
+        int32_t   anchor_tok,
+        uint32_t  max_draft_k,
+        uint32_t  h_select_idx,
+        int32_t  *out_draft_ids,
+        float    *out_draft_confs,
+        uint32_t *out_k_drafted
+    );
+    int (*dflash2_commit)(void *ctx, uint32_t pre_pos, uint32_t n_verified);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -143,6 +155,8 @@ typedef struct {
     uint64_t rng_seed;             /* deterministic PRNG seed for stochastic sampling (0 -> default) */
     float    evict_miss_penalty;   /* P7-1 EVICT cost-aware draft truncation penalty (<=0 = OFF) */
     uint32_t self_draft_k;         /* P7-2 SpecMoE cache-only greedy self-draft depth (0 = OFF) */
+    uint32_t dflash2_max_k;        /* DF-3 DFlash2 block draft depth 0=OFF, 1..7 */
+    float    dflash2_conf_thresh;  /* DF-3/4 cumulative CandidateSelector confidence cutoff (<=0 = OFF) */
 } sc_spec_config_t;
 
 typedef struct {
@@ -168,12 +182,16 @@ typedef struct {
     uint64_t evict_truncated;
     uint64_t self_drafted;
     uint64_t self_accepted;
+    uint64_t df2_drafted;
+    uint64_t df2_accepted;
+    uint64_t replay_count;
     uint32_t current_k;
     float    ema_accept_rate;
     double   mtp_accept_rate;
     double   pld_accept_rate;
     double   tr_accept_rate;
     double   self_accept_rate;
+    double   df2_accept_rate;
     double   overall_accept_rate;
     double   avg_tokens_per_step;
 } sc_spec_stats_t;

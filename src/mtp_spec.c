@@ -198,6 +198,9 @@ struct sc_spec_ctx {
     uint64_t evict_truncated;
     uint64_t self_drafted;
     uint64_t self_accepted;
+    uint64_t df2_drafted;
+    uint64_t df2_accepted;
+    uint64_t replay_count;
 };
 
 /* ---- Deterministic xorshift64* PRNG ---- */
@@ -1558,6 +1561,9 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->evict_truncated = 0ULL;
     ctx->self_drafted    = 0ULL;
     ctx->self_accepted   = 0ULL;
+    ctx->df2_drafted     = 0ULL;
+    ctx->df2_accepted    = 0ULL;
+    ctx->replay_count    = 0ULL;
     ctx->ema_accept      = 0.6f;
     ctx->pld_ema        = 0.7f;
     ctx->pld_cooldown   = 0U;
@@ -1637,6 +1643,9 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
     out_stats->evict_truncated = ctx->evict_truncated;
     out_stats->self_drafted    = ctx->self_drafted;
     out_stats->self_accepted   = ctx->self_accepted;
+    out_stats->df2_drafted     = ctx->df2_drafted;
+    out_stats->df2_accepted    = ctx->df2_accepted;
+    out_stats->replay_count    = ctx->replay_count;
     out_stats->current_k       = ctx->cur_k;
     out_stats->ema_accept_rate = ctx->ema_accept;
     out_stats->mtp_accept_rate = ctx->mtp_drafted
@@ -1647,6 +1656,8 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
         ? (double)ctx->tr_accepted / (double)ctx->tr_drafted : 0.0;
     out_stats->self_accept_rate = ctx->self_drafted
         ? (double)ctx->self_accepted / (double)ctx->self_drafted : 0.0;
+    out_stats->df2_accept_rate = ctx->df2_drafted
+        ? (double)ctx->df2_accepted / (double)ctx->df2_drafted : 0.0;
     out_stats->overall_accept_rate = ctx->total_drafted
         ? (double)ctx->total_accepted / (double)ctx->total_drafted : 0.0;
     out_stats->avg_tokens_per_step = ctx->total_steps
@@ -1888,16 +1899,18 @@ int sc_spec_step(
                               ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
                               : (use_gpu_topk ? (ctx->be.mtp_step_topk != NULL) : (ctx->be.mtp_step != NULL))) &&
                          (ctx->be.h_dim == 0U || ctx->has_last_h);
+    const bool has_df2 = (ctx->cfg.dflash2_max_k > 0U) &&
+                         (ctx->be.dflash2_draft_block != NULL);
     const bool has_self_draft = (ctx->cfg.self_draft_k > 0U) &&
                                 (greedy ? (!has_penalty && ctx->be.self_draft_cache_only != NULL)
                                         : (use_gpu_topk && ctx->be.self_draft_cache_only_topk != NULL));
-    const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_mtp || has_self_draft;
+    const bool may_draft = (pld_k > 0U && ctx->cfg.enable_prompt_lookup) || has_df2 || has_mtp || has_self_draft;
     if (may_draft && ctx->be.state_capture) {
         int crc = ctx->be.state_capture(ctx->be.ctx, ctx->be.snap);
         if (crc != 0) return crc;
     }
 
-    uint8_t draft_kind[SC_SPEC_MAX_K]; /* 0 = MTP, 1 = PLD, 2 = TR, 3 = SELF_CACHE */
+    uint8_t draft_kind[SC_SPEC_MAX_K]; /* 0 = MTP, 1 = PLD, 2 = TR, 3 = SELF_CACHE, 4 = DFLASH2 */
     float   draft_conf[SC_SPEC_MAX_K];
     memset(draft_kind, 0, sizeof(draft_kind));
     memset(draft_conf, 0, sizeof(draft_conf));
@@ -1928,9 +1941,41 @@ int sc_spec_step(
         }
     }
 
+    /* 1a. DF-3 DFlash2 block-diffusion drafter (preempts short PLD < 6 tok; SAM >= 6 tok stays 0 ms!) */
+    bool used_df2 = false;
+    if (has_df2 && k_pld < 6U) {
+        uint32_t df2_k_cap = ctx->cfg.dflash2_max_k;
+        if (df2_k_cap > 7U) df2_k_cap = 7U;
+        if (df2_k_cap > SC_SPEC_MAX_K) df2_k_cap = SC_SPEC_MAX_K;
+        int32_t  df2_ids[SC_SPEC_MAX_K];
+        float    df2_confs[SC_SPEC_MAX_K];
+        uint32_t df2_got = 0U;
+        int drc = ctx->be.dflash2_draft_block(ctx->be.ctx, cur_tok, df2_k_cap,
+                                              ctx->last_h_slot, df2_ids, df2_confs, &df2_got);
+        if (drc == 0 && df2_got > 0U) {
+            if (df2_got > df2_k_cap) df2_got = df2_k_cap;
+            const float cthresh = ctx->cfg.dflash2_conf_thresh;
+            float cum_p = 1.0f;
+            uint32_t keep = 0U;
+            for (uint32_t j = 0U; j < df2_got; ++j) {
+                cum_p *= (df2_confs[j] > 0.0f) ? df2_confs[j] : 0.05f;
+                if (cthresh > 0.0f && keep >= 1U && cum_p < cthresh) break;
+                batch[1U + keep] = df2_ids[j];
+                draft_kind[keep] = 4U;
+                draft_conf[keep] = df2_confs[j];
+                ctx->draft_sp[keep].n = 0U;
+                keep++;
+            }
+            k_pld        = 0U;
+            k_drafted    = keep;
+            draft_source = SC_DRAFT_DFLASH2;
+            used_df2     = true;
+        }
+    }
+
     /* 1b. P6-5 Token Recycling (0.0 ms L3 <2 MB Top-3 adjacency pre-MTP chain) */
     const int32_t prev_ctx_tok = (ctx->hist_len >= 2U) ? ctx->hist[ctx->hist_len - 2U] : -1;
-    if (k_drafted == 0U && ctx->tok_recycle && prev_ctx_tok >= 0 && (pld_k > 0U || ctx->cur_k > 0U)) {
+    if (!used_df2 && k_drafted == 0U && ctx->tok_recycle && prev_ctx_tok >= 0 && (pld_k > 0U || ctx->cur_k > 0U)) {
         uint32_t tr_cap = pld_k > 0U ? pld_k : ctx->cur_k;
         if (tr_cap > 3U) tr_cap = 3U;
         uint32_t k_tr = tr_lookup_chain(ctx->tok_recycle, prev_ctx_tok, cur_tok, 2U, tr_cap, batch + 1U);
@@ -1949,7 +1994,7 @@ int sc_spec_step(
     uint32_t k_mtp_ran = 0U;
     float eff_evict_penalty = ctx->cfg.evict_miss_penalty;
     bool  eff_evict_set = false;
-    if (has_mtp && k_drafted < ctx->cur_k) {
+    if (!used_df2 && has_mtp && k_drafted < ctx->cur_k) {
         const uint32_t k_pre = k_drafted;
         const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
         float mtp_cum_p = 1.0f;
@@ -2082,7 +2127,7 @@ int sc_spec_step(
     }
 
     /* 2b. P6-5 Associative Token Recycling extension within M <= 4 (0.0 ms GPU cost!) */
-    if (ctx->tok_recycle && k_drafted > 0U && k_drafted < 3U && draft_source != SC_DRAFT_TR) {
+    if (!used_df2 && ctx->tok_recycle && k_drafted > 0U && k_drafted < 3U && draft_source != SC_DRAFT_TR) {
         uint32_t k_ext = tr_lookup_chain(ctx->tok_recycle, batch[k_drafted - 1U], batch[k_drafted],
                                          2U, 3U - k_drafted, batch + 1U + k_drafted);
         for (uint32_t j = 0U; j < k_ext; ++j) {
@@ -2094,7 +2139,7 @@ int sc_spec_step(
     }
 
     /* 2b2. P7-2 / P8-3B Cache-Only Self-Assisted Drafting (SpecMoE, greedy & stochastic top-K) */
-    if (has_self_draft && k_drafted < ctx->cfg.self_draft_k && k_drafted < SC_SPEC_MAX_K) {
+    if (!used_df2 && has_self_draft && k_drafted < ctx->cfg.self_draft_k && k_drafted < SC_SPEC_MAX_K) {
         uint32_t want_k = ctx->cfg.self_draft_k - k_drafted;
         if (k_drafted + want_k > SC_SPEC_MAX_K) want_k = SC_SPEC_MAX_K - k_drafted;
         int32_t sd_ids[SC_SPEC_MAX_K];
@@ -2129,7 +2174,7 @@ int sc_spec_step(
 
     /* 2c. P7-1 / P8-3D EVICT cost-aware multi-step draft truncation before forward_batch */
     bool evict_trimmed_mtp = false;
-    if (eff_evict_penalty > 0.0f && k_drafted > 1U && k_drafted > k_pld) {
+    if (!used_df2 && eff_evict_penalty > 0.0f && k_drafted > 1U && k_drafted > k_pld) {
         uint32_t min_k = (k_pld > 0U) ? k_pld : ((draft_source == SC_DRAFT_MTP) ? 1U : 0U);
         uint32_t k_opt = evict_select_k(draft_conf, k_drafted, min_k, eff_evict_penalty);
         if (k_opt < k_drafted) {
@@ -2397,6 +2442,7 @@ verify_done:
                 : SC_SPEC_NEED_REPLAY;
         if (trc < 0) return trc;
         if (trc == SC_SPEC_NEED_REPLAY) {
+            ctx->replay_count++;
             if (!ctx->be.state_restore) return -6;
             int rrc = ctx->be.state_restore(ctx->be.ctx, ctx->be.snap);
             if (rrc != 0) return rrc;
@@ -2406,6 +2452,11 @@ verify_done:
     } else if (evict_trimmed_mtp && ctx->be.state_truncate) {
         int trc = ctx->be.state_truncate(ctx->be.ctx, new_pos);
         if (trc < 0) return trc;
+    }
+
+    if (ctx->be.dflash2_commit) {
+        int crc = ctx->be.dflash2_commit(ctx->be.ctx, pre_pos, n_emitted);
+        if (crc < 0) return crc;
     }
 
     ctx->pos = new_pos;
@@ -2433,7 +2484,7 @@ verify_done:
     ctx->total_emitted  += (uint64_t)n_emitted;
     ctx->total_drafted  += (uint64_t)k_drafted;
     ctx->total_accepted += (uint64_t)accepted;
-    uint32_t k_mtp = 0U, acc_pld = 0U, acc_mtp = 0U, k_tr = 0U, acc_tr = 0U, k_self = 0U, acc_self = 0U;
+    uint32_t k_mtp = 0U, acc_pld = 0U, acc_mtp = 0U, k_tr = 0U, acc_tr = 0U, k_self = 0U, acc_self = 0U, k_df2 = 0U, acc_df2 = 0U;
     for (uint32_t j = 0U; j < k_drafted; ++j) {
         bool acc = (j < accepted);
         if (draft_kind[j] == 1U) {
@@ -2444,6 +2495,9 @@ verify_done:
         } else if (draft_kind[j] == 3U) {
             k_self++;
             if (acc) acc_self++;
+        } else if (draft_kind[j] == 4U) {
+            k_df2++;
+            if (acc) acc_df2++;
         } else {
             k_mtp++;
             if (acc) acc_mtp++;
@@ -2457,6 +2511,8 @@ verify_done:
     ctx->tr_accepted   += (uint64_t)acc_tr;
     ctx->self_drafted  += (uint64_t)k_self;
     ctx->self_accepted += (uint64_t)acc_self;
+    ctx->df2_drafted   += (uint64_t)k_df2;
+    ctx->df2_accepted  += (uint64_t)acc_df2;
 
     if (has_mtp && k_pld > 0U) {
         const float prate = (float)acc_pld / (float)k_pld;
@@ -2471,7 +2527,7 @@ verify_done:
         }
     }
 
-    if (ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 1U && k_drafted > 0U) {
+    if (!used_df2 && ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 1U && k_drafted > 0U) {
         const float rate = (float)accepted / (float)k_drafted;
         ctx->ema_accept  = (1.0f - ctx->cfg.ema_alpha) * ctx->ema_accept + ctx->cfg.ema_alpha * rate;
         if (ctx->ema_accept > 0.78f && ctx->cur_k < ctx->cfg.max_draft_k) {
