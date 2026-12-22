@@ -2601,6 +2601,7 @@ static void print_usage(void) {
         "  --dflash2-conf-thresh <f> Cumulative confidence cutoff (default 0.25; 0=OFF)\n"
         "  --dflash2-governor <0|1> DF-4 miss-risk roofline governor (default 1)\n"
         "  --dflash2-turbo          DF-4 opt-in tail-slot Q3_S shadow read (default OFF)\n"
+        "  --moe-spec-budget <B>    Opt-in near-lossless expert cap for M=2..17 misses (0=OFF, m=0 exact)\n"
         "  --adaptive-k             Adaptive MTP K via EMA acceptance rate\n"
         "  --prompt-lookup          Phase 6 0-cost N-gram prompt lookup drafting\n"
         "  --suffix-tree            P4-4 opt-in SuffixDecoding multi-branch CPU suffix tree\n"
@@ -3025,6 +3026,8 @@ int main(int argc, char **argv) {
             ecfg.dflash2_turbo = true;
         } else if (strcmp(argv[i], "--dflash2-tree") == 0 && i + 1 < argc) {
             ecfg.dflash2_tree = (strtoul(argv[++i], NULL, 10) != 0UL);
+        } else if (strcmp(argv[i], "--moe-spec-budget") == 0 && i + 1 < argc) {
+            ecfg.moe_spec_budget = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--adaptive-k") == 0) {
             scfg.adaptive_k = true;
         } else if (strcmp(argv[i], "--prompt-lookup") == 0) {

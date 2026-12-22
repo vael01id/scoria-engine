@@ -59,6 +59,7 @@ typedef struct {
     bool        dflash2_governor;        /* DF-4 roofline miss-risk governor & blk.40 cold fallback */
     bool        dflash2_turbo;           /* DF-4 opt-in tail-slot Q3_S shadow read (default OFF) */
     bool        dflash2_tree;            /* DDTree branching verify (default OFF) */
+    uint32_t    moe_spec_budget;         /* MoE-Spec opt-in unique expert cap for M=2..17 verify (0=OFF) */
 } sc_engine_config_t;
 
 typedef struct {

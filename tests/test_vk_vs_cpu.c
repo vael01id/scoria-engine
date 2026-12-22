@@ -1367,6 +1367,27 @@ static int run_self_test(bool validate) {
         printf("      [3d] DDTree M=6 forked-tree top3 (18/18) + branch [0,3,4] commit cont EXACT (diff=0.00e+00)\n");
     }
 
+    /* 3e. MoE-Spec anchor exactness: m == 0 logits bit-exact against budget = 0 */
+    {
+        sc_engine_config_t ms_cfg = cfg;
+        ms_cfg.moe_spec_budget = 4U;
+        sc_engine_t *vk_ms = NULL;
+        CHECK(sc_engine_create(&vk_ms, &ms_cfg, err, sizeof(err)) == 0, "vk_ms create failed: %s", err);
+        float lg_base[6 * SYNTH_VOCAB], lg_ms[6 * SYNTH_VOCAB];
+        sc_engine_reset_state(vk);
+        sc_engine_reset_state(vk_ms);
+        CHECK(sc_engine_forward(vk,    toks, 6U, lg_base, NULL) == 0, "ms base fwd");
+        CHECK(sc_engine_forward(vk_ms, toks, 6U, lg_ms,   NULL) == 0, "ms cap fwd");
+        float d0 = max_abs_err(lg_base, lg_ms, SYNTH_VOCAB);
+        sc_engine_telemetry_t tm_ms;
+        sc_engine_get_telemetry(vk_ms, &tm_ms);
+        CHECK(d0 == 0.0f, "moe_spec_budget=4 altered anchor m=0 logits: diff=%.3e", d0);
+        CHECK(tm_ms.vk_validation_errors == 0U && tm_ms.vk_validation_warnings == 0U,
+              "vk_ms validation err=%u warn=%u", tm_ms.vk_validation_errors, tm_ms.vk_validation_warnings);
+        sc_engine_destroy(vk_ms);
+        printf("      [3e] MoE-Spec budget=4 anchor m=0 logits EXACT (diff=0.00e+00, val=0/0)\n");
+    }
+
     /* 4. Phase 6 --prefetch-markov Lossless Parity (2 passes so Markov learns cnt>=2 & actually prefetches!) */
     sc_engine_config_t mk_cfg = cfg;
     mk_cfg.prefetch_markov = true;

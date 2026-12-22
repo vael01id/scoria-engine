@@ -1112,6 +1112,10 @@ struct sc_engine {
     double             decode_ms;
     uint64_t           total_expert_lookups;
     uint64_t           experts_pruned;
+    uint64_t           moe_spec_dropped;
+    uint64_t           moe_spec_layers;
+    uint64_t           moe_spec_hits_sum;
+    uint64_t           moe_spec_miss_pre_sum;
     uint64_t           ace_k_sum;
     uint64_t           ace_k_cnt;
     uint64_t           markov_pf_submitted;
@@ -4987,6 +4991,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.dflash2_conf_thresh    = 0.25f;
     c.dflash2_governor       = true;
     c.dflash2_turbo          = false;
+    c.moe_spec_budget        = 0U;
     return c;
 }
 
@@ -10404,6 +10409,7 @@ static int forward_prefill_chunk_gpu(
             }
         }
         uint32_t cur_slot = 0U;
+        uint32_t df2_refs_start = eng->df2_step_refs_n;
         for (uint32_t u = 0U; u < n_exps; ++u) {
             exps[u].out_slot_base = cur_slot;
             cur_slot += exps[u].cnt;
@@ -10536,10 +10542,122 @@ static int forward_prefill_chunk_gpu(
                 miss_eids[n_misses++] = e->eid;
             }
         }
+        /* Opt-in MoE-Spec expert budget (Track B): drop lowest-scoring draft-only (m>=1) NVMe misses.
+         * Anchor token m == 0 is NEVER modified, guaranteeing exact m == 0 logits (diff=0.00e+00). */
+        if (eng->cfg.moe_spec_budget > 0U && !eng->draft_cache_only &&
+            P >= 2U && P <= SC_SPEC_MAX_VERIFY_M && n_misses > 0U) {
+            const uint32_t B = eng->cfg.moe_spec_budget;
+            const uint32_t n_hits = n_hit_gpu + n_hit_t2 + n_pf_match;
+            eng->moe_spec_layers++;
+            eng->moe_spec_hits_sum     += n_hits;
+            eng->moe_spec_miss_pre_sum += n_misses;
+            if (n_hits + n_misses > B) {
+                struct { uint32_t u; float score; } dmiss[SC_N_EXPERTS];
+                uint32_t n_draft = 0U, anchor_misses = 0U;
+                for (uint32_t i = 0U; i < n_misses; ++i) {
+                    uint32_t u = (uint32_t)eid_to_u[miss_eids[i]];
+                    const sc_pf_exp_t *e = &exps[u];
+                    bool has_anchor = false;
+                    for (uint32_t c = 0U; c < e->cnt; ++c) {
+                        if (e->tok_m[c] == 0U) { has_anchor = true; break; }
+                    }
+                    if (has_anchor) { anchor_misses++; continue; }
+                    float sc = 0.0f;
+                    for (uint32_t c = 0U; c < e->cnt; ++c) {
+                        uint32_t tm = (uint32_t)e->tok_m[c];
+                        float pw = 1.0f;
+                        if (tree) pw = tree->node_prob[tm];
+                        else if (eng->df2_loaded) pw = eng->df2_pos_acc_ema[(tm - 1U < 8U) ? (tm - 1U) : 7U];
+                        sc += e->tok_w[c] * pw;
+                    }
+                    uint32_t ins = n_draft++;
+                    while (ins > 0U && dmiss[ins - 1U].score > sc) {
+                        dmiss[ins] = dmiss[ins - 1U];
+                        ins--;
+                    }
+                    dmiss[ins].u     = u;
+                    dmiss[ins].score = sc;
+                }
+                uint32_t keep_misses = (B > n_hits) ? (B - n_hits) : 0U;
+                uint32_t miss_budget = (keep_misses > anchor_misses) ? keep_misses : anchor_misses;
+                if (n_misses > miss_budget) {
+                    uint32_t n_drop = n_misses - miss_budget;
+                    if (n_drop > n_draft) n_drop = n_draft;
+                    uint8_t dropped_u[SC_N_EXPERTS];
+                    memset(dropped_u, 0, n_exps);
+                    for (uint32_t d = 0U; d < n_drop; ++d) {
+                        uint32_t u = dmiss[d].u;
+                        sc_pf_exp_t *e = &exps[u];
+                        dropped_u[u] = 1U;
+                        e->is_miss   = false;
+                        if (eng->exp_freq[cl][e->eid] >= e->cnt) eng->exp_freq[cl][e->eid] -= e->cnt;
+                        else eng->exp_freq[cl][e->eid] = 0U;
+                        if (e->is_q2k && eng->hobbit_q2k_loads > 0ULL) {
+                            uint32_t orig_len = 0U, q2_tot = 0U;
+                            for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
+                                q2_tot   += e->loc[p].logical_len;
+                                orig_len += eng->gguf->expert_loc[il][e->eid][p].logical_len;
+                            }
+                            eng->hobbit_q2k_loads--;
+                            if (orig_len > q2_tot) {
+                                uint64_t sb = (uint64_t)(orig_len - q2_tot);
+                                eng->hobbit_saved_bytes = (eng->hobbit_saved_bytes >= sb) ? (eng->hobbit_saved_bytes - sb) : 0ULL;
+                            }
+                        }
+                    }
+                    uint32_t dropped_tok_mask = 0U;
+                    for (uint32_t m = 1U; m < P; ++m) {
+                        for (uint32_t k = 0U; k < top_k; ++k) {
+                            if (pf_skip[m][k] != 0U) continue;
+                            int32_t u = eid_to_u[eng->rb_router_ids[m * top_k + k]];
+                            if (u >= 0 && dropped_u[u] != 0U) {
+                                map_bar[m * top_k + k] = UINT32_MAX;
+                                pf_skip[m][k] = 1U;
+                                dropped_tok_mask |= (1U << m);
+                            }
+                        }
+                    }
+                    float kept_w_sum[SC_SPEC_MAX_VERIFY_M];
+                    memset(kept_w_sum, 0, sizeof(kept_w_sum));
+                    for (uint32_t u = 0U; u < n_exps; ++u) {
+                        if (dropped_u[u] != 0U) continue;
+                        const sc_pf_exp_t *e = &exps[u];
+                        for (uint32_t c = 0U; c < e->cnt; ++c) {
+                            uint32_t tm = (uint32_t)e->tok_m[c];
+                            if (tm >= 1U && tm < P) kept_w_sum[tm] += e->tok_w[c];
+                        }
+                    }
+                    for (uint32_t u = 0U; u < n_exps; ++u) {
+                        if (dropped_u[u] != 0U) continue;
+                        sc_pf_exp_t *e = &exps[u];
+                        for (uint32_t c = 0U; c < e->cnt; ++c) {
+                            uint32_t tm = (uint32_t)e->tok_m[c];
+                            if (tm >= 1U && (dropped_tok_mask & (1U << tm)) != 0U && kept_w_sum[tm] > 0.0f) {
+                                e->tok_w[c] /= kept_w_sum[tm];
+                            }
+                        }
+                    }
+                    uint32_t wr = 0U;
+                    for (uint32_t i = 0U; i < n_misses; ++i) {
+                        if (dropped_u[eid_to_u[miss_eids[i]]] == 0U) miss_eids[wr++] = miss_eids[i];
+                    }
+                    n_misses = wr;
+                    if (eng->df2_step_refs_n > df2_refs_start) {
+                        uint32_t rw = df2_refs_start;
+                        for (uint32_t r = df2_refs_start; r < eng->df2_step_refs_n; ++r) {
+                            int32_t u = eid_to_u[eng->df2_step_refs[r].eid];
+                            if (u < 0 || dropped_u[u] == 0U) eng->df2_step_refs[rw++] = eng->df2_step_refs[r];
+                        }
+                        eng->df2_step_refs_n = rw;
+                    }
+                    eng->moe_spec_dropped += n_drop;
+                }
+            }
+        }
         /* Sort NVMe misses by ascending eid (= strictly sequential Shard-1 file offset!) */
         if (n_misses > 1U) qsort(miss_eids, n_misses, sizeof(uint32_t), cmp_pf_exp_eid_asc);
         if (!eng->draft_cache_only && il < eng->n_trunk && P <= SC_SPEC_MAX_VERIFY_M) {
-            eng->step_act_exps  += n_exps;
+            eng->step_act_exps  += n_hit_gpu + n_hit_t2 + n_pf_match + n_misses;
             eng->step_miss_exps += n_misses;
         }
 
@@ -12501,6 +12619,10 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->decode_forwarded_tokens = 0;
     eng->total_expert_lookups = 0;
     eng->experts_pruned       = 0;
+    eng->moe_spec_dropped     = 0;
+    eng->moe_spec_layers      = 0;
+    eng->moe_spec_hits_sum    = 0;
+    eng->moe_spec_miss_pre_sum = 0;
     eng->ace_k_sum            = 0;
     eng->ace_k_cnt            = 0;
     eng->markov_pf_submitted  = 0;
@@ -12654,6 +12776,15 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
                 (unsigned long long)eng->df2_fallback_steps,
                 (unsigned long long)eng->df2_prep_overlaps,
                 (unsigned long long)eng->df2_prep_commits);
+    }
+    if (eng->cfg.moe_spec_budget > 0U) {
+        double ml = (eng->moe_spec_layers > 0ULL) ? (double)eng->moe_spec_layers : 1.0;
+        double ah = (double)eng->moe_spec_hits_sum / ml;
+        double am = (double)eng->moe_spec_miss_pre_sum / ml;
+        double ad = (double)eng->moe_spec_dropped / ml;
+        fprintf(fp, "  moe_spec: budget=%u dropped=%llu layers=%llu avg_hits=%.1f avg_miss_pre=%.1f avg_kept=%.1f\n",
+                eng->cfg.moe_spec_budget, (unsigned long long)eng->moe_spec_dropped,
+                (unsigned long long)eng->moe_spec_layers, ah, am, ah + am - ad);
     }
     if (eng->cfg.enable_profile) {
         double gpu_sum = t.prof_ple_ms + t.prof_hc_ms + t.prof_deltanet_ms + t.prof_qsa_ms +
