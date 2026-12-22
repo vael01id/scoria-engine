@@ -3289,7 +3289,7 @@ static uint32_t submit_next_layer_prefetches(
     bool          *st_used,
     uint32_t       budget
 ) {
-    if (!eng->markov_active || il + 1U >= eng->n_trunk || budget == 0U) return 0U;
+    if ((!eng->markov_active && !has_lookahead) || il + 1U >= eng->n_trunk || budget == 0U) return 0U;
     const uint32_t next_il = il + 1U;
     const uint32_t next_cl = cache_layer_id(eng, next_il);
     const uint32_t n_exp   = eng->hp.n_experts;
@@ -3328,7 +3328,7 @@ static uint32_t submit_next_layer_prefetches(
                 if (!dup) { cand_w[n_cand] = pf_w[m][k]; cands[n_cand++] = pe; }
             }
         }
-    } else {
+    } else if (eng->markov_active) {
         /* 2. Fallback to multi-rank uncached Markov transitions when lookahead is inactive */
         if (eng->mk_gate_paused) {
             if (!eng->mk_gate_probing) {
@@ -7445,15 +7445,17 @@ static int run_gpu_layer(
 
     /* ---- Phase A: [PLE] + HC Attn Mix + (DeltaNet OR QSA w/ GPU KV Store) + HC Combine + HC FFN Mix + MoE Router ---- */
     const bool draft_co = eng->draft_cache_only;
-    const bool df2_la_boost = eng->df2_loaded && eng->df2_governor && (M >= 4U);
-    const bool use_la = !draft_co && eng->markov_active && (eng->cfg.lookahead_router || df2_la_boost) && (il + 1U < eng->n_trunk);
+    const bool df2_la_boost = eng->df2_loaded && (M >= 4U);
+    const bool use_la_cfg = !draft_co && eng->markov_active && eng->cfg.lookahead_router && (il + 1U < eng->n_trunk);
     const bool use_cbs = eng->has_phase_a_cbs && (il < SC_N_LAYERS) && (M >= 1U && M <= SC_MAX_BATCH_GPU);
     const bool use_gpu_sched = !draft_co && use_cbs && (eng->cfg.prune_miss_thresh == 0.0f) &&
                                (hp->n_experts_used <= 16U) && (layer_n_experts(eng, il) <= SC_N_EXPERTS) &&
                                (eng->pending_xfer_wait == 0ULL);
     const bool use_post_cb   = use_gpu_sched;
-    const bool use_async_la  = use_la && use_gpu_sched;
-    const bool use_sync_la   = use_la && !use_gpu_sched;
+    const bool use_async_la  = (use_la_cfg || (df2_la_boost && !draft_co && (il + 1U < eng->n_trunk))) && use_gpu_sched;
+    const bool use_sync_la   = use_la_cfg && !use_gpu_sched;
+    const bool use_la        = use_async_la || use_sync_la;
+    (void)use_la;
     bool has_prev_moe_ts = false, has_prev_ind_ts = false;
     uint32_t prev_moe_ts_pairs = 0U, prev_ind_ts_q0 = 0U;
     VkCommandBuffer cmd = take_or_begin_cmd(eng, &has_prev_moe_ts, &prev_moe_ts_pairs, &has_prev_ind_ts, &prev_ind_ts_q0);
@@ -8279,7 +8281,7 @@ static int run_gpu_layer(
     }
 
     /* Submit high-confidence L+1 Residual-Lookahead (+ Markov fallback) prefetches early when current layer QD is low */
-    const bool do_markov_pf = !draft_co && eng->markov_active && (il + 1U < eng->n_trunk);
+    const bool do_markov_pf = !draft_co && (eng->markov_active || use_async_la) && (il + 1U < eng->n_trunk);
     bool pf_early_done = false;
     const uint32_t early_qd_cap = use_async_la ? 1U : 2U;
     if (do_markov_pf && n_miss_io <= early_qd_cap) {

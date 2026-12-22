@@ -1917,18 +1917,19 @@ int sc_spec_step(
 
     /* 1. Phase 6 / P4-4 SuffixDecoding Tree or O(1) Prompt-Lookup N-gram draft */
     uint32_t k_pld = 0U;
+    const bool pld_guarded = has_mtp || has_df2;
     if (pld_k > 0U && ctx->cfg.enable_prompt_lookup) {
-        if (has_mtp && ctx->pld_cooldown > 0U) {
+        if (pld_guarded && ctx->pld_cooldown > 0U) {
             ctx->pld_cooldown--;
         } else {
-            uint32_t eff_pld_k = (has_mtp && ctx->cur_pld_k > 0U && ctx->cur_pld_k <= pld_k)
+            uint32_t eff_pld_k = (pld_guarded && ctx->cur_pld_k > 0U && ctx->cur_pld_k <= pld_k)
                                ? ctx->cur_pld_k : pld_k;
-            if (has_mtp && ctx->sam && ctx->sam->match_len >= 6U && eff_pld_k < pld_k) {
+            if (pld_guarded && ctx->sam && ctx->sam->match_len >= 6U && eff_pld_k < pld_k) {
                 eff_pld_k = pld_k;
             }
             k_drafted = ctx->suffix_tree
-                      ? st_lookup(ctx, eff_pld_k, batch + 1U, has_mtp)
-                      : pld_lookup_fast(ctx, eff_pld_k, batch + 1U, has_mtp);
+                      ? st_lookup(ctx, eff_pld_k, batch + 1U, pld_guarded)
+                      : pld_lookup_fast(ctx, eff_pld_k, batch + 1U, pld_guarded);
             k_pld     = k_drafted;
             if (k_drafted > 0U) {
                 draft_source = SC_DRAFT_PLD;
@@ -2547,7 +2548,7 @@ verify_done:
         ctx->be.dflash2_outcome(ctx->be.ctx, k_df2, acc_df2);
     }
 
-    if (has_mtp && k_pld > 0U) {
+    if ((has_mtp || has_df2) && k_pld > 0U) {
         const float prate = (float)acc_pld / (float)k_pld;
         ctx->pld_ema = 0.7f * ctx->pld_ema + 0.3f * prate;
         if (ctx->pld_ema < 0.55f && ctx->cur_pld_k > 1U) {
