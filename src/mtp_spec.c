@@ -146,6 +146,8 @@ struct sc_spec_ctx {
     uint32_t  cur_pld_k;
     uint32_t  pld_cooldown;
     float     ema_accept;
+    float     mtp_fb_acc_ema;
+    uint32_t  mtp_fb_steps;
     float     pld_ema;
     uint64_t  rng;
 
@@ -1464,6 +1466,7 @@ int sc_spec_create(
     ctx->be  = *backend;
     ctx->cfg = cfg ? *cfg : sc_spec_default_config();
     if (ctx->cfg.max_draft_k > SC_MTP_MAX_K) ctx->cfg.max_draft_k = SC_MTP_MAX_K;
+    if (ctx->cfg.dflash2_fb_max_k > SC_MTP_MAX_K) ctx->cfg.dflash2_fb_max_k = SC_MTP_MAX_K;
     if (ctx->cfg.pld_max_k > SC_SPEC_MAX_K)  ctx->cfg.pld_max_k   = SC_SPEC_MAX_K;
     if (ctx->cfg.pld_window == 0U)           ctx->cfg.pld_window  = 4096U;
     if (ctx->cfg.ema_alpha <= 0.0f || ctx->cfg.ema_alpha > 1.0f) ctx->cfg.ema_alpha = 0.2f;
@@ -1477,6 +1480,8 @@ int sc_spec_create(
         ctx->cur_k = ctx->cfg.max_draft_k;
     }
     ctx->ema_accept = 0.6f;
+    ctx->mtp_fb_acc_ema = 0.60f;
+    ctx->mtp_fb_steps = 0U;
 
     const size_t max_batch = (size_t)(1U + SC_SPEC_MAX_K);
     ctx->logits_all   = (float *)malloc(max_batch * (size_t)ctx->be.vocab_size * sizeof(float));
@@ -1565,6 +1570,8 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->df2_accepted    = 0ULL;
     ctx->replay_count    = 0ULL;
     ctx->ema_accept      = 0.6f;
+    ctx->mtp_fb_acc_ema  = 0.60f;
+    ctx->mtp_fb_steps    = 0U;
     ctx->pld_ema        = 0.7f;
     ctx->pld_cooldown   = 0U;
     ctx->cur_pld_k      = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
@@ -2086,8 +2093,15 @@ int sc_spec_step(
                                        ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
                                        : (use_gpu_topk ? (ctx->be.mtp_step_topk != NULL) : (ctx->be.mtp_step != NULL))) &&
                                   (ctx->be.h_dim == 0U || ctx->has_last_h);
+    uint32_t fb_k = 1U;
+    if (can_mtp_fallback && ctx->cfg.dflash2_fb_max_k > 1U) {
+        if (ctx->mtp_fb_acc_ema >= 0.78f && ctx->cfg.dflash2_fb_max_k >= 3U) fb_k = 3U;
+        else if (ctx->mtp_fb_acc_ema >= 0.62f) fb_k = 2U;
+    }
     const bool     eff_has_mtp = has_mtp || can_mtp_fallback;
-    const uint32_t eff_cur_k   = has_mtp ? ctx->cur_k : (can_mtp_fallback ? 1U : 0U);
+    const uint32_t eff_cur_k   = can_mtp_fallback
+                               ? ((has_mtp && ctx->cur_k > fb_k) ? ctx->cur_k : fb_k)
+                               : (has_mtp ? ctx->cur_k : 0U);
     uint32_t k_mtp_ran = 0U;
     float eff_evict_penalty = ctx->cfg.evict_miss_penalty;
     bool  eff_evict_set = false;
@@ -2627,6 +2641,11 @@ verify_done:
         }
     }
 
+    if (can_mtp_fallback && k_mtp > 0U) {
+        const float fb_rate = (float)acc_mtp / (float)k_mtp;
+        ctx->mtp_fb_acc_ema = 0.85f * ctx->mtp_fb_acc_ema + 0.15f * fb_rate;
+        ctx->mtp_fb_steps++;
+    }
     if (!used_df2 && ctx->cfg.adaptive_k && ctx->cfg.max_draft_k > 1U && k_drafted > 0U) {
         const float rate = (float)accepted / (float)k_drafted;
         ctx->ema_accept  = (1.0f - ctx->cfg.ema_alpha) * ctx->ema_accept + ctx->cfg.ema_alpha * rate;

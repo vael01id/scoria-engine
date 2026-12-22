@@ -172,6 +172,7 @@ typedef struct {
     uint32_t dflash2_max_k;        /* DF-3 DFlash2 block draft depth 0=OFF, 1..7 */
     float    dflash2_conf_thresh;  /* DF-3/4 cumulative CandidateSelector confidence cutoff (<=0 = OFF) */
     bool     dflash2_tree;         /* DDTree branching draft verify (default OFF) */
+    uint32_t dflash2_fb_max_k;     /* DF-4 adaptive blk.40 fallback max depth (0 -> 1, 1..SC_MTP_MAX_K) */
 } sc_spec_config_t;
 
 typedef struct {

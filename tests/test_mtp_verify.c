@@ -2534,6 +2534,105 @@ static void test_p9_1_sam_and_m17(void) {
     printf("PASS: P9-1 SAM-Decoding (k=1..16, wrap safety, M=17 lossless rollback=0.0e+00)\n");
 }
 
+static int mock_df2_govern_fb(void *ctx, uint32_t req_k, uint32_t *out_k_cap, bool *out_fallback) {
+    (void)ctx;
+    (void)req_k;
+    *out_k_cap = 0U;
+    *out_fallback = true;
+    return 0;
+}
+
+static int mock_df2_draft_unused(void *ctx, int32_t anchor_tok, uint32_t max_k,
+                                 uint32_t h_slot, int32_t *ids, float *confs, uint32_t *out_k) {
+    (void)ctx; (void)anchor_tok; (void)max_k; (void)h_slot; (void)ids; (void)confs;
+    if (out_k) *out_k = 0U;
+    return -1;
+}
+
+static void test_df2_fb_adaptive_k(void) {
+    for (int base_k = 0; base_k <= 1; ++base_k) {
+        mock_model_t *m_spec = mock_create();
+        mock_model_t *m_gold = mock_create();
+        m_spec->mtp_mode = 1;
+        mock_reset(m_spec);
+        mock_reset(m_gold);
+
+        int32_t prompt[4] = { 3, 7, 11, 15 };
+        float h_last[MOCK_DIM];
+        for (int i = 0; i < 3; ++i) {
+            mock_step_one(m_spec, prompt[i], NULL, h_last);
+            mock_step_one(m_gold, prompt[i], NULL, NULL);
+        }
+        mock_state_t snap;
+        sc_spec_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx = m_spec; be.vocab_size = MOCK_VOCAB; be.h_dim = MOCK_DIM; be.snap = &snap;
+        be.forward_batch = mock_forward_batch;
+        be.mtp_step = mock_mtp_step;
+        be.state_capture = mock_state_capture;
+        be.state_restore = mock_state_restore;
+        be.state_truncate = mock_state_truncate;
+        be.dflash2_draft_block = mock_df2_draft_unused;
+        be.dflash2_govern = mock_df2_govern_fb;
+
+        sc_spec_config_t cfg = sc_spec_default_config();
+        cfg.max_draft_k = (uint32_t)base_k;
+        cfg.adaptive_k = false;
+        cfg.enable_prompt_lookup = false;
+        cfg.dflash2_max_k = 7U;
+        cfg.dflash2_fb_max_k = 3U;
+        sc_spec_ctx_t *spec = NULL;
+        CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "df2-fb create");
+        CHECK(sc_spec_reset(spec, prompt, 3U, 3U, h_last) == 0, "df2-fb reset");
+
+        sc_spec_sample_params_t sp = { 0.0f, 0, 1.0f, 1.0f, 0.0f };
+        int32_t cur = prompt[3], out[1U + SC_SPEC_MAX_K];
+        sc_spec_step_info_t info;
+        uint32_t max_seen = 0U;
+        for (int s = 0; s < 8; ++s) {
+            m_spec->mtp_draft_step = 0U;
+            int ne = sc_spec_step(spec, cur, &sp, out, &info);
+            CHECK(ne >= 1, "df2-fb step >= 1");
+            if (info.k_drafted > max_seen) max_seen = info.k_drafted;
+            float log_g[MOCK_VOCAB];
+            mock_step_one(m_gold, cur, log_g, NULL);
+            for (int j = 0; j < ne; ++j) {
+                int32_t g = sc_spec_sample_logits(spec, log_g, &sp);
+                CHECK(out[j] == g, "df2-fb base_k=%d step=%d tok[%d] mismatch: %d != %d", base_k, s, j, out[j], g);
+                if (j + 1 < ne) mock_step_one(m_gold, out[j], log_g, NULL);
+            }
+            cur = out[ne - 1];
+        }
+        CHECK(max_seen == 3U, "df2-fb base_k=%d expected ramp to k=3, got max=%u", base_k, max_seen);
+        CHECK(state_max_diff(&m_spec->st, &m_gold->st) == 0.0f, "df2-fb base_k=%d accept state diff != 0", base_k);
+
+        m_spec->mtp_mode = 2; /* Force rejects: must drop back to k=1 and stay bit-exact */
+        uint32_t min_seen = 99U;
+        for (int s = 0; s < 10; ++s) {
+            m_spec->mtp_draft_step = 0U;
+            int ne = sc_spec_step(spec, cur, &sp, out, &info);
+            CHECK(ne == 1, "df2-fb reject expected ne=1, got %d", ne);
+            if (info.k_drafted < min_seen) min_seen = info.k_drafted;
+            float log_g[MOCK_VOCAB];
+            mock_step_one(m_gold, cur, log_g, NULL);
+            int32_t g = sc_spec_sample_logits(spec, log_g, &sp);
+            CHECK(out[0] == g, "df2-fb reject base_k=%d step=%d mismatch", base_k, s);
+            cur = out[0];
+        }
+        CHECK(min_seen == 1U, "df2-fb base_k=%d expected drop to k=1, got min=%u", base_k, min_seen);
+        CHECK(state_max_diff(&m_spec->st, &m_gold->st) == 0.0f, "df2-fb base_k=%d reject rollback diff != 0", base_k);
+
+        sc_spec_stats_t st;
+        sc_spec_get_stats(spec, &st);
+        CHECK(fabsf(st.ema_accept_rate - 0.6f) < 1e-6f, "df2-fb polluted ctx->ema_accept: %.4f", st.ema_accept_rate);
+
+        sc_spec_free(spec);
+        mock_destroy(m_spec);
+        mock_destroy(m_gold);
+    }
+    printf("PASS: DF-4 adaptive blk.40 fallback (base_k=0/1, ramp 1->3->1, lossless diff=0.0e+00)\n");
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -2549,6 +2648,7 @@ int main(void) {
     test_p8_1_gpu_topk_spec();
     test_p8_3_stoch_mtp_evict_self_draft_pld();
     test_p9_1_sam_and_m17();
+    test_df2_fb_adaptive_k();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

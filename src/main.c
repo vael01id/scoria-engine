@@ -2600,6 +2600,7 @@ static void print_usage(void) {
         "  --dflash2-max-k <1..7>   Max drafted tokens per DFlash2 block (default 7)\n"
         "  --dflash2-conf-thresh <f> Cumulative confidence cutoff (default 0.25; 0=OFF)\n"
         "  --dflash2-governor <0|1> DF-4 miss-risk roofline governor (default 1)\n"
+        "  --df2-fb-max-k <1..5>    DF-4 adaptive blk.40 fallback max depth (default 1)\n"
         "  --dflash2-turbo          DF-4 opt-in tail-slot Q3_S shadow read (default OFF)\n"
         "  --moe-spec-budget <B>    Opt-in near-lossless expert cap for M=2..17 misses (0=OFF, m=0 exact)\n"
         "  --adaptive-k             Adaptive MTP K via EMA acceptance rate\n"
@@ -3024,6 +3025,10 @@ int main(int argc, char **argv) {
             if (ecfg.dflash2_conf_thresh < 0.0f) ecfg.dflash2_conf_thresh = 0.0f;
         } else if (strcmp(argv[i], "--dflash2-governor") == 0 && i + 1 < argc) {
             ecfg.dflash2_governor = (strtoul(argv[++i], NULL, 10) != 0UL);
+        } else if (strcmp(argv[i], "--df2-fb-max-k") == 0 && i + 1 < argc) {
+            scfg.dflash2_fb_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (scfg.dflash2_fb_max_k < 1U) scfg.dflash2_fb_max_k = 1U;
+            if (scfg.dflash2_fb_max_k > SC_MTP_MAX_K) scfg.dflash2_fb_max_k = SC_MTP_MAX_K;
         } else if (strcmp(argv[i], "--dflash2-turbo") == 0) {
             ecfg.dflash2_turbo = true;
         } else if (strcmp(argv[i], "--dflash2-tree") == 0 && i + 1 < argc) {
@@ -3173,6 +3178,7 @@ int main(int argc, char **argv) {
     uint32_t df2_k = scfg.dflash2_max_k;
     uint32_t max_ck = (scfg.max_draft_k > pld_k) ? scfg.max_draft_k : pld_k;
     if (df2_k > max_ck) max_ck = df2_k;
+    if (df2_k > 0U && scfg.dflash2_fb_max_k > max_ck) max_ck = scfg.dflash2_fb_max_k;
     if (scfg.dflash2_tree && df2_k > 0U && max_ck < df2_k + 1U) max_ck = df2_k + 1U;
     if (scfg.self_draft_k > max_ck) max_ck = scfg.self_draft_k;
     if (max_ck > 0U && max_ck < 3U) max_ck = 3U; /* P6-5 Token Recycling extends k_drafted up to 3 (M <= 4) */
