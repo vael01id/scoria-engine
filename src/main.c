@@ -147,6 +147,10 @@ static void vk_df2_outcome(void *ctx, uint32_t k_drafted, uint32_t accepted) {
     sc_engine_df2_record_outcome((sc_engine_t *)ctx, k_drafted, accepted);
 }
 
+static uint32_t vk_df2_select_k(void *ctx, const float *p_sel, uint32_t k_drafted, float conf_thresh) {
+    return sc_engine_df2_select_k((sc_engine_t *)ctx, p_sel, k_drafted, conf_thresh);
+}
+
 static int vk_fb_topk(
     void                          *ctx,
     const int32_t                 *tokens,
@@ -3178,7 +3182,8 @@ int main(int argc, char **argv) {
         .dflash2_draft_block         = sc_engine_has_dflash2(app.eng) ? vk_df2_draft_block : NULL,
         .dflash2_commit              = sc_engine_has_dflash2(app.eng) ? vk_df2_commit : NULL,
         .dflash2_govern              = sc_engine_has_dflash2(app.eng) ? vk_df2_govern : NULL,
-        .dflash2_outcome             = sc_engine_has_dflash2(app.eng) ? vk_df2_outcome : NULL
+        .dflash2_outcome             = sc_engine_has_dflash2(app.eng) ? vk_df2_outcome : NULL,
+        .dflash2_select_k            = sc_engine_has_dflash2(app.eng) ? vk_df2_select_k : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");

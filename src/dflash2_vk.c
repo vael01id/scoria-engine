@@ -186,6 +186,25 @@ static void cmd_grouped_conv(sc_df2_vk_t *df2, VkCommandBuffer cmd,
     sc_vk_cmd_dispatch(cmd, &df2->p_df2_conv, &pc, M, 1U, 1U);
 }
 
+static void cmd_gather_taps(sc_df2_vk_t *df2, VkCommandBuffer cmd,
+                            VkDeviceAddress planar_taps_bda, VkDeviceAddress dst_interleaved,
+                            uint32_t stride_toks, uint32_t M) {
+    const uint32_t total = M * df2->hdr.n_taps * df2->hdr.hidden_size;
+    df2_pc_conv_t pc = {
+        .x_bda      = planar_taps_bda,
+        .res_bda    = 0ULL,
+        .w_bda      = 0ULL,
+        .out_bda    = dst_interleaved,
+        .M          = M,
+        .H          = df2->hdr.hidden_size,
+        .block_size = df2->hdr.block_size,
+        .taps       = df2->hdr.n_taps,
+        .group_size = stride_toks,
+        .mode       = 4U
+    };
+    sc_vk_cmd_dispatch(cmd, &df2->p_df2_conv, &pc, (total + 255U) / 256U, 1U, 1U);
+}
+
 static void cmd_swiglu(sc_df2_vk_t *df2, VkCommandBuffer cmd,
                        VkDeviceAddress gate, VkDeviceAddress up,
                        VkDeviceAddress out, uint32_t total) {
@@ -402,10 +421,14 @@ int sc_df2_vk_init(
     const uint64_t inter_q8_b  = (uint64_t)B_max * (I >> 5U) * 36ULL;
     const uint64_t sel_h_b     = (uint64_t)B_max * out->hdr.selector_rank * 4ULL;
     const uint64_t inv_freq_b  = (uint64_t)(D_h >> 1U) * 4ULL;
+    const uint32_t prep_max_m  = 17U; /* matches SC_SPEC_MAX_VERIFY_M */
+    out->prep_max_m            = prep_max_m;
+    const uint64_t prep_kv_b   = (uint64_t)prep_max_m * n_kv * D_h * 4ULL;
     const uint64_t scr_need =
         inv_freq_b + tap_bytes + tap_q8_b + 6ULL * h_bytes + 2ULL * h_q8_b +
         delta_bytes + h_bytes + 2ULL * kv_f32_b + h_bytes +
-        3ULL * inter_b + inter_q8_b + h_bytes + sel_h_b + 16384ULL;
+        3ULL * inter_b + inter_q8_b + h_bytes + sel_h_b +
+        2ULL * (uint64_t)L * prep_kv_b + 16384ULL;
     const uint64_t scr_sz = (scr_need + 4095ULL) & ~4095ULL;
 
     if (!sc_vk_slab_alloc(vk, w_sz, SC_VK_MEM_DEVICE_LOCAL, 0, &out->weight_slab) ||
@@ -445,6 +468,10 @@ int sc_df2_vk_init(
     ok_s &= sc_vk_slab_suballoc(&out->scratch_slab, inter_q8_b,  64ULL, NULL, &out->bda_swiglu_q8,  NULL);
     ok_s &= sc_vk_slab_suballoc(&out->scratch_slab, h_bytes,     64ULL, NULL, &out->bda_sub_out,    NULL);
     ok_s &= sc_vk_slab_suballoc(&out->scratch_slab, sel_h_b,     64ULL, NULL, &out->bda_sel_h,      NULL);
+    for (uint32_t l = 0U; l < L; ++l) {
+        ok_s &= sc_vk_slab_suballoc(&out->scratch_slab, prep_kv_b, 64ULL, NULL, &out->bda_prep_k[l], NULL);
+        ok_s &= sc_vk_slab_suballoc(&out->scratch_slab, prep_kv_b, 64ULL, NULL, &out->bda_prep_v[l], NULL);
+    }
     if (!ok_s) {
         df2_vk_err(err_buf, err_cap, "scratch_slab suballoc overflow");
         sc_df2_close(&pack);
@@ -556,6 +583,76 @@ void sc_df2_vk_reset_kv(sc_df2_vk_t *df2) {
 
 void sc_df2_vk_set_kv_pos(sc_df2_vk_t *df2, uint32_t new_pos) {
     if (df2 && new_pos <= df2->kv_pos) df2->kv_pos = new_pos;
+}
+
+int sc_df2_vk_cmd_prepare_context_planar(
+    sc_df2_vk_t    *df2,
+    VkCommandBuffer cmd,
+    VkDeviceAddress planar_taps_bda,
+    uint32_t        stride_toks,
+    uint32_t        n_ctx,
+    uint32_t        pos0
+) {
+    if (!df2 || cmd == VK_NULL_HANDLE || planar_taps_bda == 0ULL ||
+        n_ctx == 0U || n_ctx > df2->prep_max_m || stride_toks < n_ctx) {
+        return -1;
+    }
+    const uint32_t H = df2->hdr.hidden_size;
+    const uint32_t tap_dim = df2->hdr.n_taps * H;
+    const uint32_t L = df2->hdr.n_layers;
+    const uint64_t kv_row_b = (uint64_t)df2->hdr.n_heads_kv * df2->hdr.head_dim * 4ULL;
+
+    for (uint32_t done = 0U; done < n_ctx; ) {
+        uint32_t m = n_ctx - done;
+        if (m > df2->max_batch) m = df2->max_batch;
+        if (m > 16U) m = 16U; /* gemm_q4_k/q8_0 TILE_M64=0 cap */
+        if (done > 0U) sc_vk_cmd_barrier_compute(cmd);
+
+        /* Gather planar [n_taps, stride_toks, H] slice starting at token `done` */
+        cmd_gather_taps(df2, cmd, planar_taps_bda + (uint64_t)done * (uint64_t)H * 4ULL,
+                        df2->bda_ctx_taps, stride_toks, m);
+        sc_vk_cmd_barrier_compute(cmd);
+
+        cmd_quant_q8_1(df2, cmd, df2->bda_ctx_taps, df2->bda_ctx_q8, tap_dim, m);
+        sc_vk_cmd_barrier_compute(cmd);
+        cmd_gemm_quant(df2, cmd, &df2->fc, df2->bda_ctx_q8, df2->bda_h, m);
+        sc_vk_cmd_barrier_compute(cmd);
+        cmd_rmsnorm(df2, cmd, df2->bda_h, 0ULL, df2->hidden_norm, df2->bda_ctx_h, m, H, false);
+        sc_vk_cmd_barrier_compute(cmd);
+
+        cmd_quant_q8_1(df2, cmd, df2->bda_ctx_h, df2->bda_h_q8, H, m);
+        sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t l = 0U; l < L; ++l) {
+            const sc_df2_vk_layer_t *ly = &df2->layers[l];
+            const VkDeviceAddress pk = df2->bda_prep_k[l] + (uint64_t)done * kv_row_b;
+            const VkDeviceAddress pv = df2->bda_prep_v[l] + (uint64_t)done * kv_row_b;
+            cmd_gemm_quant(df2, cmd, &ly->k_proj, df2->bda_h_q8, df2->bda_k, m);
+            cmd_gemm_quant(df2, cmd, &ly->v_proj, df2->bda_h_q8, pv, m);
+            sc_vk_cmd_barrier_compute(cmd);
+            cmd_qk_norm_rope(df2, cmd, df2->bda_k, ly->k_norm, pk,
+                             0ULL, df2->hdr.n_heads_kv, m, pos0 + done);
+            sc_vk_cmd_barrier_compute(cmd);
+        }
+        done += m;
+    }
+    return 0;
+}
+
+int sc_df2_vk_cmd_commit_prepared_kv(
+    sc_df2_vk_t    *df2,
+    VkCommandBuffer cmd,
+    uint32_t        n_verified,
+    uint32_t        pos0
+) {
+    if (!df2 || cmd == VK_NULL_HANDLE || n_verified == 0U || n_verified > df2->prep_max_m) {
+        return -1;
+    }
+    const uint32_t L = df2->hdr.n_layers;
+    for (uint32_t l = 0U; l < L; ++l) {
+        cmd_v_store(df2, cmd, df2->bda_prep_k[l], df2->k_cache_bda[l], n_verified, pos0);
+        cmd_v_store(df2, cmd, df2->bda_prep_v[l], df2->v_cache_bda[l], n_verified, pos0);
+    }
+    return 0;
 }
 
 int sc_df2_vk_ingest_context(

@@ -80,6 +80,11 @@ typedef struct {
     VkDeviceAddress   k_cache_bda[SC_DF2_MAX_LAYERS];
     VkDeviceAddress   v_cache_bda[SC_DF2_MAX_LAYERS];
 
+    /* DF-4 Mod #1: pre-staged F32 context K/V for L36-39 pipeline overlap ([prep_max_m, n_kv, head_dim]) */
+    VkDeviceAddress   bda_prep_k[SC_DF2_MAX_LAYERS];
+    VkDeviceAddress   bda_prep_v[SC_DF2_MAX_LAYERS];
+    uint32_t          prep_max_m;
+
     /* Scratch BDAs inside scratch_slab */
     VkDeviceAddress   bda_inv_freq;    /* F32 [head_dim / 2] */
     VkDeviceAddress   bda_ctx_taps;    /* F32 [B_max, n_taps * H] */
@@ -132,6 +137,32 @@ void sc_df2_vk_reset_kv(sc_df2_vk_t *df2);
 
 /* Roll back committed KV cursor (never grows past current kv_pos). */
 void sc_df2_vk_set_kv_pos(sc_df2_vk_t *df2, uint32_t new_pos);
+
+/*
+ * DF-4 Mod #1: Record GPU-direct context feature fusion (fc + hidden_norm) and
+ * 5-layer K_ctx/V_ctx projection (with k_norm + NeoX RoPE) from planar trunk taps
+ * [n_taps, stride_toks, H] into internal staged buffers (bda_prep_k/v) WITHOUT
+ * mutating the sliding-window KV ring cache. Safe to overlap with trunk L36..39 I/O.
+ */
+int sc_df2_vk_cmd_prepare_context_planar(
+    sc_df2_vk_t    *df2,
+    VkCommandBuffer cmd,
+    VkDeviceAddress planar_taps_bda,
+    uint32_t        stride_toks,
+    uint32_t        n_ctx,
+    uint32_t        pos0
+);
+
+/*
+ * DF-4 Mod #1: Commit the first n_verified rows from bda_prep_k/v into the F16
+ * sliding-window KV ring cache starting at pos0 (exact IEEE-754 RTE F16 store).
+ */
+int sc_df2_vk_cmd_commit_prepared_kv(
+    sc_df2_vk_t    *df2,
+    VkCommandBuffer cmd,
+    uint32_t        n_verified,
+    uint32_t        pos0
+);
 
 /*
  * Materialize n_ctx tokens of concatenated trunk hidden-state taps

@@ -142,6 +142,7 @@ typedef struct sc_spec_backend {
     /* DFlash2 DF-4 closed-loop miss-risk governor (returns 0; sets *out_fallback=1 for blk.40) */
     int (*dflash2_govern)(void *ctx, uint32_t req_k, uint32_t *out_k_cap, bool *out_fallback);
     void (*dflash2_outcome)(void *ctx, uint32_t k_drafted, uint32_t accepted);
+    uint32_t (*dflash2_select_k)(void *ctx, const float *p_sel, uint32_t k_drafted, float conf_thresh);
 } sc_spec_backend_t;
 
 typedef struct {

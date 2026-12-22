@@ -146,6 +146,12 @@ int      sc_engine_df2_govern(
     bool        *out_use_fallback
 );
 void     sc_engine_df2_record_outcome(sc_engine_t *eng, uint32_t k_drafted, uint32_t accepted);
+uint32_t sc_engine_df2_select_k(
+    sc_engine_t *eng,
+    const float *p_sel,
+    uint32_t     k_drafted,
+    float        conf_thresh
+);
 
 const sc_hparams_t *sc_engine_hparams(const sc_engine_t *eng);
 uint32_t            sc_engine_pos(const sc_engine_t *eng);

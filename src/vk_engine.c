@@ -958,6 +958,24 @@ struct sc_engine {
     uint32_t           df2_fallback_left;
     uint64_t           df2_gov_trunc;
     uint64_t           df2_fallback_steps;
+    /* DF-4 Mod #1: L36-39 zero-cost pipeline overlap */
+    uint32_t           df2_last_tap_il;
+    bool               df2_taps_ready;
+    bool               df2_prep_valid;
+    uint32_t           df2_prep_pos;
+    uint32_t           df2_prep_m;
+    uint64_t           df2_prep_overlaps;
+    uint64_t           df2_prep_commits;
+    /* DF-4 Mod #3: calibrated confidence + roofline truncation */
+    float              df2_pos_acc_ema[8];
+    float              df2_draft_ms_ema;
+    float              df2_uniq_exp_ema[9];
+    float              df2_miss_ms_ema;
+    float              df2_moe_gpu_per_u_ema;
+    float              df2_dense_base_ms_ema;
+    double             df2_step_io_ms0;
+    double             df2_step_gpu_ms0;
+    double             df2_step_t0_ms;
 
     /* Fixed sub-allocations in bar_slab (heap[2], CPU->GPU) */
     uint64_t           bar_res_off;
@@ -4615,6 +4633,16 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         eng->df2_governor = eng->cfg.dflash2_governor;
         eng->df2_turbo    = eng->cfg.dflash2_turbo;
         eng->df2_al_ema   = 3.5f;
+        {
+            static const float k_pos_prior[8] = { 0.80f, 0.72f, 0.65f, 0.58f, 0.52f, 0.46f, 0.40f, 0.35f };
+            static const float k_u_prior[9]   = { 0.0f, 8.0f, 13.5f, 18.0f, 22.0f, 25.5f, 28.5f, 31.2f, 33.8f };
+            memcpy(eng->df2_pos_acc_ema,  k_pos_prior, sizeof(k_pos_prior));
+            memcpy(eng->df2_uniq_exp_ema, k_u_prior,   sizeof(k_u_prior));
+        }
+        eng->df2_draft_ms_ema      = 9.0f;
+        eng->df2_miss_ms_ema       = 1.1f;
+        eng->df2_moe_gpu_per_u_ema = 0.045f;
+        eng->df2_dense_base_ms_ema = 38.0f;
         fprintf(stderr, "[scoria] dflash2 loaded: dev=%.1f MiB host=%.1f MiB (block=%u max_k=%u taps=%u gov=%d turbo=%d)\n",
                 (double)sc_df2_vk_device_bytes(&eng->df2) / 1048576.0,
                 (double)sc_df2_vk_host_bytes(&eng->df2) / 1048576.0,
@@ -5239,6 +5267,8 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     eng->mtp_pos             = 0U;
     eng->kv_len              = 0U;
     eng->df2_synced_pos      = 0U;
+    eng->df2_taps_ready      = false;
+    eng->df2_prep_valid      = false;
     if (eng->df2_loaded) sc_df2_vk_reset_kv(&eng->df2);
     eng->ple_prev_tok[0]     = -1;
     eng->ple_prev_tok[1]     = -1;
@@ -7510,6 +7540,11 @@ static int run_gpu_layer(
                 };
                 vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_tap);
                 sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                if (eng->df2_loaded && !eng->draft_cache_only && il == eng->df2_last_tap_il) {
+                    eng->df2_taps_ready = true;
+                    eng->df2_prep_pos   = pos;
+                    eng->df2_prep_m     = M;
+                }
                 break;
             }
         }
@@ -8328,6 +8363,23 @@ static int run_gpu_layer(
             moe_ts_pairs++;
             cmd = VK_NULL_HANDLE;
         }
+        /* DF-4 Mod #1: Hide DFlash2 context fusion (fc + hidden_norm + 5L K/V) inside L36-39 MoE_IO wait! */
+        if (eng->df2_loaded && eng->df2_taps_ready && !eng->draft_cache_only &&
+            n_miss_io > 0U && eng->df2.kv_pos == eng->df2_prep_pos) {
+            VkCommandBuffer pcmd = comp_begin(eng);
+            cmd_barrier_compute_to_all(pcmd);
+            if (sc_df2_vk_cmd_prepare_context_planar(&eng->df2, pcmd, eng->bda_df2_taps,
+                                                     SC_SPEC_MAX_VERIFY_M, eng->df2_prep_m,
+                                                     eng->df2_prep_pos) == 0) {
+                cmd_barrier_compute_to_all(pcmd);
+                (void)comp_submit(eng, pcmd, VK_NULL_HANDLE, 0);
+                eng->df2_taps_ready = false;
+                eng->df2_prep_valid = true;
+                eng->df2_prep_overlaps++;
+            } else {
+                sc_vk_cmd_free_one(&eng->vk, false, pcmd);
+            }
+        }
 
         uint32_t remain_io = n_miss_io;
         if (n_t2 > 0U) {
@@ -8727,6 +8779,22 @@ static int forward_chunk_gpu(
         if (rc != 0) { flush_open_cmd(eng); return rc; }
         if (eng->layers[il].has_ple) has_ple_pending = false;
     }
+    /* DF-4 Mod #1 fallback: if L36-39 had zero NVMe misses, record context prep on open_cmd before LM head */
+    if (eng->df2_loaded && eng->df2_taps_ready && !eng->draft_cache_only &&
+        eng->df2.kv_pos == eng->df2_prep_pos) {
+        VkCommandBuffer pcmd = (eng->open_cmd != VK_NULL_HANDLE) ? eng->open_cmd : comp_begin(eng);
+        cmd_barrier_compute_to_all(pcmd);
+        if (sc_df2_vk_cmd_prepare_context_planar(&eng->df2, pcmd, eng->bda_df2_taps,
+                                                 SC_SPEC_MAX_VERIFY_M, eng->df2_prep_m,
+                                                 eng->df2_prep_pos) == 0) {
+            cmd_barrier_compute_to_all(pcmd);
+            eng->open_cmd       = pcmd;
+            eng->df2_taps_ready = false;
+            eng->df2_prep_valid = true;
+        } else if (pcmd != eng->open_cmd) {
+            sc_vk_cmd_free_one(&eng->vk, false, pcmd);
+        }
+    }
 
     /* 4. Optional h_nextn readback / GPU-save + LM Head + GPU argmax/top-K (appended onto Layer 39's open_cmd!) */
     bool need_logits = (out_logits != NULL || out_argmax_ids != NULL || topk != NULL) && (compute_all_logits || compute_last_logits_only);
@@ -8905,6 +8973,13 @@ static int forward_tokens_impl(
     eng->ckpt_had_mtp_draft = eng->in_mtp_draft;
     eng->ckpt_mtp_base      = eng->mtp_draft_base;
     eng->in_mtp_draft       = false;
+    eng->df2_taps_ready     = false;
+    eng->df2_prep_valid     = false;
+    eng->step_act_exps      = 0U;
+    eng->step_miss_exps     = 0U;
+    eng->df2_step_io_ms0    = eng->prof_moe_io_ms;
+    eng->df2_step_gpu_ms0   = eng->prof_moe_gpu_ms;
+    eng->df2_step_t0_ms     = t0;
 
     const bool save_ckpts = (n_tokens > 1U) && (eng->ckpt_cap > 0U) && (eng->ckpt_slab.buffer != VK_NULL_HANDLE);
     const uint32_t stride = top3 ? 3U : 1U;
@@ -11415,6 +11490,8 @@ int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t 
     if (eng->df2_loaded) {
         sc_df2_vk_set_kv_pos(&eng->df2, snap->pos);
         if (eng->df2_synced_pos > snap->pos) eng->df2_synced_pos = snap->pos;
+        eng->df2_taps_ready = false;
+        eng->df2_prep_valid = false;
     }
     eng->ple_prev_tok[0] = snap->ple_prev_tok[0];
     eng->ple_prev_tok[1] = snap->ple_prev_tok[1];
@@ -11956,10 +12033,12 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
                 (unsigned long long)t.hobbit_q2k_loads, t.hobbit_saved_mb);
     }
     if (eng->df2_loaded) {
-        fprintf(fp, "  df2_gov: enabled=%d turbo=%d al_ema=%.2f trunc=%llu fallback_steps=%llu\n",
+        fprintf(fp, "  df2_gov: enabled=%d turbo=%d al_ema=%.2f trunc=%llu fallback_steps=%llu prep_ovl=%llu prep_cmt=%llu\n",
                 eng->df2_governor ? 1 : 0, eng->df2_turbo ? 1 : 0,
                 eng->df2_al_ema, (unsigned long long)eng->df2_gov_trunc,
-                (unsigned long long)eng->df2_fallback_steps);
+                (unsigned long long)eng->df2_fallback_steps,
+                (unsigned long long)eng->df2_prep_overlaps,
+                (unsigned long long)eng->df2_prep_commits);
     }
     if (eng->cfg.enable_profile) {
         double gpu_sum = t.prof_ple_ms + t.prof_hc_ms + t.prof_deltanet_ms + t.prof_qsa_ms +
@@ -12096,13 +12175,16 @@ int sc_engine_get_reap_calib(const sc_engine_t *eng, sc_reap_calib_file_t *out) 
 int sc_engine_df2_enable_taps(sc_engine_t *eng, const int32_t *target_layer_ids, uint32_t n_taps) {
     if (!eng || !target_layer_ids || n_taps == 0U || n_taps > 5U) return -1;
     if (eng->bda_df2_taps == 0ULL) return -2;
+    uint32_t max_il = 0U;
     for (uint32_t i = 0U; i < n_taps; ++i) {
         int32_t tid = target_layer_ids[i];
         /* SGLang qwen4_exp.py captures attn_hyper_connection.mix at entry of (target_layer_id + 1). */
         if (tid < 0 || (uint32_t)(tid + 1) >= eng->hp.n_layers) return -3;
         eng->df2_tap_layers[i] = (uint32_t)(tid + 1);
+        if (eng->df2_tap_layers[i] > max_il) max_il = eng->df2_tap_layers[i];
     }
     eng->df2_n_taps       = n_taps;
+    eng->df2_last_tap_il  = max_il;
     eng->df2_taps_enabled = true;
     return 0;
 }
@@ -12129,6 +12211,24 @@ int sc_engine_df2_commit(sc_engine_t *eng, uint32_t pre_pos, uint32_t n_verified
     double t0 = now_ms(eng);
     flush_open_cmd(eng);
     comp_wait(eng, eng->comp_val);
+
+    /* DF-4 Mod #1 fast path: commit GPU-prepared K_ctx/V_ctx directly into F16 ring cache */
+    if (eng->df2_prep_valid && eng->df2_prep_pos == pre_pos && n_verified <= eng->df2_prep_m) {
+        VkCommandBuffer ccmd = comp_begin(eng);
+        if (sc_df2_vk_cmd_commit_prepared_kv(&eng->df2, ccmd, n_verified, pre_pos) == 0) {
+            sc_vk_cmd_barrier_compute(ccmd);
+            uint64_t vc = comp_submit(eng, ccmd, VK_NULL_HANDLE, 0);
+            comp_wait(eng, vc);
+            if (pre_pos + n_verified > eng->df2.kv_pos) eng->df2.kv_pos = pre_pos + n_verified;
+            eng->df2_synced_pos = eng->df2.kv_pos;
+            eng->df2_prep_valid = false;
+            eng->df2_prep_commits++;
+            eng->prof_df2_ms += now_ms(eng) - t0;
+            return 0;
+        }
+        sc_vk_cmd_free_one(&eng->vk, false, ccmd);
+    }
+    eng->df2_prep_valid = false;
 
     const uint32_t D      = eng->hp.hidden_size;
     const uint32_t n_taps = eng->df2_n_taps;
@@ -12212,6 +12312,68 @@ void sc_engine_df2_record_outcome(sc_engine_t *eng, uint32_t k_drafted, uint32_t
     if (!eng || !eng->df2_loaded || k_drafted == 0U) return;
     float al = 1.0f + (float)accepted;
     eng->df2_al_ema = 0.85f * eng->df2_al_ema + 0.15f * al;
+    for (uint32_t j = 0U; j < k_drafted && j < 8U; ++j) {
+        float hit = (j < accepted) ? 1.0f : 0.0f;
+        eng->df2_pos_acc_ema[j] = 0.90f * eng->df2_pos_acc_ema[j] + 0.10f * hit;
+    }
+}
+
+uint32_t sc_engine_df2_select_k(
+    sc_engine_t *eng,
+    const float *p_sel,
+    uint32_t     k_drafted,
+    float        conf_thresh
+) {
+    if (!eng || !p_sel || k_drafted == 0U) return 0U;
+    if (!eng->df2_loaded || !eng->df2_governor) {
+        if (conf_thresh <= 0.0f) return k_drafted;
+        float cum_p = 1.0f;
+        uint32_t keep = 0U;
+        for (uint32_t j = 0U; j < k_drafted; ++j) {
+            cum_p *= (p_sel[j] > 0.0f) ? p_sel[j] : 0.05f;
+            if (keep >= 1U && cum_p < conf_thresh) break;
+            keep++;
+        }
+        return (keep < 1U) ? 1U : keep;
+    }
+
+    const float r_miss = eng->step_miss_rate_ema;
+    const float alpha  = 0.65f;
+    float cum_p = 1.0f;
+    float exp_emitted = 1.0f;
+    float best_ratio = -1.0f;
+    uint32_t best_k = 1U;
+    const uint32_t n_lim = (k_drafted <= 7U) ? k_drafted : 7U;
+
+    for (uint32_t k = 1U; k <= n_lim; ++k) {
+        float ps = (p_sel[k - 1U] > 0.0f) ? p_sel[k - 1U] : 0.05f;
+        float pe = alpha * ps + (1.0f - alpha) * eng->df2_pos_acc_ema[k - 1U];
+        if (pe < 0.05f) pe = 0.05f;
+        if (pe > 0.99f) pe = 0.99f;
+        cum_p *= pe;
+        exp_emitted += cum_p;
+
+        if (conf_thresh > 0.0f && k > 1U && cum_p < conf_thresh * 0.5f) {
+            break;
+        }
+
+        uint32_t M = k + 1U;
+        float u_m = (M <= 8U) ? eng->df2_uniq_exp_ema[M] : eng->df2_uniq_exp_ema[8];
+        float u_prev = eng->df2_uniq_exp_ema[1];
+        float d_cold = (u_m > u_prev) ? (u_m - u_prev) : 0.0f;
+        float est_cost = eng->df2_draft_ms_ema
+                       + eng->df2_dense_base_ms_ema * (1.0f + 0.03f * (float)k)
+                       + eng->df2_moe_gpu_per_u_ema * u_m
+                       + eng->df2_miss_ms_ema * r_miss * d_cold;
+        if (est_cost < 1.0f) est_cost = 1.0f;
+        float ratio = exp_emitted / est_cost;
+        if (ratio > best_ratio) {
+            best_ratio = ratio;
+            best_k = k;
+        }
+    }
+    if (best_k < k_drafted) eng->df2_gov_trunc++;
+    return best_k;
 }
 
 static void df2_merge_specials_topk(

@@ -1970,16 +1970,24 @@ int sc_spec_step(
         if (drc == 0 && df2_got > 0U) {
             if (df2_got > df2_k_cap) df2_got = df2_k_cap;
             const float cthresh = ctx->cfg.dflash2_conf_thresh;
-            float cum_p = 1.0f;
             uint32_t keep = 0U;
-            for (uint32_t j = 0U; j < df2_got; ++j) {
-                cum_p *= (df2_confs[j] > 0.0f) ? df2_confs[j] : 0.05f;
-                if (cthresh > 0.0f && keep >= 1U && cum_p < cthresh) break;
-                batch[1U + keep] = df2_ids[j];
-                draft_kind[keep] = 4U;
-                draft_conf[keep] = df2_confs[j];
-                ctx->draft_sp[keep].n = 0U;
-                keep++;
+            if (ctx->be.dflash2_select_k) {
+                keep = ctx->be.dflash2_select_k(ctx->be.ctx, df2_confs, df2_got, cthresh);
+                if (keep < 1U) keep = 1U;
+                if (keep > df2_got) keep = df2_got;
+            } else {
+                float cum_p = 1.0f;
+                for (uint32_t j = 0U; j < df2_got; ++j) {
+                    cum_p *= (df2_confs[j] > 0.0f) ? df2_confs[j] : 0.05f;
+                    if (cthresh > 0.0f && keep >= 1U && cum_p < cthresh) break;
+                    keep++;
+                }
+            }
+            for (uint32_t j = 0U; j < keep; ++j) {
+                batch[1U + j] = df2_ids[j];
+                draft_kind[j] = 4U;
+                draft_conf[j] = df2_confs[j];
+                ctx->draft_sp[j].n = 0U;
             }
             k_pld        = 0U;
             k_drafted    = keep;

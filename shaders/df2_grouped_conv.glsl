@@ -13,6 +13,9 @@
  *             Dispatch: gx = ceil(H / 256), gy = 1, gz = 1   (H = total element count)
  *   mode = 3: Residual Add (out[i] = x[i] + res[i])
  *             Dispatch: gx = ceil(H / 256), gy = 1, gz = 1   (H = total element count)
+ *   mode = 4: Gather planar taps [taps, stride_toks, H] -> interleaved [M, taps * H]
+ *             group_size = stride_toks
+ *             Dispatch: gx = ceil((M * taps * H) / 256), gy = 1, gz = 1
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -100,6 +103,18 @@ void main() {
     }
 
     uint idx = gl_WorkGroupID.x * 256u + tid;
+    if (pc.mode == 4u) {
+        uint total = pc.M * pc.taps * pc.H;
+        if (idx >= total) return;
+        uint stride_toks = pc.group_size;
+        uint d   = idx % pc.H;
+        uint tmp = idx / pc.H;
+        uint t   = tmp % pc.taps;
+        uint m   = tmp / pc.taps;
+        OUT.d[idx] = X.d[(t * stride_toks + m) * pc.H + d];
+        return;
+    }
+
     if (idx >= pc.H) return;
 
     if (pc.mode == 2u) {
