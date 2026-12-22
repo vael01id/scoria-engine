@@ -888,7 +888,7 @@ struct sc_engine {
     VkDeviceAddress    ple_hist_bda;
 
     /* Fixed sub-allocations in scratch_slab (heap[0]) */
-    uint64_t           off_res_hc;
+    uint64_t           off_res_hc, off_b0, off_b5;
     VkDeviceAddress    bda_res_hc;
     VkDeviceAddress    bda_b0, bda_b1, bda_b2, bda_b3, bda_b4, bda_b5;
     uint64_t           off_cur;
@@ -1027,6 +1027,8 @@ struct sc_engine {
     /* Fixed sub-allocations in rb_slab (heap[1] HOST_CACHED, GPU->CPU) */
     VkDeviceAddress    rb_router_ids_bda;   uint32_t *rb_router_ids;
     VkDeviceAddress    rb_router_w_bda;     float    *rb_router_w;
+    VkDeviceAddress    rb_router_logits_bda; float   *rb_router_logits;
+    uint64_t           rb_router_logits_off;
     VkDeviceAddress    rb_shexp_gate_bda;   float    *rb_shexp_gate;
     VkDeviceAddress    rb_shexp_g_bda;      float    *rb_shexp_g;
     VkDeviceAddress    rb_shexp_u_bda;      float    *rb_shexp_u;
@@ -1113,6 +1115,8 @@ struct sc_engine {
     double             decode_ms;
     uint64_t           total_expert_lookups;
     uint64_t           experts_pruned;
+    uint64_t           toll_subs;
+    uint64_t           toll_miss_seen;
     uint64_t           moe_spec_dropped;
     uint64_t           moe_spec_layers;
     uint64_t           moe_spec_hits_sum;
@@ -4429,12 +4433,12 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         return -4;
     }
     sc_vk_slab_suballoc(&eng->scratch_slab, max_act,   64, &eng->off_res_hc, &eng->bda_res_hc, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, pf_b0_sz,  64, NULL, &eng->bda_b0, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, pf_b0_sz,  64, &eng->off_b0, &eng->bda_b0, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_b1_sz,  64, NULL, &eng->bda_b1, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_b2_sz,  64, NULL, &eng->bda_b2, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_b3_sz,  64, NULL, &eng->bda_b3, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_b4_sz,  64, NULL, &eng->bda_b4, NULL);
-    sc_vk_slab_suballoc(&eng->scratch_slab, max_act,   64, NULL, &eng->bda_b5, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, max_act,   64, &eng->off_b5, &eng->bda_b5, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_cur_sz, 64, &eng->off_cur, &eng->bda_cur, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_cur_sz, 64, NULL, &eng->bda_out, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, pf_q8_sz,  64, NULL, &eng->bda_cur_q8, NULL);
@@ -4578,7 +4582,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     uint64_t rb_h_sz          = (uint64_t)SC_SPEC_MAX_VERIFY_M * hc_dim * 4ULL;
     if (rb_h_sz < max_act) rb_h_sz = max_act;
     uint64_t rb_topk_sz       = (((uint64_t)SC_SPEC_MAX_VERIFY_M * sizeof(sc_gpu_topk_row_t)) + 63ULL) & ~63ULL;
-    uint64_t rb_misc_sz       = 256ULL + 256ULL + rb_topk_sz + 128ULL + 4ULL * 64ULL;
+    uint64_t rb_router_logits_sz = (uint64_t)SC_SPEC_MAX_VERIFY_M * SC_N_EXPERTS * 4ULL;
+    uint64_t rb_misc_sz       = 256ULL + 256ULL + rb_topk_sz + rb_router_logits_sz + 128ULL + 4ULL * 64ULL;
     uint64_t reap_sz          = eng->reap ? ((uint64_t)SC_PREFILL_MAX_P * 16ULL * 4ULL) : 0ULL;
     uint64_t rb_sz = (logits_bytes + moe_exp_sz + 2ULL * moe_one_sz +
                       2ULL * rb_router_sz + rb_shexp_gate_sz + 2ULL * 65536ULL +
@@ -4591,6 +4596,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     bool ok_rb = true;
     ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, rb_router_sz,     64, NULL, &eng->rb_router_ids_bda, &p_tmp); eng->rb_router_ids = (uint32_t *)p_tmp;
     ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, rb_router_sz,     64, NULL, &eng->rb_router_w_bda, &p_tmp);   eng->rb_router_w   = (float *)p_tmp;
+    ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, rb_router_logits_sz, 64, &eng->rb_router_logits_off, &eng->rb_router_logits_bda, &p_tmp);
+    eng->rb_router_logits = (float *)p_tmp;
     ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, rb_shexp_gate_sz, 64, NULL, &eng->rb_shexp_gate_bda, &p_tmp); eng->rb_shexp_gate = (float *)p_tmp;
     ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_g_bda, &p_tmp);   eng->rb_shexp_g    = (float *)p_tmp;
     ok_rb &= sc_vk_slab_suballoc(&eng->rb_slab, 65536ULL,64, NULL, &eng->rb_shexp_u_bda, &p_tmp);   eng->rb_shexp_u    = (float *)p_tmp;
@@ -5027,6 +5034,9 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.moe_spec_budget        = 0U;
     c.cache_ceil_mb          = 0U;
     c.no_mtp_load            = false;
+    c.toll_margin            = 0.0f;
+    c.toll_max_subs          = 2U;
+    c.toll_min_rank          = 3U;
     return c;
 }
 
@@ -7464,6 +7474,63 @@ static void apply_ace_skip_token(
     eng->ace_k_cnt += 1ULL;
 }
 
+static uint32_t apply_toll_route_token(
+    sc_engine_t *eng,
+    uint32_t     cl,
+    uint32_t     n_exp,
+    uint32_t     top_k,
+    const float *logits,
+    uint32_t    *ids,
+    float       *w
+) {
+    const float margin = eng->cfg.toll_margin;
+    if (margin <= 0.0f || !logits || !ids || !w || n_exp > SC_N_EXPERTS) return 0U;
+    const uint32_t max_subs = eng->cfg.toll_max_subs ? eng->cfg.toll_max_subs : 2U;
+    const uint32_t min_rank = eng->cfg.toll_min_rank;
+    if (min_rank >= top_k) return 0U;
+
+    uint8_t in_sel[SC_N_EXPERTS];
+    memset(in_sel, 0, n_exp);
+    for (uint32_t k = 0U; k < top_k; ++k) {
+        if (ids[k] < n_exp) in_sel[ids[k]] = 1U;
+    }
+
+    uint32_t subs = 0U;
+    for (uint32_t k = min_rank; k < top_k && subs < max_subs; ++k) {
+        uint32_t eid = ids[k];
+        if (w[k] <= 0.0f || eid >= n_exp || eng->in_cache[cl][eid]) continue;
+        eng->toll_miss_seen++;
+        uint32_t best_r = UINT32_MAX;
+        float    best_z = -1e30f;
+        for (uint32_t r = 0U; r < n_exp; ++r) {
+            if (!eng->in_cache[cl][r] || in_sel[r]) continue;
+            if (logits[r] > best_z) { best_z = logits[r]; best_r = r; }
+        }
+        if (best_r != UINT32_MAX && (logits[eid] - best_z) <= margin) {
+            in_sel[eid] = 0U;
+            in_sel[best_r] = 1U;
+            ids[k] = best_r;
+            subs++;
+        }
+    }
+    if (subs > 0U) {
+        float max_l = -1e30f;
+        for (uint32_t k = 0U; k < top_k; ++k) {
+            if (w[k] > 0.0f && logits[ids[k]] > max_l) max_l = logits[ids[k]];
+        }
+        float sum_e = 0.0f;
+        for (uint32_t k = 0U; k < top_k; ++k) {
+            if (w[k] > 0.0f) { w[k] = expf(logits[ids[k]] - max_l); sum_e += w[k]; }
+        }
+        if (sum_e > 0.0f) {
+            float inv = 1.0f / sum_e;
+            for (uint32_t k = 0U; k < top_k; ++k) w[k] *= inv;
+        }
+        eng->toll_subs += subs;
+    }
+    return subs;
+}
+
 static int run_gpu_layer(
     sc_engine_t *eng,
     uint32_t     il,
@@ -7511,6 +7578,7 @@ static int run_gpu_layer(
     const bool use_la_cfg = !draft_co && eng->markov_active && eng->cfg.lookahead_router && (il + 1U < eng->n_trunk);
     const bool use_cbs = eng->has_phase_a_cbs && (il < SC_N_LAYERS) && (M >= 1U && M <= SC_MAX_BATCH_GPU);
     const bool use_gpu_sched = !draft_co && use_cbs && (eng->cfg.prune_miss_thresh == 0.0f) &&
+                               (eng->cfg.toll_margin <= 0.0f) &&
                                (hp->n_experts_used <= 16U) && (layer_n_experts(eng, il) <= SC_N_EXPERTS) &&
                                (eng->pending_xfer_wait == 0ULL);
     const bool use_post_cb   = use_gpu_sched;
@@ -7925,6 +7993,17 @@ static int run_gpu_layer(
                                 (hp->hc_low_rank == 256U) && ((D & 31U) == 0U) && (hc <= 4U) && (M <= SC_PF_SUB);
         cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, eng->bda_cur_q8,
                    use_sync_la ? eng->bda_b5 : eng->bda_b0, M, 0U, 1.0f);
+        if (!draft_co && eng->cfg.toll_margin > 0.0f && il < eng->n_trunk) {
+            const uint32_t ne_tl = layer_n_experts(eng, il);
+            sc_vk_cmd_barrier_compute_to_transfer(cmd);
+            VkBufferCopy cr = {
+                use_sync_la ? eng->off_b5 : eng->off_b0,
+                eng->rb_router_logits_off,
+                (uint64_t)M * ne_tl * 4ULL
+            };
+            vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->rb_slab.buffer, 1U, &cr);
+            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+        }
         if (fast_la_hc) {
             const bool wd_q8 = mat_needs_q8_1(LN->hc_ffn_down_inj.type);
             pc_hc_t pc0 = { eng->bda_res_hc, LN->hc_ffn_norm, wd_q8 ? eng->bda_tmp_q8 : 0ULL,
@@ -8116,6 +8195,14 @@ static int run_gpu_layer(
          (eng->cfg.mtp_ace_thresh > 0.0f && il >= eng->n_trunk && il == hp->n_layers - 1U))) {
         for (uint32_t m = 0; m < M; ++m) {
             apply_ace_skip_token(eng, il, top_k, top_ids[m], top_w[m]);
+        }
+    }
+    if (!draft_co && eng->cfg.toll_margin > 0.0f && il < eng->n_trunk) {
+        const uint32_t ne_tl = layer_n_experts(eng, il);
+        for (uint32_t m = 0U; m < M; ++m) {
+            apply_toll_route_token(eng, cl, ne_tl, top_k,
+                                   eng->rb_router_logits + (size_t)m * ne_tl,
+                                   top_ids[m], top_w[m]);
         }
     }
     if (!draft_co && eng->cfg.prune_miss_thresh > 0.0f && top_k >= 8U) {
@@ -10348,6 +10435,17 @@ static int forward_prefill_chunk_gpu(
 
             /* Router -> writes directly into rb_router_* + sub offsets (M <= 64!) */
             cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, cur_q8_sub, eng->bda_b0, sm, 0U, 1.0f);
+            if (!eng->draft_cache_only && eng->cfg.toll_margin > 0.0f && il < eng->n_trunk && P <= SC_SPEC_MAX_VERIFY_M) {
+                const uint32_t ne_tl = layer_n_experts(eng, il);
+                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                VkBufferCopy cr = {
+                    eng->off_b0,
+                    eng->rb_router_logits_off + (uint64_t)sub * ne_tl * 4ULL,
+                    (uint64_t)sm * ne_tl * 4ULL
+                };
+                vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->rb_slab.buffer, 1U, &cr);
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            }
             sc_vk_cmd_barrier_compute(cmd);
             pc_router_t prt = {
                 .x_bda            = eng->bda_cur,
@@ -10425,6 +10523,17 @@ static int forward_prefill_chunk_gpu(
             }
             pf_prev_top0[m] = id_m[0];
             apply_ace_skip_token(eng, il, top_k, id_m, w_m);
+            if (!eng->draft_cache_only && eng->cfg.toll_margin > 0.0f && il < eng->n_trunk && P <= SC_SPEC_MAX_VERIFY_M) {
+                const uint32_t ne_tl = layer_n_experts(eng, il);
+                if (apply_toll_route_token(eng, cl, ne_tl, top_k,
+                                           eng->rb_router_logits + (size_t)m * ne_tl,
+                                           id_m, w_m) > 0U) {
+                    for (uint32_t k = 0U; k < top_k; ++k) {
+                        eng->rb_router_ids[m * top_k + k] = id_m[k];
+                        eng->rb_router_w[m * top_k + k]   = w_m[k];
+                    }
+                }
+            }
             for (uint32_t k = 0U; k < top_k; ++k) {
                 if (w_m[k] <= 0.0f) {
                     pf_skip[m][k] = 1U;
@@ -11620,7 +11729,8 @@ int sc_engine_eval_logits(
     while (done < n_tokens) {
         uint32_t remain = n_tokens - done;
         if (remain > SC_MAX_BATCH_GPU) {
-            uint32_t chunk = (remain > SC_PF_SUB) ? SC_PF_SUB : remain;
+            uint32_t max_pf = (eng->cfg.toll_margin > 0.0f) ? SC_SPEC_MAX_VERIFY_M : SC_PF_SUB;
+            uint32_t chunk = (remain > max_pf) ? max_pf : remain;
             rc = forward_prefill_chunk_gpu(eng, tokens + done, chunk,
                                            true, false, NULL, NULL, false, NULL, NULL, NULL,
                                            false, UINT32_MAX, false, false, 0U, 0U);
@@ -12673,6 +12783,8 @@ void sc_engine_reset_telemetry(sc_engine_t *eng) {
     eng->decode_forwarded_tokens = 0;
     eng->total_expert_lookups = 0;
     eng->experts_pruned       = 0;
+    eng->toll_subs            = 0;
+    eng->toll_miss_seen       = 0;
     eng->moe_spec_dropped     = 0;
     eng->moe_spec_layers      = 0;
     eng->moe_spec_hits_sum    = 0;
@@ -12830,6 +12942,16 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
                 (unsigned long long)eng->df2_fallback_steps,
                 (unsigned long long)eng->df2_prep_overlaps,
                 (unsigned long long)eng->df2_prep_commits);
+    }
+    if (eng->cfg.toll_margin > 0.0f) {
+        double rate = eng->toll_miss_seen ? (100.0 * (double)eng->toll_subs / (double)eng->toll_miss_seen) : 0.0;
+        fprintf(fp, "  toll_route: margin=%.2f max_subs=%u min_rank=%u subs=%llu/%llu (rate=%.1f%%)\n",
+                eng->cfg.toll_margin,
+                eng->cfg.toll_max_subs ? eng->cfg.toll_max_subs : 2U,
+                eng->cfg.toll_min_rank,
+                (unsigned long long)eng->toll_subs,
+                (unsigned long long)eng->toll_miss_seen,
+                rate);
     }
     if (eng->cfg.moe_spec_budget > 0U) {
         double ml = (eng->moe_spec_layers > 0ULL) ? (double)eng->moe_spec_layers : 1.0;

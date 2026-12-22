@@ -62,6 +62,9 @@ typedef struct {
     uint32_t    moe_spec_budget;         /* MoE-Spec opt-in unique expert cap for M=2..17 verify (0=OFF) */
     uint32_t    cache_ceil_mb;           /* Optional global RAM ceiling override in MB (0=auto by RAM) */
     bool        no_mtp_load;             /* Skip loading blk.40 MTP layer & Pool C (~528 MiB -> trunk cache) */
+    float       toll_margin;             /* TollRoute opt-in: miss->resident logit margin (0.0 = OFF/lossless) */
+    uint32_t    toll_max_subs;           /* TollRoute max replaced ranks per token (default 2) */
+    uint32_t    toll_min_rank;           /* TollRoute protected top ranks (default 3) */
 } sc_engine_config_t;
 
 typedef struct {
