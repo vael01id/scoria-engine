@@ -60,6 +60,8 @@ typedef struct {
     bool        dflash2_turbo;           /* DF-4 opt-in tail-slot Q3_S shadow read (default OFF) */
     bool        dflash2_tree;            /* DDTree branching verify (default OFF) */
     uint32_t    moe_spec_budget;         /* MoE-Spec opt-in unique expert cap for M=2..17 verify (0=OFF) */
+    uint32_t    cache_ceil_mb;           /* Optional global RAM ceiling override in MB (0=auto by RAM) */
+    bool        no_mtp_load;             /* Skip loading blk.40 MTP layer & Pool C (~528 MiB -> trunk cache) */
 } sc_engine_config_t;
 
 typedef struct {

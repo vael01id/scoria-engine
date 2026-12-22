@@ -2621,6 +2621,8 @@ static void print_usage(void) {
         "  --profile                Enable Vulkan timestamp per-phase profiler\n"
         "  --force-io-fallback      Use OVERLAPPED+IOCP instead of Win11 IoRing\n"
         "  --max-cache-mib <f>      Optional expert cache cap in MiB (0 = auto <=10 GB)\n"
+        "  --cache-ceil-mb <MB>     Override global RAM ceiling in MB (0 = auto: 10 GB if <20 GiB RAM)\n"
+        "  --no-mtp-load            Skip blk.40 MTP load & Pool C (~528 MiB redirected to trunk cache)\n"
         "  --cache-policy <pol>     P7-3 cache eviction policy: s3fifo (default) | least-stale\n"
         "  --session-affinity       P7-9 opt-in fast-decay session domain affinity EWMA\n"
         "  --threads <n>            CPU threads for startup requant\n"
@@ -3078,6 +3080,10 @@ int main(int argc, char **argv) {
             ecfg.force_io_fallback = true;
         } else if (strcmp(argv[i], "--max-cache-mib") == 0 && i + 1 < argc) {
             ecfg.max_cache_mib = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--cache-ceil-mb") == 0 && i + 1 < argc) {
+            ecfg.cache_ceil_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--no-mtp-load") == 0) {
+            ecfg.no_mtp_load = true;
         } else if (strcmp(argv[i], "--cache-policy") == 0 && i + 1 < argc) {
             const char *pol = argv[++i];
             if (strcmp(pol, "least-stale") == 0) ecfg.cache_policy = SC_CACHE_POLICY_LEAST_STALE;

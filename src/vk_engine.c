@@ -1105,6 +1105,7 @@ struct sc_engine {
     double             peak_vk_mb;
     double             peak_host_mb;
     double             init_avail_phys_mb;
+    double             total_phys_mb;
     uint64_t           prefill_tokens;
     uint64_t           decode_tokens;
     uint64_t           decode_forwarded_tokens;
@@ -3570,9 +3571,18 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
     uint32_t cur_slab = 0;
     uint64_t total_res_bytes = 0;
 
+    char mtp_skip_pfx[24] = { 0 };
+    size_t mtp_skip_len = 0U;
+    if (eng->cfg.no_mtp_load && eng->hp.nextn_predict_layers > 0U && eng->hp.n_layers >= 2U) {
+        int wn = snprintf(mtp_skip_pfx, sizeof(mtp_skip_pfx), "blk.%u.", eng->hp.n_layers - 1U);
+        if (wn > 0) mtp_skip_len = (size_t)wn;
+        fprintf(stderr, "[scoria] --no-mtp-load: skipping %s* (redirecting VRAM to trunk cache)\n", mtp_skip_pfx);
+    }
+
     for (uint32_t i = 0; i < nt; ++i) {
         const sc_tensor_info_t *t = &idx->tensors[i];
-        if (t->shard_id != 0U || is_streamed_tensor(t->name)) {
+        if (t->shard_id != 0U || is_streamed_tensor(t->name) ||
+            (mtp_skip_len > 0U && strncmp(t->name, mtp_skip_pfx, mtp_skip_len) == 0)) {
             locs[i].slab_idx = UINT32_MAX;
             continue;
         }
@@ -4005,7 +4015,7 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         snprintf(nm, sizeof(nm), "blk.%u.ffn_down_shexp.weight", il);       FIND_MAT(nm, L->ffn_down_shexp);
     }
 
-    if (eng->hp.nextn_predict_layers > 0U && eng->hp.n_layers >= 2U) {
+    if (!eng->cfg.no_mtp_load && eng->hp.nextn_predict_layers > 0U && eng->hp.n_layers >= 2U) {
         const uint32_t il = eng->hp.n_layers - 1U;
         snprintf(nm, sizeof(nm), "blk.%u.nextn.eh_proj.weight", il);      FIND_MAT(nm, eng->mtp_eh_proj);
         snprintf(nm, sizeof(nm), "blk.%u.nextn.enorm.weight", il);        FIND_BDA(nm, eng->mtp_enorm_bda);
@@ -4224,6 +4234,11 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     eng->n_recr = 0;
     eng->n_qsa  = 0;
     for (uint32_t il = 0; il < hp->n_layers; ++il) {
+        if (eng->cfg.no_mtp_load && il >= eng->n_trunk) {
+            eng->recr_slot[il] = -1;
+            eng->qsa_slot[il]  = -1;
+            continue;
+        }
         if (hp->recurrent_layers[il]) {
             eng->recr_slot[il] = (int8_t)eng->n_recr++;
             eng->qsa_slot[il]  = -1;
@@ -4707,8 +4722,19 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
      * GPU residency commit pool (~78% of heap0_budget + heap1_budget, <= 6,550 MiB). Clamp
      * combined GPU cache to stay cleanly below the WDDM submit-residency cliff and shift freed
      * budget into Tier-2 Host RAM (0.03 ms DDR5 memcpy) within the <= 10.0 GB hard ceiling. */
+    const double global_ceil_mb = (eng->cfg.cache_ceil_mb > 0U)
+        ? (double)eng->cfg.cache_ceil_mb
+        : ((eng->total_phys_mb >= 20480.0)
+            ? ((eng->total_phys_mb - 6000.0 > 22000.0) ? 22000.0
+               : ((eng->total_phys_mb - 6000.0 < SC_CACHE_HARD_CEILING_MB) ? SC_CACHE_HARD_CEILING_MB : (eng->total_phys_mb - 6000.0)))
+            : SC_CACHE_HARD_CEILING_MB);
     double combined_vk_cap_mib = (double)(ms.heap_budget[h0] + ms.heap_budget[h1]) / MiB * 0.78;
-    if (combined_vk_cap_mib > 6550.0) combined_vk_cap_mib = 6550.0;
+    double vk_cap_lim = 6550.0;
+    if (eng->total_phys_mb >= 20480.0 || eng->cfg.cache_ceil_mb > (uint32_t)SC_CACHE_HARD_CEILING_MB) {
+        double prop = (global_ceil_mb * 1e6 / MiB) - host_rt_mib - 2048.0;
+        if (prop > vk_cap_lim) vk_cap_lim = prop;
+    }
+    if (combined_vk_cap_mib > vk_cap_lim) combined_vk_cap_mib = vk_cap_lim;
     double gpu_cache_room_mib = combined_vk_cap_mib - vk_fixed_mib;
     if (gpu_cache_room_mib < 0.0) gpu_cache_room_mib = 0.0;
     if (t1a_mib + t1b_mib > gpu_cache_room_mib) {
@@ -4728,7 +4754,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             double cut1b2 = (excess <= t1b_mib) ? excess : t1b_mib;
             t1b_mib -= cut1b2;
         }
-        double hard_ceil_mb = SC_CACHE_HARD_CEILING_MB;
+        double hard_ceil_mb = global_ceil_mb;
         if (eng->cfg.max_cache_mib <= 0.0 && eng->init_avail_phys_mb > 0.0) {
             /* Live physical RAM + dedicated VRAM carveout (~2 GB) minus 1.0 GB OS headroom */
             double live_mb = eng->init_avail_phys_mb + 1000.0;
@@ -4753,7 +4779,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         } else {
             double cap_left_for_t2 = cap - t1a_mib - t1b_mib;
             if (cap_left_for_t2 < 0.0) cap_left_for_t2 = 0.0;
-            double ceil_mib    = SC_CACHE_HARD_CEILING_MB * 1e6 / MiB;
+            double ceil_mib    = global_ceil_mb * 1e6 / MiB;
             double max_safe_t2 = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 200.0;
             if (max_safe_t2 < 0.0) max_safe_t2 = 0.0;
             if (cap_left_for_t2 > max_safe_t2) cap_left_for_t2 = max_safe_t2;
@@ -4761,7 +4787,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         }
     }
 
-    double cache_ceil_mb = SC_CACHE_HARD_CEILING_MB;
+    double cache_ceil_mb = global_ceil_mb;
     if (eng->cfg.max_cache_mib <= 0.0 && eng->init_avail_phys_mb > 0.0) {
         double live_mb = eng->init_avail_phys_mb + 1000.0;
         if (live_mb < 4500.0) live_mb = 4500.0;
@@ -4808,21 +4834,26 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_A]  = 6U;
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_B]  = 6U;
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_C]  = 4U;
-        } else if (!tiny_test_cap && eng->has_mtp && t1b_mib >= 260.0) {
-            /* Give Pool C (1-layer MTP blk.40) high Zipfian coverage */
+        } else if (!tiny_test_cap && ((eng->has_mtp && t1b_mib >= 260.0) || eng->cfg.no_mtp_load)) {
+            /* Give Pool C (1-layer MTP blk.40) high Zipfian coverage, or 0 slots under --no-mtp-load */
             const uint32_t c_nexp = (eng->hp.n_layers > 0U) ? layer_n_experts(eng, eng->hp.n_layers - 1U) : eng->hp.n_experts;
             const double sb_a = (double)sc_cache_pool_slot_bytes(SC_POOL_A) / MiB;
             const double sb_b = (double)(eng->pool_b_q3s ? (3U * 458752U) : sc_cache_pool_slot_bytes(SC_POOL_B)) / MiB;
             const double sb_c = (double)(eng->mtp_pool_c_q4k ? (3U * 589824U) : sc_cache_pool_slot_bytes(SC_POOL_C)) / MiB;
-            uint32_t c1b = eng->mtp_pool_c_q4k ? 128U : 64U;
-            if (c1b > c_nexp) c1b = c_nexp;
-            if ((double)c1b * sb_c > t1b_mib * 0.68) c1b = (uint32_t)((t1b_mib * 0.68) / sb_c);
+            uint32_t c1b = 0U, c2 = 0U;
+            if (eng->has_mtp && t1b_mib >= 260.0) {
+                c1b = eng->mtp_pool_c_q4k ? 128U : 64U;
+                if (c1b > c_nexp) c1b = c_nexp;
+                if ((double)c1b * sb_c > t1b_mib * 0.68) c1b = (uint32_t)((t1b_mib * 0.68) / sb_c);
+            }
             double r1b = t1b_mib - (double)c1b * sb_c;
             if (r1b < 0.0) r1b = 0.0;
-            uint32_t c2 = (eng->mtp_pool_c_q4k && eng->cfg.max_ckpt_slots != 0 && t2_mib >= 350.0)
-                        ? ((c_nexp > c1b) ? (c_nexp - c1b) : 0U)
-                        : ((t2_mib >= 200.0) ? (eng->mtp_pool_c_q4k ? 64U : 32U) : (uint32_t)((t2_mib * 0.20) / sb_c));
-            if (c1b + c2 > c_nexp) c2 = (c_nexp > c1b) ? (c_nexp - c1b) : 0U;
+            if (eng->has_mtp && t1b_mib >= 260.0) {
+                c2 = (eng->mtp_pool_c_q4k && eng->cfg.max_ckpt_slots != 0 && t2_mib >= 350.0)
+                   ? ((c_nexp > c1b) ? (c_nexp - c1b) : 0U)
+                   : ((t2_mib >= 200.0) ? (eng->mtp_pool_c_q4k ? 64U : 32U) : (uint32_t)((t2_mib * 0.20) / sb_c));
+                if (c1b + c2 > c_nexp) c2 = (c_nexp > c1b) ? (c_nexp - c1b) : 0U;
+            }
             double r2 = t2_mib - (double)c2 * sb_c;
             if (r2 < 0.0) r2 = 0.0;
 
@@ -4992,6 +5023,8 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.dflash2_governor       = true;
     c.dflash2_turbo          = false;
     c.moe_spec_budget        = 0U;
+    c.cache_ceil_mb          = 0U;
+    c.no_mtp_load            = false;
     return c;
 }
 
@@ -5847,6 +5880,7 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
     const VkDeviceAddress shexp_inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_q8_stride;
 
     for (uint32_t il = 0U; il < hp->n_layers && il < SC_N_LAYERS; ++il) {
+        if (eng->cfg.no_mtp_load && il >= eng->n_trunk) continue;
         const sc_gpu_layer_t *L = &eng->layers[il];
         const uint32_t cl = cache_layer_id(eng, il);
         const bool is_mtp_q4k = (eng->mtp_pool_c_q4k && il == hp->n_layers - 1U);
@@ -5924,6 +5958,7 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
     const uint32_t n_lay = (hp->n_layers < SC_N_LAYERS) ? hp->n_layers : SC_N_LAYERS;
     bool all_ok = true;
     for (uint32_t il = 0U; il < n_lay && all_ok; ++il) {
+        if (eng->cfg.no_mtp_load && il >= eng->n_trunk) continue;
         const sc_gpu_layer_t *L = &eng->layers[il];
         const bool is_recr      = (hp->recurrent_layers[il] != 0U);
         const bool is_mtp_q4k   = (eng->mtp_pool_c_q4k && il == hp->n_layers - 1U);
@@ -6125,6 +6160,7 @@ int sc_engine_create(
         mst.dwLength = sizeof(mst);
         if (GlobalMemoryStatusEx(&mst)) {
             eng->init_avail_phys_mb = (double)mst.ullAvailPhys / 1e6;
+            eng->total_phys_mb      = (double)mst.ullTotalPhys / 1e6;
         }
     }
 
