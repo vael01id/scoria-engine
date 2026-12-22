@@ -139,6 +139,13 @@ int      sc_engine_df2_draft_block(
     uint32_t    *out_k_drafted
 );
 int      sc_engine_df2_commit(sc_engine_t *eng, uint32_t pre_pos, uint32_t n_verified);
+int      sc_engine_df2_govern(
+    sc_engine_t *eng,
+    uint32_t     req_k,
+    uint32_t    *out_k_cap,
+    bool        *out_use_fallback
+);
+void     sc_engine_df2_record_outcome(sc_engine_t *eng, uint32_t k_drafted, uint32_t accepted);
 
 const sc_hparams_t *sc_engine_hparams(const sc_engine_t *eng);
 uint32_t            sc_engine_pos(const sc_engine_t *eng);

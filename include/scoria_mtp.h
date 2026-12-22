@@ -139,6 +139,9 @@ typedef struct sc_spec_backend {
         uint32_t *out_k_drafted
     );
     int (*dflash2_commit)(void *ctx, uint32_t pre_pos, uint32_t n_verified);
+    /* DFlash2 DF-4 closed-loop miss-risk governor (returns 0; sets *out_fallback=1 for blk.40) */
+    int (*dflash2_govern)(void *ctx, uint32_t req_k, uint32_t *out_k_cap, bool *out_fallback);
+    void (*dflash2_outcome)(void *ctx, uint32_t k_drafted, uint32_t accepted);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -184,6 +187,8 @@ typedef struct {
     uint64_t self_accepted;
     uint64_t df2_drafted;
     uint64_t df2_accepted;
+    uint64_t df2_gov_trunc;
+    uint64_t df2_fallback_steps;
     uint64_t replay_count;
     uint32_t current_k;
     float    ema_accept_rate;

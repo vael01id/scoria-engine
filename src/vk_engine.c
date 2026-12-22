@@ -45,14 +45,14 @@
 #define SC_KV_INIT_CHUNKS       2U
 #define SC_RES_SLAB_LIMIT       (1300ULL * 1024ULL * 1024ULL) /* <= 1.27 GiB (< 1.75 GiB) */
 #define SC_STAGING_SLOT_BYTES   (4ULL * 1024ULL * 1024ULL)    /* 4 MiB per IoRing slot */
-#define SC_STAGING_SLOTS        38U                           /* 152 MiB zero-copy ring (<= 128 IoRing reg bufs) */
-#define SC_STAGING_EXP_SLOTS    36U                           /* slots 0..35: 32 cold M=4 + 2 in + 2 out Markov */
-#define SC_STAGING_PLE_SLOT     36U                           /* slot 36: PLE bounce */
-#define SC_STAGING_MISC_SLOT    37U                           /* slot 37: embd / state snap */
+#define SC_STAGING_SLOTS        50U                           /* 200 MiB zero-copy ring (<= 128 IoRing reg bufs) */
+#define SC_STAGING_EXP_SLOTS    48U                           /* DF-4: 48 slots for M=8 + L+1 lookahead prefetch */
+#define SC_STAGING_PLE_SLOT     48U                           /* slot 48: PLE bounce */
+#define SC_STAGING_MISC_SLOT    49U                           /* slot 49: embd / state snap */
 #define SC_UPLOAD_CHUNK_BYTES   (64ULL * 1024ULL * 1024ULL)   /* 64 MiB streaming load chunk */
 #define SC_MARKOV_SLOTS         8U
-#define SC_PF_MAX_SLOTS         8U
-#define SC_PF_PER_LAYER         4U
+#define SC_PF_MAX_SLOTS         24U
+#define SC_PF_PER_LAYER         12U
 #define SC_MK_GATE_WINDOW       32U
 #define SC_MK_GATE_PROBE        16U
 #define SC_MK_GATE_PAUSE_CALLS  128U
@@ -952,6 +952,12 @@ struct sc_engine {
     sc_vk_slab_t       df2_pf_slab;
     uint32_t           df2_pf_cap;
     bool               df2_pf_active;
+    bool               df2_governor;
+    bool               df2_turbo;
+    float              df2_al_ema;
+    uint32_t           df2_fallback_left;
+    uint64_t           df2_gov_trunc;
+    uint64_t           df2_fallback_steps;
 
     /* Fixed sub-allocations in bar_slab (heap[2], CPU->GPU) */
     uint64_t           bar_res_off;
@@ -3284,7 +3290,8 @@ static uint32_t submit_next_layer_prefetches(
     float    cand_w[16] = { 0.0f };
     /* 1. High-confidence Residual-Lookahead Router uncached experts (handles cold misses too!) */
     if (has_lookahead) {
-        const uint32_t la_budget = (budget < 2U) ? budget : 2U;
+        const uint32_t la_cap    = (M >= 4U) ? 8U : 2U;
+        const uint32_t la_budget = (budget < la_cap) ? budget : la_cap;
         const uint32_t la_topk   = (top_k < 3U) ? top_k : 3U;
         for (uint32_t k = 0; k < la_topk && n_cand < la_budget; ++k) {
             for (uint32_t m = 0; m < M && n_cand < la_budget; ++m) {
@@ -4605,10 +4612,14 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             set_err(err_buf, err_cap, "DFlash2 host scratch alloc failed");
             return -6;
         }
-        fprintf(stderr, "[scoria] dflash2 loaded: dev=%.1f MiB host=%.1f MiB (block=%u max_k=%u taps=%u)\n",
+        eng->df2_governor = eng->cfg.dflash2_governor;
+        eng->df2_turbo    = eng->cfg.dflash2_turbo;
+        eng->df2_al_ema   = 3.5f;
+        fprintf(stderr, "[scoria] dflash2 loaded: dev=%.1f MiB host=%.1f MiB (block=%u max_k=%u taps=%u gov=%d turbo=%d)\n",
                 (double)sc_df2_vk_device_bytes(&eng->df2) / 1048576.0,
                 (double)sc_df2_vk_host_bytes(&eng->df2) / 1048576.0,
-                eng->df2.hdr.block_size, eng->df2_max_k, eng->df2.hdr.n_taps);
+                eng->df2.hdr.block_size, eng->df2_max_k, eng->df2.hdr.n_taps,
+                eng->df2_governor ? 1 : 0, eng->df2_turbo ? 1 : 0);
     }
 
     /* 6. Dynamic S3-FIFO 3-Tier Expert Cache Sizing strictly clamped <= 90% heap & <= 10.0 GB */
@@ -7395,7 +7406,8 @@ static int run_gpu_layer(
 
     /* ---- Phase A: [PLE] + HC Attn Mix + (DeltaNet OR QSA w/ GPU KV Store) + HC Combine + HC FFN Mix + MoE Router ---- */
     const bool draft_co = eng->draft_cache_only;
-    const bool use_la = !draft_co && eng->markov_active && eng->cfg.lookahead_router && (il + 1U < eng->n_trunk);
+    const bool df2_la_boost = eng->df2_loaded && eng->df2_governor && (M >= 4U);
+    const bool use_la = !draft_co && eng->markov_active && (eng->cfg.lookahead_router || df2_la_boost) && (il + 1U < eng->n_trunk);
     const bool use_cbs = eng->has_phase_a_cbs && (il < SC_N_LAYERS) && (M >= 1U && M <= SC_MAX_BATCH_GPU);
     const bool use_gpu_sched = !draft_co && use_cbs && (eng->cfg.prune_miss_thresh == 0.0f) &&
                                (hp->n_experts_used <= 16U) && (layer_n_experts(eng, il) <= SC_N_EXPERTS) &&
@@ -11943,6 +11955,12 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
                 eng->has_q3s ? "q3s_moe" : (eng->has_kbvq ? "kbvq_moe" : "hobbit_q2k"),
                 (unsigned long long)t.hobbit_q2k_loads, t.hobbit_saved_mb);
     }
+    if (eng->df2_loaded) {
+        fprintf(fp, "  df2_gov: enabled=%d turbo=%d al_ema=%.2f trunc=%llu fallback_steps=%llu\n",
+                eng->df2_governor ? 1 : 0, eng->df2_turbo ? 1 : 0,
+                eng->df2_al_ema, (unsigned long long)eng->df2_gov_trunc,
+                (unsigned long long)eng->df2_fallback_steps);
+    }
     if (eng->cfg.enable_profile) {
         double gpu_sum = t.prof_ple_ms + t.prof_hc_ms + t.prof_deltanet_ms + t.prof_qsa_ms +
                          t.prof_router_ms + t.prof_moe_gpu_ms + t.prof_lm_head_ms + t.prof_mtp_ms;
@@ -12148,6 +12166,52 @@ int sc_engine_df2_commit(sc_engine_t *eng, uint32_t pre_pos, uint32_t n_verified
     eng->df2_synced_pos = eng->df2.kv_pos;
     eng->prof_df2_ms += now_ms(eng) - t0;
     return 0;
+}
+
+int sc_engine_df2_govern(
+    sc_engine_t *eng,
+    uint32_t     req_k,
+    uint32_t    *out_k_cap,
+    bool        *out_use_fallback
+) {
+    if (!eng || !out_k_cap || !out_use_fallback) return -1;
+    *out_use_fallback = false;
+    *out_k_cap = req_k;
+    if (!eng->df2_loaded || !eng->df2_governor) return 0;
+
+    if (eng->df2_fallback_left > 0U) {
+        eng->df2_fallback_left--;
+        eng->df2_fallback_steps++;
+        *out_use_fallback = true;
+        *out_k_cap = 0U;
+        return 0;
+    }
+
+    float r_miss = eng->step_miss_rate_ema;
+    if (r_miss > 0.14f && eng->df2_al_ema < 2.4f && eng->decode_step_epoch > 8U) {
+        eng->df2_fallback_left = 16U;
+        eng->df2_fallback_steps++;
+        *out_use_fallback = true;
+        *out_k_cap = 0U;
+        return 0;
+    }
+
+    uint32_t eff = req_k;
+    if (r_miss > 0.10f && eff > 3U) {
+        eff = 3U; /* M = 4 fast path under heavy cold NVMe misses */
+        eng->df2_gov_trunc++;
+    } else if (r_miss > 0.06f && eff > 5U) {
+        eff = 5U;
+        eng->df2_gov_trunc++;
+    }
+    *out_k_cap = eff;
+    return 0;
+}
+
+void sc_engine_df2_record_outcome(sc_engine_t *eng, uint32_t k_drafted, uint32_t accepted) {
+    if (!eng || !eng->df2_loaded || k_drafted == 0U) return;
+    float al = 1.0f + (float)accepted;
+    eng->df2_al_ema = 0.85f * eng->df2_al_ema + 0.15f * al;
 }
 
 static void df2_merge_specials_topk(

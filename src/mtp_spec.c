@@ -1941,17 +1941,32 @@ int sc_spec_step(
         }
     }
 
-    /* 1a. DF-3 DFlash2 block-diffusion drafter (preempts short PLD < 6 tok; SAM >= 6 tok stays 0 ms!) */
+    /* 1a. DF-3/DF-4 DFlash2 block-diffusion drafter (preempts short PLD < 6 tok; SAM >= 6 tok stays 0 ms!) */
     bool used_df2 = false;
+    bool df2_fallback_blk40 = false;
     if (has_df2 && k_pld < 6U) {
         uint32_t df2_k_cap = ctx->cfg.dflash2_max_k;
         if (df2_k_cap > 7U) df2_k_cap = 7U;
         if (df2_k_cap > SC_SPEC_MAX_K) df2_k_cap = SC_SPEC_MAX_K;
+        if (ctx->be.dflash2_govern) {
+            uint32_t gov_k = df2_k_cap;
+            bool fb = false;
+            if (ctx->be.dflash2_govern(ctx->be.ctx, df2_k_cap, &gov_k, &fb) == 0) {
+                if (fb) {
+                    df2_fallback_blk40 = true;
+                    df2_k_cap = 0U;
+                } else {
+                    df2_k_cap = gov_k;
+                }
+            }
+        }
         int32_t  df2_ids[SC_SPEC_MAX_K];
         float    df2_confs[SC_SPEC_MAX_K];
         uint32_t df2_got = 0U;
-        int drc = ctx->be.dflash2_draft_block(ctx->be.ctx, cur_tok, df2_k_cap,
-                                              ctx->last_h_slot, df2_ids, df2_confs, &df2_got);
+        int drc = (df2_k_cap > 0U)
+                ? ctx->be.dflash2_draft_block(ctx->be.ctx, cur_tok, df2_k_cap,
+                                              ctx->last_h_slot, df2_ids, df2_confs, &df2_got)
+                : -1;
         if (drc == 0 && df2_got > 0U) {
             if (df2_got > df2_k_cap) df2_got = df2_k_cap;
             const float cthresh = ctx->cfg.dflash2_conf_thresh;
@@ -2513,6 +2528,10 @@ verify_done:
     ctx->self_accepted += (uint64_t)acc_self;
     ctx->df2_drafted   += (uint64_t)k_df2;
     ctx->df2_accepted  += (uint64_t)acc_df2;
+    if (used_df2 && ctx->be.dflash2_outcome) {
+        ctx->be.dflash2_outcome(ctx->be.ctx, k_df2, acc_df2);
+    }
+    (void)df2_fallback_blk40;
 
     if (has_mtp && k_pld > 0U) {
         const float prate = (float)acc_pld / (float)k_pld;

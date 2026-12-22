@@ -139,6 +139,14 @@ static int vk_df2_commit(void *ctx, uint32_t pre_pos, uint32_t n_verified) {
     return sc_engine_df2_commit((sc_engine_t *)ctx, pre_pos, n_verified);
 }
 
+static int vk_df2_govern(void *ctx, uint32_t req_k, uint32_t *out_k_cap, bool *out_fallback) {
+    return sc_engine_df2_govern((sc_engine_t *)ctx, req_k, out_k_cap, out_fallback);
+}
+
+static void vk_df2_outcome(void *ctx, uint32_t k_drafted, uint32_t accepted) {
+    sc_engine_df2_record_outcome((sc_engine_t *)ctx, k_drafted, accepted);
+}
+
 static int vk_fb_topk(
     void                          *ctx,
     const int32_t                 *tokens,
@@ -3168,7 +3176,9 @@ int main(int argc, char **argv) {
         .self_draft_cache_only_topk  = vk_self_draft_cache_only_topk,
         .draft_miss_risk             = vk_draft_miss_risk,
         .dflash2_draft_block         = sc_engine_has_dflash2(app.eng) ? vk_df2_draft_block : NULL,
-        .dflash2_commit              = sc_engine_has_dflash2(app.eng) ? vk_df2_commit : NULL
+        .dflash2_commit              = sc_engine_has_dflash2(app.eng) ? vk_df2_commit : NULL,
+        .dflash2_govern              = sc_engine_has_dflash2(app.eng) ? vk_df2_govern : NULL,
+        .dflash2_outcome             = sc_engine_has_dflash2(app.eng) ? vk_df2_outcome : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");
