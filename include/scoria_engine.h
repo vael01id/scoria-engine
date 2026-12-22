@@ -219,6 +219,16 @@ int sc_engine_prefill(
     float         *out_last_h_nextn
 );
 
+/* Dump DFlash2 hidden-state taps [n_tok, n_taps, hidden] F16 to fp (.scdt chunks). */
+int sc_engine_prefill_dump_taps(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    uint32_t       doc_id,
+    FILE          *fp,
+    uint64_t      *io_tokens_written
+);
+
 /* Teacher-forced chunked logits stream (0 extra host RAM) for PPL & exact KL-divergence eval. */
 typedef void (*sc_logits_cb_t)(uint32_t pos0, uint32_t count, const float *logits, void *user);
 int sc_engine_eval_logits(

@@ -11711,6 +11711,75 @@ int sc_engine_prefill(
     return 0;
 }
 
+int sc_engine_prefill_dump_taps(
+    sc_engine_t   *eng,
+    const int32_t *tokens,
+    uint32_t       n_tokens,
+    uint32_t       doc_id,
+    FILE          *fp,
+    uint64_t      *io_tokens_written
+) {
+    if (!eng || !tokens || !fp || !eng->df2_loaded || !eng->df2_taps_enabled) return -1;
+    if (n_tokens <= SC_MAX_BATCH_GPU) return 0;
+
+    const uint32_t D      = eng->hp.hidden_size;
+    const uint32_t n_taps = eng->df2_n_taps;
+    const uint32_t tap_d  = n_taps * D;
+    uint16_t *f16_buf = (uint16_t *)malloc((size_t)SC_DF2_PF_CHUNK * tap_d * sizeof(uint16_t));
+    if (!f16_buf) return -2;
+
+    if (eng->df2_pf_slab.buffer == VK_NULL_HANDLE) {
+        uint64_t sz = (uint64_t)n_taps * SC_DF2_PF_CHUNK * D * 4ULL;
+        if (!sc_vk_slab_alloc(&eng->vk, sz, SC_VK_MEM_HOST_CACHED, 0, &eng->df2_pf_slab)) {
+            free(f16_buf);
+            return -3;
+        }
+        eng->df2_pf_cap = SC_DF2_PF_CHUNK;
+    }
+
+    if (eng->cache) sc_cache_set_prefill_mode(eng->cache, true);
+    int rc = 0;
+    uint32_t done = 0U;
+    double t0 = now_ms(eng);
+    while (done + SC_MAX_BATCH_GPU < n_tokens) {
+        uint32_t chunk = n_tokens - done;
+        if (chunk > SC_DF2_PF_CHUNK) chunk = SC_DF2_PF_CHUNK;
+        eng->df2_pf_active = true;
+        rc = forward_prefill_chunk_gpu(eng, tokens + done, chunk,
+                                       false, false, NULL, NULL, false, NULL, NULL, NULL,
+                                       true, UINT32_MAX, false, false, 0U, 0U);
+        eng->df2_pf_active = false;
+        if (rc != 0) break;
+
+        const float *planar = (const float *)eng->df2_pf_slab.mapped;
+        for (uint32_t i = 0U; i < chunk; ++i) {
+            uint16_t *dst = f16_buf + (size_t)i * tap_d;
+            for (uint32_t ti = 0U; ti < n_taps; ++ti) {
+                const float *src = planar + ((size_t)ti * eng->df2_pf_cap + i) * D;
+                for (uint32_t d = 0U; d < D; ++d) {
+                    dst[(size_t)ti * D + d] = sc_fp32_to_fp16(src[d]);
+                }
+            }
+        }
+        uint32_t ch_hdr[2] = { doc_id, chunk };
+        if (fwrite(ch_hdr, sizeof(ch_hdr), 1U, fp) != 1U ||
+            fwrite(tokens + done, sizeof(int32_t), chunk, fp) != chunk ||
+            fwrite(f16_buf, sizeof(uint16_t), (size_t)chunk * tap_d, fp) != (size_t)chunk * tap_d) {
+            rc = -4;
+            break;
+        }
+        if (io_tokens_written) *io_tokens_written += (uint64_t)chunk;
+        done += chunk;
+    }
+    eng->df2_pf_active = false;
+    if (eng->cache) sc_cache_set_prefill_mode(eng->cache, false);
+    free(f16_buf);
+    double elapsed = now_ms(eng) - t0;
+    eng->prefill_tokens += done;
+    eng->prefill_ms     += elapsed;
+    return rc;
+}
+
 int sc_engine_eval_logits(
     sc_engine_t    *eng,
     const int32_t  *tokens,

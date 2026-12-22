@@ -2640,6 +2640,9 @@ static void print_usage(void) {
         "  --eval-kl-save <path>    Save raw FP32 reference logits [n_pred, vocab] for KL-Div\n"
         "  --eval-kl-ref <path>     Compare live logits against saved FP32 reference (exact KL/top-k)\n"
         "  --eval-json <path>       Write --eval-ppl summary JSON\n"
+        "  --dump-df2-taps <out>    Dump F16 DFlash2 training taps (.scdt) via prefill\n"
+        "  --dump-df2-corpus <txt>  Input corpus file delimited by <|SCORIA_DOC|> lines\n"
+        "  --dump-df2-max-tok <n>   Max tokens to dump (default 150000)\n"
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --kbvq <e> <o>           P6-4 opt-in KBVQ-MoE 2.50-bpw codebook VQ shadow miss stripes\n"
@@ -2945,6 +2948,128 @@ static int run_eval_ppl(
     return 0;
 }
 
+static int run_dump_df2_taps(
+    sc_app_t   *app,
+    const char *corpus_path,
+    const char *out_path,
+    uint32_t    max_tok
+) {
+    if (!sc_engine_has_dflash2(app->eng)) {
+        fprintf(stderr, "[dump-df2] requires --dflash2 <path.scdf2>\n");
+        return 2;
+    }
+    FILE *cf = fopen(corpus_path, "rb");
+    if (!cf) { fprintf(stderr, "[dump-df2] cannot open corpus %s\n", corpus_path); return 2; }
+    fseek(cf, 0, SEEK_END);
+    long csz = ftell(cf);
+    fseek(cf, 0, SEEK_SET);
+    if (csz <= 0) { fclose(cf); fprintf(stderr, "[dump-df2] empty corpus\n"); return 2; }
+    char *buf = (char *)malloc((size_t)csz + 1U);
+    if (!buf || fread(buf, 1U, (size_t)csz, cf) != (size_t)csz) {
+        free(buf); fclose(cf); fprintf(stderr, "[dump-df2] corpus read failed\n"); return 2;
+    }
+    buf[csz] = '\0';
+    fclose(cf);
+
+    FILE *of = fopen(out_path, "wb");
+    if (!of) { free(buf); fprintf(stderr, "[dump-df2] cannot open output %s\n", out_path); return 2; }
+
+    typedef struct {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t n_taps;
+        uint32_t hidden;
+        int32_t  target_layer_ids[5];
+        uint32_t pad0;
+        uint64_t total_tokens;
+        uint64_t total_docs;
+        uint8_t  reserved[8];
+    } scdt_hdr_t; /* exact 64 bytes, no implicit padding */
+    const sc_hparams_t *hp = sc_engine_hparams(app->eng);
+    scdt_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic   = 0x54444353U; /* "SCDT" */
+    hdr.version = 1U;
+    hdr.n_taps  = 5U;
+    hdr.hidden  = hp->hidden_size;
+    hdr.target_layer_ids[0] = 19;
+    hdr.target_layer_ids[1] = 23;
+    hdr.target_layer_ids[2] = 27;
+    hdr.target_layer_ids[3] = 31;
+    hdr.target_layer_ids[4] = 35;
+    if (fwrite(&hdr, sizeof(hdr), 1U, of) != 1U) {
+        fclose(of); free(buf); fprintf(stderr, "[dump-df2] header write failed\n"); return 2;
+    }
+
+    const char *delim = "<|SCORIA_DOC|>";
+    const size_t dlen = strlen(delim);
+    const char *p = buf;
+    uint32_t doc_id = 0U;
+    uint64_t written = 0ULL;
+    ULONGLONG t0 = GetTickCount64();
+    int rc = 0;
+
+    while (*p && (max_tok == 0U || written < (uint64_t)max_tok)) {
+        const char *sep = strstr(p, delim);
+        size_t slen = sep ? (size_t)(sep - p) : strlen(p);
+        while (slen > 0U && (p[0] == '\r' || p[0] == '\n')) { p++; slen--; }
+        size_t trim = slen;
+        while (trim > 0U && (p[trim - 1U] == '\r' || p[trim - 1U] == '\n' || p[trim - 1U] == ' ')) trim--;
+        if (trim >= 16U) {
+            int need = sc_tok_encode(&app->tok, p, trim, NULL, 0U, true);
+            if (need < 0) need = -need;
+            if (need >= 16) {
+                int32_t *ids = (int32_t *)malloc((size_t)need * sizeof(int32_t));
+                if (!ids) { rc = -2; break; }
+                int got = sc_tok_encode(&app->tok, p, trim, ids, (size_t)need, true);
+                if (got >= 16) {
+                    uint32_t off = 0U;
+                    uint32_t n_all = (uint32_t)got;
+                    while (off + 16U <= n_all && (max_tok == 0U || written < (uint64_t)max_tok)) {
+                        uint32_t seg = n_all - off;
+                        if (seg > 1024U) seg = 1024U;
+                        if (max_tok > 0U && written + (uint64_t)seg > (uint64_t)max_tok) {
+                            uint32_t left = (uint32_t)((uint64_t)max_tok - written);
+                            if (left <= 4U) break;
+                            seg = left;
+                        }
+                        sc_engine_reset_state(app->eng);
+                        rc = sc_engine_prefill_dump_taps(app->eng, ids + off, seg, doc_id, of, &written);
+                        if (rc != 0) break;
+                        doc_id++;
+                        off += seg;
+                    }
+                    fflush(of);
+                    if (rc != 0) { free(ids); break; }
+                    if ((doc_id % 10U) == 0U || (max_tok > 0U && written >= (uint64_t)max_tok)) {
+                        double sec = (double)(GetTickCount64() - t0) / 1000.0;
+                        double tps = (sec > 0.1) ? ((double)written / sec) : 0.0;
+                        double eta = (max_tok > 0U && tps > 1.0) ? ((double)(max_tok - written) / tps / 60.0) : 0.0;
+                        fprintf(stderr, "[dump-df2] docs=%u tok=%llu/%u (%.1f tok/s, %.1f min elapsed, ETA %.1f min)\n",
+                                doc_id, (unsigned long long)written, max_tok, tps, sec / 60.0, eta);
+                        fflush(stderr);
+                    }
+                }
+                free(ids);
+            }
+        }
+        if (!sep) break;
+        p = sep + dlen;
+    }
+
+    hdr.total_tokens = written;
+    hdr.total_docs   = (uint64_t)doc_id;
+    fseek(of, 0, SEEK_SET);
+    (void)fwrite(&hdr, sizeof(hdr), 1U, of);
+    fflush(of);
+    fclose(of);
+    free(buf);
+    fprintf(stderr, "[dump-df2] DONE rc=%d docs=%u tokens=%llu out=%s (%.2f GB)\n",
+            rc, doc_id, (unsigned long long)written, out_path,
+            (double)written * (double)(5U * hp->hidden_size * 2U + 4U) / 1e9);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     sc_engine_config_t ecfg = sc_engine_default_config();
     sc_spec_config_t   scfg = sc_spec_default_config();
@@ -2963,6 +3088,9 @@ int main(int argc, char **argv) {
     const char *eval_kl_ref       = NULL;
     const char *eval_json_path    = NULL;
     uint32_t    eval_max_tok      = 2048U;
+    const char *dump_df2_out      = NULL;
+    const char *dump_df2_corpus   = NULL;
+    uint32_t    dump_df2_max_tok  = 150000U;
     int32_t     max_tok   = 256;
     bool        max_tok_set = false;
     uint16_t    serve_port = 0;
@@ -3160,6 +3288,12 @@ int main(int argc, char **argv) {
             eval_kl_ref = argv[++i];
         } else if (strcmp(argv[i], "--eval-json") == 0 && i + 1 < argc) {
             eval_json_path = argv[++i];
+        } else if (strcmp(argv[i], "--dump-df2-taps") == 0 && i + 1 < argc) {
+            dump_df2_out = argv[++i];
+        } else if (strcmp(argv[i], "--dump-df2-corpus") == 0 && i + 1 < argc) {
+            dump_df2_corpus = argv[++i];
+        } else if (strcmp(argv[i], "--dump-df2-max-tok") == 0 && i + 1 < argc) {
+            dump_df2_max_tok = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
@@ -3286,6 +3420,10 @@ int main(int argc, char **argv) {
 
     if (eval_ppl_path) {
         if (run_eval_ppl(&app, eval_ppl_path, eval_max_tok, eval_kl_save, eval_kl_ref, eval_json_path) != 0) {
+            goto cleanup;
+        }
+    } else if (dump_df2_out && dump_df2_corpus) {
+        if (run_dump_df2_taps(&app, dump_df2_corpus, dump_df2_out, dump_df2_max_tok) != 0) {
             goto cleanup;
         }
     } else if (serve_port > 0) {
