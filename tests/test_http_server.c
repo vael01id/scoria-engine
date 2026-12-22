@@ -490,7 +490,7 @@ int main(void) {
     {
         printf("[TEST 2] POST /v1/chat/completions (stream: false) <think>+<tool_call>+escaping...\n");
         static const char *pieces[] = {
-            "<think>plan</think>",
+            "plan</think>",
             "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.c\"}}</tool_call>"
         };
         mock.pieces          = pieces;
@@ -526,7 +526,7 @@ int main(void) {
         CHECK(strstr(mock.last_prompt_text, "<|im_start|>system\nYou are a coder.") != NULL, "missing system");
         CHECK(strstr(mock.last_prompt_text, "<tools>\n") != NULL, "missing tools injection");
         CHECK(strstr(mock.last_prompt_text, "\"read_file\"") != NULL, "missing tool def");
-        CHECK(strstr(mock.last_prompt_text, "<|im_start|>assistant\n") != NULL, "missing assistant prompt");
+        CHECK(strstr(mock.last_prompt_text, "<|im_start|>assistant\n<think>") != NULL, "missing assistant prompt");
 
         char reasoning[128] = {0}, fn_name[128] = {0}, fn_args[256] = {0};
         char finish[64] = {0}, tc_type[64] = {0}, tc_id[64] = {0};
@@ -555,7 +555,7 @@ int main(void) {
 
         /* Escaping stress test (quotes, backslashes, newlines, tabs, decode_via_cb=true) */
         static const char *esc_pieces[] = {
-            "<think>line1\n\"quoted\"\\t</think>",
+            "line1\n\"quoted\"\\t</think>",
             "say \"hi\"\tC:\\a\\b\n"
         };
         mock.pieces          = esc_pieces;
@@ -580,8 +580,7 @@ int main(void) {
     {
         printf("[TEST 3] POST /v1/chat/completions (stream: true) SSE + split tags + UTF-8...\n");
         static const char *split_pieces[] = {
-            "<th",
-            "ink>step ",
+            "step ",
             "1 < 2",
             "</th",
             "ink>Hi ",
@@ -669,7 +668,7 @@ int main(void) {
         http_resp_free(&r);
 
         /* Stop sequence split across tokens */
-        static const char *stop_pieces[] = { "Hello ", "STO", "P_NOW ignored", "more" };
+        static const char *stop_pieces[] = { "</think>Hello ", "STO", "P_NOW ignored", "more" };
         mock.pieces          = stop_pieces;
         mock.n_pieces        = 4;
         mock.emit_eos_at_end = false;
@@ -685,7 +684,7 @@ int main(void) {
 
         /* Adversarial overlapping false-start tags & multiple tool calls in one response */
         static const char *adv_pieces[] = {
-            "a <", "<th", "ink>x</thin", "y</think>",
+            "</think>a <", "<th", "ink>x</thin", "y</think>",
             "ok <tool_foo> ",
             "<tool_call>{\"name\":\"f1\",\"arguments\":{\"k\":1}}</tool_call>",
             "<tool_call>{\"name\":\"f2\",\"arguments\":{\"k\":2}}</tool_call>"

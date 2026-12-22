@@ -432,6 +432,11 @@ static int run_generation(
     think_scan_t tscan;
     memset(&tscan, 0, sizeof(tscan));
     if (app->think_budget > 0) {
+        int32_t to_id = -1;
+        if (sc_tok_encode(&app->tok, "<think>", 7U, &to_id, 1U, true) == 1 &&
+            prompt_tokens[n_prompt - 1U] == to_id) {
+            tscan.stage = 1;
+        }
         hist_cap = n_prompt + (size_t)max_tokens + 32U;
         hist = (int32_t *)malloc(hist_cap * sizeof(int32_t));
         if (hist) {
@@ -2069,6 +2074,9 @@ static void think_ui_begin_turn(sc_think_ui_t *ui, bool no_think) {
         ui_print_scoria_badge(ui);
         md_stream_init(&ui->md, ui, false);
         fflush(stdout);
+    } else {
+        /* Aligned Qwen4 template opens "<think>" in the prompt itself. */
+        ui->stage = SC_UI_THINK;
     }
 }
 
@@ -3360,8 +3368,8 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            const char *asst_open = no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                                             : "<|im_start|>assistant\n";
+            const char *asst_open = no_think ? "<|im_start|>assistant\n<think></think>"
+                                             : "<|im_start|>assistant\n<think>";
             size_t msg_cap = llen + 160U;
             char  *msg_buf = (char *)malloc(msg_cap);
             if (hist_len == 0U) {
@@ -3511,8 +3519,8 @@ int main(int argc, char **argv) {
         char *chat_buf = NULL;
         const char *text_in = prompt;
         if (wrap_chat) {
-            const char *asst_open = no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                                             : "<|im_start|>assistant\n";
+            const char *asst_open = no_think ? "<|im_start|>assistant\n<think></think>"
+                                             : "<|im_start|>assistant\n<think>";
             size_t need = strlen(prompt) + 160U;
             chat_buf = (char *)malloc(need);
             snprintf(chat_buf, need, "<|im_start|>user\n%s<|im_end|>\n%s", prompt, asst_open);

@@ -1043,12 +1043,12 @@ static bool render_qwen4_chatml(const chat_req_t *r, bool no_think, sb_t *out) {
             }
             sb_append_str(out, "<|im_end|>\n");
         } else if (strcmp(m->role, "assistant") == 0) {
-            sb_append_str(out, "<|im_start|>assistant\n");
+            /* Official Qwen4 ChatML template always wraps assistant turns with <think>...</think> */
+            sb_append_str(out, "<|im_start|>assistant\n<think>");
             if (m->reasoning_content && m->reasoning_content[0] != '\0') {
-                sb_append_str(out, "<think>\n");
                 sb_append_str(out, m->reasoning_content);
-                sb_append_str(out, "\n</think>\n\n");
             }
+            sb_append_str(out, "</think>");
             bool wrote_body = false;
             if (m->content && m->content[0] != '\0') {
                 sb_append_str(out, m->content);
@@ -1081,8 +1081,8 @@ static bool render_qwen4_chatml(const chat_req_t *r, bool no_think, sb_t *out) {
         }
     }
 
-    sb_append_str(out, no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                                : "<|im_start|>assistant\n");
+    sb_append_str(out, no_think ? "<|im_start|>assistant\n<think></think>"
+                                : "<|im_start|>assistant\n<think>");
     return !out->oom;
 }
 
@@ -1872,6 +1872,7 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
     gc.srv             = srv;
     gc.sock            = sock;
     gc.params          = &req.params;
+    gc.state           = srv->no_think ? PARSE_TEXT : PARSE_THINK;
     gc.req_num         = ++srv->req_seq;
     gc.created         = (int64_t)time(NULL);
     gc.n_prompt_tokens = n_prompt;
