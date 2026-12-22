@@ -167,8 +167,11 @@ void main() {
         float m0 = -3.402823466e+38, l0 = 0.0;
         float m1 = -3.402823466e+38, l1 = 0.0;
 
-        uint n_sel   = (pc.sel_counts_bda != 0ul) ? U32Buf(pc.sel_counts_bda).d[m]
-                     : ((pc.max_sel == 0u) ? (pc.dense_len + m) : pc.dense_len);
+        bool tree_mode = (pc.max_sel == 0x80000000u) && (pc.sel_counts_bda == 0ul);
+        uint tree_mask = tree_mode ? uint((pc.sel_cells_bda >> (m * 8u)) & 0xFFul) : 0xFFu;
+        uint n_sel     = tree_mode ? (pc.dense_len + gl_NumWorkGroups.y)
+                       : ((pc.sel_counts_bda != 0ul) ? U32Buf(pc.sel_counts_bda).d[m]
+                       : ((pc.max_sel == 0u) ? (pc.dense_len + m) : pc.dense_len));
         uint i_start = 0u;
         uint i_end   = n_sel;
         if (n_splits > 1u) {
@@ -187,7 +190,8 @@ void main() {
 
         if (KV_MODE == 1u) {
             for (uint i = i_start; i < i_end; ++i) {
-                uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
+                if (tree_mode && i >= pc.dense_len && (((tree_mask >> (i - pc.dense_len)) & 1u) == 0u)) continue;
+                uint cell = (!tree_mode && pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
                 uvec2 qk, qv;
                 float dk, dv;
                 load_kv8_q8_raw(pc.k_cache_bda, cell, kv_h, lane, qk, dk);
@@ -220,7 +224,8 @@ void main() {
             }
         } else {
             for (uint i = i_start; i < i_end; ++i) {
-                uint cell = (pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
+                if (tree_mode && i >= pc.dense_len && (((tree_mask >> (i - pc.dense_len)) & 1u) == 0u)) continue;
+                uint cell = (!tree_mode && pc.sel_cells_bda != 0ul) ? SEL.d[sel_base + i] : i;
                 vec4 k_lo, k_hi, v_lo, v_hi;
                 load_kv8_f16(pc.k_cache_bda, cell, kv_h, lane, k_lo, k_hi);
                 load_kv8_f16(pc.v_cache_bda, cell, kv_h, lane, v_lo, v_hi);

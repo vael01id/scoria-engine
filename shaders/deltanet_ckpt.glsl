@@ -71,7 +71,20 @@ void main() {
         bool is_qk = (head < 2u * pc.n_k_heads);
         uint sg0   = local_h * 4u;
 
+        bool is_tree = (pc.conv_parity & 2u) != 0u;
+        float init_s0 = s0, init_s1 = s1, init_s2 = s2;
         for (uint m = 0u; m < pc.M; ++m) {
+            if (is_tree) {
+                uint par = (pc.conv_parity >> (2u + 3u * m)) & 7u;
+                if (par != 7u) {
+                    F32Buf CKP = F32Buf(pc.ckpt_bda + uint64_t(par) * pc.ckpt_stride);
+                    s0 = CKP.d[0u * CONV_CH + c];
+                    s1 = CKP.d[1u * CONV_CH + c];
+                    s2 = CKP.d[2u * CONV_CH + c];
+                } else {
+                    s0 = init_s0; s1 = init_s1; s2 = init_s2;
+                }
+            }
             float s3  = QKV_IN.d[m * IN_STRIDE + c];
             float cv  = cw.x * s0 + cw.y * s1 + cw.z * s2 + cw.w * s3;
             float val = sc_silu(cv);
@@ -235,10 +248,17 @@ void main() {
     }
     barrier();
 
+    bool is_tree = (pc.mode == 1u) && ((pc.conv_parity & 2u) != 0u);
     for (uint j = sg_id; j < 128u; j += 8u) {
         uint s_idx = h_base + j * 32u + lane;
-        vec4 sv = S4.d[s_idx];
+        vec4 sv_init = S4.d[s_idx];
+        vec4 sv = sv_init;
         for (uint m = 0u; m < pc.M; ++m) {
+            if (is_tree) {
+                uint par = (pc.conv_parity >> (2u + 3u * m)) & 7u;
+                if (par == 7u) sv = sv_init;
+                else if (par + 1u != m) sv = F32Vec4Buf(pc.ckpt_bda + uint64_t(par) * pc.ckpt_stride).d[s_idx];
+            }
             sv *= s_decay[m];
             vec4 kv = s_k[m][lane];
             float kv_mem  = subgroupAdd(dot(sv, kv));

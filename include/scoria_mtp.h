@@ -143,6 +143,16 @@ typedef struct sc_spec_backend {
     int (*dflash2_govern)(void *ctx, uint32_t req_k, uint32_t *out_k_cap, bool *out_fallback);
     void (*dflash2_outcome)(void *ctx, uint32_t k_drafted, uint32_t accepted);
     uint32_t (*dflash2_select_k)(void *ctx, const float *p_sel, uint32_t k_drafted, float conf_thresh);
+    /* DDTree branching draft/verify/commit hooks (n_nodes <= 8, 100% lossless) */
+    int (*dflash2_draft_tree)(void *ctx, int32_t anchor_tok, uint32_t max_nodes,
+                              int32_t *out_tokens, int32_t *out_parents, uint32_t *out_depths,
+                              uint8_t *out_anc_mask, float *out_node_prob, uint32_t *out_n_nodes);
+    int (*forward_tree_greedy_top3)(void *ctx, const int32_t *tokens, const int32_t *parents,
+                                    const uint32_t *depths, const uint8_t *anc_mask,
+                                    uint32_t n_nodes, int32_t *out_top3_ids);
+    int (*commit_tree_path)(void *ctx, const int32_t *tokens, const int32_t *parents,
+                            const uint32_t *depths, uint32_t n_nodes, uint32_t pre_pos,
+                            const uint32_t *path_nodes, uint32_t n_path);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -161,6 +171,7 @@ typedef struct {
     uint32_t self_draft_k;         /* P7-2 SpecMoE cache-only greedy self-draft depth (0 = OFF) */
     uint32_t dflash2_max_k;        /* DF-3 DFlash2 block draft depth 0=OFF, 1..7 */
     float    dflash2_conf_thresh;  /* DF-3/4 cumulative CandidateSelector confidence cutoff (<=0 = OFF) */
+    bool     dflash2_tree;         /* DDTree branching draft verify (default OFF) */
 } sc_spec_config_t;
 
 typedef struct {

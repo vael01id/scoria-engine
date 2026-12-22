@@ -58,6 +58,7 @@ typedef struct {
     float       dflash2_conf_thresh;     /* DF-3/4 cumulative confidence cutoff (0 -> 0.25) */
     bool        dflash2_governor;        /* DF-4 roofline miss-risk governor & blk.40 cold fallback */
     bool        dflash2_turbo;           /* DF-4 opt-in tail-slot Q3_S shadow read (default OFF) */
+    bool        dflash2_tree;            /* DDTree branching verify (default OFF) */
 } sc_engine_config_t;
 
 typedef struct {
@@ -138,6 +139,34 @@ int      sc_engine_df2_draft_block(
     float       *out_draft_confs,
     uint32_t    *out_k_drafted
 );
+typedef struct {
+    int32_t  tokens[8];
+    int32_t  parents[8];
+    uint32_t depths[8];
+    uint8_t  anc_mask[8];
+    float    node_prob[8];
+    uint32_t n_nodes;
+} sc_df2_tree_t;
+
+int      sc_engine_df2_draft_tree(
+    sc_engine_t   *eng,
+    int32_t        anchor_tok,
+    uint32_t       max_nodes,
+    sc_df2_tree_t *out_tree
+);
+int      sc_engine_forward_tree_greedy_top3(
+    sc_engine_t         *eng,
+    const sc_df2_tree_t *tree,
+    int32_t             *out_top3_ids
+);
+int      sc_engine_commit_tree_path(
+    sc_engine_t         *eng,
+    const sc_df2_tree_t *tree,
+    uint32_t             pre_pos,
+    const uint32_t      *path_nodes,
+    uint32_t             n_path
+);
+
 int      sc_engine_df2_commit(sc_engine_t *eng, uint32_t pre_pos, uint32_t n_verified);
 int      sc_engine_df2_govern(
     sc_engine_t *eng,

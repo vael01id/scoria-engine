@@ -1946,7 +1946,72 @@ int sc_spec_step(
     /* 1a. DF-3/DF-4 DFlash2 block-diffusion drafter (preempts short PLD < 6 tok; SAM >= 6 tok stays 0 ms!) */
     bool used_df2 = false;
     bool df2_fallback_blk40 = false;
-    if (has_df2 && k_pld < 6U) {
+    if (has_df2 && k_pld < 6U && ctx->cfg.dflash2_tree && greedy && !has_penalty &&
+        ctx->be.dflash2_draft_tree && ctx->be.forward_tree_greedy_top3 && ctx->be.commit_tree_path &&
+        pre_pos + 8U <= 2048U) {
+        uint32_t df2_k_cap = ctx->cfg.dflash2_max_k;
+        if (df2_k_cap > 7U) df2_k_cap = 7U;
+        if (ctx->be.dflash2_govern) {
+            uint32_t gov_k = df2_k_cap;
+            bool fb = false;
+            if (ctx->be.dflash2_govern(ctx->be.ctx, df2_k_cap, &gov_k, &fb) == 0) {
+                if (fb) { df2_fallback_blk40 = true; df2_k_cap = 0U; }
+                else df2_k_cap = gov_k;
+            }
+        }
+        int32_t  t_toks[8], t_pars[8], t_top3[24];
+        uint32_t t_deps[8], t_n = 0U;
+        uint8_t  t_mask[8];
+        float    t_prob[8];
+        if (df2_k_cap > 0U &&
+            ctx->be.dflash2_draft_tree(ctx->be.ctx, cur_tok, df2_k_cap + 1U,
+                                       t_toks, t_pars, t_deps, t_mask, t_prob, &t_n) == 0 && t_n >= 2U) {
+            int frc = ctx->be.forward_tree_greedy_top3(ctx->be.ctx, t_toks, t_pars, t_deps, t_mask, t_n, t_top3);
+            if (frc == 0) {
+                uint32_t path[8];
+                uint32_t cur = 0U, acc = 0U;
+                int32_t  ntok = t_top3[0];
+                path[0] = 0U;
+                for (;;) {
+                    int32_t pred = t_top3[cur * 3U];
+                    if (acc >= 7U) { ntok = pred; break; }
+                    uint32_t hit = UINT32_MAX;
+                    for (uint32_t c = 1U; c < t_n; ++c) {
+                        if (t_pars[c] == (int32_t)cur && t_toks[c] == pred) { hit = c; break; }
+                    }
+                    if (hit == UINT32_MAX) { ntok = pred; break; }
+                    out_tokens[acc++] = pred;
+                    cur = hit;
+                    path[acc] = cur;
+                }
+                int crc = ctx->be.commit_tree_path(ctx->be.ctx, t_toks, t_pars, t_deps, t_n, pre_pos, path, acc + 1U);
+                if (crc != 0) return crc;
+                uint32_t n_em = acc + 1U;
+                ctx->pos = pre_pos + n_em;
+                for (uint32_t i = 0U; i < acc; ++i) {
+                    if (hist_push(ctx, out_tokens[i]) != 0) return -2;
+                }
+                out_tokens[acc] = ntok;
+                ctx->total_steps++;
+                ctx->total_emitted  += (uint64_t)n_em;
+                ctx->total_drafted  += (uint64_t)(t_n - 1U);
+                ctx->total_accepted += (uint64_t)acc;
+                ctx->df2_drafted    += (uint64_t)(t_n - 1U);
+                ctx->df2_accepted   += (uint64_t)acc;
+                if (ctx->be.dflash2_outcome) ctx->be.dflash2_outcome(ctx->be.ctx, t_n - 1U, acc);
+                if (out_info) {
+                    out_info->draft_source = SC_DRAFT_DFLASH2;
+                    out_info->k_drafted    = t_n - 1U;
+                    out_info->k_accepted   = acc;
+                    out_info->n_emitted    = n_em;
+                    out_info->new_pos      = pre_pos + n_em;
+                }
+                return (int)n_em;
+            }
+            return frc;
+        }
+    }
+    if (has_df2 && !df2_fallback_blk40 && k_pld < 6U) {
         uint32_t df2_k_cap = ctx->cfg.dflash2_max_k;
         if (df2_k_cap > 7U) df2_k_cap = 7U;
         if (df2_k_cap > SC_SPEC_MAX_K) df2_k_cap = SC_SPEC_MAX_K;

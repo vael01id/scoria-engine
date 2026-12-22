@@ -1308,6 +1308,65 @@ static int run_self_test(bool validate) {
         printf("      [3c] P4-3 M=12 Top-3 (36/36) + P4-4 M=12 regret + M=8 ckpt/ckpt0 rollback bit-exact (diff=0.00e+00)\n");
     }
 
+    /* 3d. DDTree M=6 Forked-Tree Exact Parity vs Sequential M=1 (incl. non-contiguous branch commit) */
+    {
+        const int32_t pfx[3] = { 11, 23, 37 };
+        const int32_t cont[2] = { 101, 109 };
+        sc_df2_tree_t tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.n_nodes = 6U;
+        const int32_t t_toks[6]  = { 41, 53, 67, 79, 83, 97 };
+        const int32_t pars[6]  = { -1, 0, 1, 0, 3, 2 };
+        const uint32_t deps[6] = { 0U, 1U, 2U, 1U, 2U, 3U };
+        const uint8_t msks[6]  = { 0x01U, 0x03U, 0x07U, 0x09U, 0x19U, 0x27U };
+        memcpy(tr.tokens, t_toks, sizeof(t_toks));
+        memcpy(tr.parents, pars, sizeof(pars));
+        memcpy(tr.depths, deps, sizeof(deps));
+        memcpy(tr.anc_mask, msks, sizeof(msks));
+
+        int32_t ref_top3[6][3];
+        float   ref_cont[2][SYNTH_VOCAB];
+        for (uint32_t u = 0U; u < 6U; ++u) {
+            int32_t seq[4];
+            uint32_t len = 0U;
+            int32_t cur = (int32_t)u;
+            while (cur >= 0) { seq[len++] = tr.tokens[cur]; cur = tr.parents[cur]; }
+            sc_engine_reset_state(vk);
+            for (uint32_t i = 0U; i < 3U; ++i) CHECK(sc_engine_forward(vk, &pfx[i], 1U, NULL, NULL) == 0, "ddt ref pfx");
+            for (uint32_t i = len; i > 0U; --i) {
+                CHECK(sc_engine_forward_greedy_top3(vk, &seq[i - 1U], 1U, ref_top3[u]) == 0, "ddt ref node");
+            }
+            if (u == 4U) {
+                for (uint32_t c = 0U; c < 2U; ++c) {
+                    CHECK(sc_engine_forward(vk, &cont[c], 1U, ref_cont[c], NULL) == 0, "ddt ref cont");
+                }
+            }
+        }
+
+        sc_engine_reset_state(vk);
+        for (uint32_t i = 0U; i < 3U; ++i) CHECK(sc_engine_forward(vk, &pfx[i], 1U, NULL, NULL) == 0, "ddt pfx");
+        int32_t tr_top3[18];
+        memset(tr_top3, 0, sizeof(tr_top3));
+        CHECK(sc_engine_forward_tree_greedy_top3(vk, &tr, tr_top3) == 0, "ddt tree fwd");
+        for (uint32_t u = 0U; u < 6U; ++u) {
+            for (uint32_t k = 0U; k < 3U; ++k) {
+                CHECK(tr_top3[u * 3U + k] == ref_top3[u][k],
+                      "ddt top3 mismatch node=%u r=%u: got=%d exp=%d", u, k, tr_top3[u * 3U + k], ref_top3[u][k]);
+            }
+        }
+        const uint32_t path_b[3] = { 0U, 3U, 4U };
+        CHECK(sc_engine_commit_tree_path(vk, &tr, 3U, path_b, 3U) == 0 && sc_engine_pos(vk) == 6U, "ddt commit branch");
+        float got_cont[2][SYNTH_VOCAB];
+        float max_cd = 0.0f;
+        for (uint32_t c = 0U; c < 2U; ++c) {
+            CHECK(sc_engine_forward(vk, &cont[c], 1U, got_cont[c], NULL) == 0, "ddt got cont");
+            float d = max_abs_err(ref_cont[c], got_cont[c], SYNTH_VOCAB);
+            if (d > max_cd) max_cd = d;
+        }
+        CHECK(max_cd == 0.0f, "ddt branch commit cont diff=%.3e", max_cd);
+        printf("      [3d] DDTree M=6 forked-tree top3 (18/18) + branch [0,3,4] commit cont EXACT (diff=0.00e+00)\n");
+    }
+
     /* 4. Phase 6 --prefetch-markov Lossless Parity (2 passes so Markov learns cnt>=2 & actually prefetches!) */
     sc_engine_config_t mk_cfg = cfg;
     mk_cfg.prefetch_markov = true;

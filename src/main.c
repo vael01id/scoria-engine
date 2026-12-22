@@ -151,6 +151,51 @@ static uint32_t vk_df2_select_k(void *ctx, const float *p_sel, uint32_t k_drafte
     return sc_engine_df2_select_k((sc_engine_t *)ctx, p_sel, k_drafted, conf_thresh);
 }
 
+static int vk_df2_draft_tree(
+    void *ctx, int32_t anchor_tok, uint32_t max_nodes,
+    int32_t *out_tokens, int32_t *out_parents, uint32_t *out_depths,
+    uint8_t *out_anc_mask, float *out_node_prob, uint32_t *out_n_nodes
+) {
+    sc_df2_tree_t tr;
+    int rc = sc_engine_df2_draft_tree((sc_engine_t *)ctx, anchor_tok, max_nodes, &tr);
+    if (rc != 0) return rc;
+    memcpy(out_tokens, tr.tokens, sizeof(tr.tokens));
+    memcpy(out_parents, tr.parents, sizeof(tr.parents));
+    memcpy(out_depths, tr.depths, sizeof(tr.depths));
+    memcpy(out_anc_mask, tr.anc_mask, sizeof(tr.anc_mask));
+    memcpy(out_node_prob, tr.node_prob, sizeof(tr.node_prob));
+    *out_n_nodes = tr.n_nodes;
+    return 0;
+}
+
+static int vk_forward_tree_greedy_top3(
+    void *ctx, const int32_t *tokens, const int32_t *parents,
+    const uint32_t *depths, const uint8_t *anc_mask, uint32_t n_nodes, int32_t *out_top3_ids
+) {
+    sc_df2_tree_t tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.n_nodes = n_nodes;
+    memcpy(tr.tokens, tokens, (size_t)n_nodes * sizeof(int32_t));
+    memcpy(tr.parents, parents, (size_t)n_nodes * sizeof(int32_t));
+    memcpy(tr.depths, depths, (size_t)n_nodes * sizeof(uint32_t));
+    memcpy(tr.anc_mask, anc_mask, (size_t)n_nodes * sizeof(uint8_t));
+    return sc_engine_forward_tree_greedy_top3((sc_engine_t *)ctx, &tr, out_top3_ids);
+}
+
+static int vk_commit_tree_path(
+    void *ctx, const int32_t *tokens, const int32_t *parents,
+    const uint32_t *depths, uint32_t n_nodes, uint32_t pre_pos,
+    const uint32_t *path_nodes, uint32_t n_path
+) {
+    sc_df2_tree_t tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.n_nodes = n_nodes;
+    memcpy(tr.tokens, tokens, (size_t)n_nodes * sizeof(int32_t));
+    memcpy(tr.parents, parents, (size_t)n_nodes * sizeof(int32_t));
+    memcpy(tr.depths, depths, (size_t)n_nodes * sizeof(uint32_t));
+    return sc_engine_commit_tree_path((sc_engine_t *)ctx, &tr, pre_pos, path_nodes, n_path);
+}
+
 static int vk_fb_topk(
     void                          *ctx,
     const int32_t                 *tokens,
@@ -2978,6 +3023,8 @@ int main(int argc, char **argv) {
             ecfg.dflash2_governor = (strtoul(argv[++i], NULL, 10) != 0UL);
         } else if (strcmp(argv[i], "--dflash2-turbo") == 0) {
             ecfg.dflash2_turbo = true;
+        } else if (strcmp(argv[i], "--dflash2-tree") == 0 && i + 1 < argc) {
+            ecfg.dflash2_tree = (strtoul(argv[++i], NULL, 10) != 0UL);
         } else if (strcmp(argv[i], "--adaptive-k") == 0) {
             scfg.adaptive_k = true;
         } else if (strcmp(argv[i], "--prompt-lookup") == 0) {
@@ -3108,13 +3155,16 @@ int main(int argc, char **argv) {
     if (ecfg.dflash2_path && ecfg.dflash2_path[0] != '\0') {
         scfg.dflash2_max_k       = ecfg.dflash2_max_k ? ecfg.dflash2_max_k : 7U;
         scfg.dflash2_conf_thresh = ecfg.dflash2_conf_thresh;
+        scfg.dflash2_tree        = ecfg.dflash2_tree;
     } else {
         scfg.dflash2_max_k = 0U;
+        scfg.dflash2_tree  = false;
     }
     uint32_t pld_k = scfg.enable_prompt_lookup ? scfg.pld_max_k : 0U;
     uint32_t df2_k = scfg.dflash2_max_k;
     uint32_t max_ck = (scfg.max_draft_k > pld_k) ? scfg.max_draft_k : pld_k;
     if (df2_k > max_ck) max_ck = df2_k;
+    if (scfg.dflash2_tree && df2_k > 0U && max_ck < df2_k + 1U) max_ck = df2_k + 1U;
     if (scfg.self_draft_k > max_ck) max_ck = scfg.self_draft_k;
     if (max_ck > 0U && max_ck < 3U) max_ck = 3U; /* P6-5 Token Recycling extends k_drafted up to 3 (M <= 4) */
     ecfg.max_ckpt_slots = (int32_t)max_ck;
@@ -3193,7 +3243,10 @@ int main(int argc, char **argv) {
         .dflash2_commit              = sc_engine_has_dflash2(app.eng) ? vk_df2_commit : NULL,
         .dflash2_govern              = sc_engine_has_dflash2(app.eng) ? vk_df2_govern : NULL,
         .dflash2_outcome             = sc_engine_has_dflash2(app.eng) ? vk_df2_outcome : NULL,
-        .dflash2_select_k            = sc_engine_has_dflash2(app.eng) ? vk_df2_select_k : NULL
+        .dflash2_select_k            = sc_engine_has_dflash2(app.eng) ? vk_df2_select_k : NULL,
+        .dflash2_draft_tree          = sc_engine_has_dflash2(app.eng) ? vk_df2_draft_tree : NULL,
+        .forward_tree_greedy_top3    = sc_engine_has_dflash2(app.eng) ? vk_forward_tree_greedy_top3 : NULL,
+        .commit_tree_path            = sc_engine_has_dflash2(app.eng) ? vk_commit_tree_path : NULL
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");

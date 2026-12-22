@@ -219,6 +219,22 @@ int sc_df2_vk_selector_walk(
     size_t         err_cap
 );
 
+/* DDTree best-first branching tree builder over DFlash2 selector lattice (n_nodes <= 8). */
+int sc_df2_build_ddtree(
+    int32_t        anchor_token_id,
+    uint32_t       n_pred,
+    uint32_t       top_k,
+    const int32_t *cand_ids,
+    const float   *lattice,
+    uint32_t       max_nodes,
+    int32_t       *out_tokens,
+    int32_t       *out_parents,
+    uint32_t      *out_depths,
+    uint8_t       *out_anc_mask,
+    float         *out_node_prob,
+    uint32_t      *out_n_nodes
+);
+
 /* Total bytes allocated inside DEVICE_LOCAL (heap[0]) + Host RAM selector tables. */
 uint64_t sc_df2_vk_device_bytes(const sc_df2_vk_t *df2);
 uint64_t sc_df2_vk_host_bytes(const sc_df2_vk_t *df2);

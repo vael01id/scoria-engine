@@ -1005,6 +1005,109 @@ int sc_df2_vk_selector_walk(
     return 0;
 }
 
+int sc_df2_build_ddtree(
+    int32_t        anchor_token_id,
+    uint32_t       n_pred,
+    uint32_t       top_k,
+    const int32_t *cand_ids,
+    const float   *lattice,
+    uint32_t       max_nodes,
+    int32_t       *out_tokens,
+    int32_t       *out_parents,
+    uint32_t      *out_depths,
+    uint8_t       *out_anc_mask,
+    float         *out_node_prob,
+    uint32_t      *out_n_nodes
+) {
+    if (!cand_ids || !lattice || !out_tokens || !out_parents || !out_depths ||
+        !out_anc_mask || !out_node_prob || !out_n_nodes ||
+        n_pred == 0U || top_k == 0U || top_k > 32U || max_nodes < 2U || max_nodes > 8U) {
+        return -1;
+    }
+
+    typedef struct {
+        float    cum_logp;
+        int32_t  parent_node;
+        uint32_t e;
+        uint32_t cand_c;
+        int32_t  tok_id;
+    } ddt_cand_t;
+
+    ddt_cand_t pool[64];
+    uint32_t   n_pool = 0U;
+    uint32_t   node_cand[8] = {0};
+
+    out_tokens[0]    = anchor_token_id;
+    out_parents[0]   = -1;
+    out_depths[0]    = 0U;
+    out_anc_mask[0]  = 1U;
+    out_node_prob[0] = 1.0f;
+    uint32_t n_nodes = 1U;
+
+    /* Helper macro: expand node u at depth e (push top-4 children for root, top-3 otherwise) */
+    #define DDT_PUSH_CHILDREN(u_idx, e_pos, p_slot, base_lp, k_branch) do { \
+        if ((e_pos) < n_pred) { \
+            const float   *row = lattice + ((size_t)(e_pos) * top_k + (p_slot)) * top_k; \
+            const int32_t *cid = cand_ids + (size_t)(e_pos) * top_k; \
+            float mx = row[0]; \
+            for (uint32_t _c = 1U; _c < top_k; ++_c) if (row[_c] > mx) mx = row[_c]; \
+            float sm = 0.0f; \
+            for (uint32_t _c = 0U; _c < top_k; ++_c) sm += expf(row[_c] - mx); \
+            float lse = mx + logf(sm > 0.0f ? sm : 1.0f); \
+            uint32_t _picked[4] = {0}; \
+            uint32_t _kb = (k_branch) < top_k ? (k_branch) : top_k; \
+            if (_kb > 4U) _kb = 4U; \
+            for (uint32_t _b = 0U; _b < _kb && n_pool < 64U; ++_b) { \
+                float bv = -3.4e38f; uint32_t bi = 0U; bool ok = false; \
+                for (uint32_t _c = 0U; _c < top_k; ++_c) { \
+                    bool dup = false; \
+                    for (uint32_t _q = 0U; _q < _b; ++_q) if (_picked[_q] == _c) { dup = true; break; } \
+                    if (!dup && row[_c] > bv) { bv = row[_c]; bi = _c; ok = true; } \
+                } \
+                if (!ok) break; \
+                _picked[_b] = bi; \
+                pool[n_pool].cum_logp    = (base_lp) + (bv - lse); \
+                pool[n_pool].parent_node = (int32_t)(u_idx); \
+                pool[n_pool].e           = (e_pos); \
+                pool[n_pool].cand_c      = bi; \
+                pool[n_pool].tok_id      = cid[bi]; \
+                n_pool++; \
+            } \
+        } \
+    } while (0)
+
+    DDT_PUSH_CHILDREN(0U, 0U, 0U, 0.0f, 4U);
+    while (n_nodes < max_nodes && n_pool > 0U) {
+        uint32_t best = 0U;
+        for (uint32_t i = 1U; i < n_pool; ++i) {
+            if (pool[i].cum_logp > pool[best].cum_logp) best = i;
+        }
+        ddt_cand_t pick = pool[best];
+        pool[best] = pool[--n_pool];
+
+        /* Skip duplicate token under same parent (safety if cand_ids had duplicates) */
+        bool dup_sib = false;
+        for (uint32_t u = 1U; u < n_nodes; ++u) {
+            if (out_parents[u] == pick.parent_node && out_tokens[u] == pick.tok_id) { dup_sib = true; break; }
+        }
+        if (dup_sib) continue;
+
+        uint32_t u = n_nodes++;
+        out_tokens[u]    = pick.tok_id;
+        out_parents[u]   = pick.parent_node;
+        out_depths[u]    = pick.e + 1U;
+        out_anc_mask[u]  = (uint8_t)(out_anc_mask[pick.parent_node] | (1U << u));
+        out_node_prob[u] = expf(pick.cum_logp);
+        node_cand[u]     = pick.cand_c;
+
+        DDT_PUSH_CHILDREN(u, pick.e + 1U, pick.cand_c, pick.cum_logp, 3U);
+    }
+    #undef DDT_PUSH_CHILDREN
+
+    *out_n_nodes = n_nodes;
+    return 0;
+}
+
 uint64_t sc_df2_vk_device_bytes(const sc_df2_vk_t *df2) {
     if (!df2) return 0ULL;
     return df2->weight_slab.alloc_size + df2->kv_slab.alloc_size + df2->scratch_slab.alloc_size;

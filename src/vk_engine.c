@@ -980,6 +980,7 @@ struct sc_engine {
     double             df2_step_t0_ms;
     struct { uint8_t cl, eid, min_m, cnt; } df2_step_refs[2048];
     uint32_t           df2_step_refs_n;
+    const sc_df2_tree_t *active_tree;
 
     /* Fixed sub-allocations in bar_slab (heap[2], CPU->GPU) */
     uint64_t           bar_res_off;
@@ -9531,6 +9532,7 @@ static int forward_prefill_chunk_gpu(
     if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M) {
         eng->df2_step_refs_n = 0U;
     }
+    const sc_df2_tree_t *tree = eng->active_tree;
     flush_open_cmd(eng);
     if (eng->xfer_val > 0ULL) xfer_wait(eng, eng->xfer_val);
     promo_pool_wait_all(&eng->promo_pool);
@@ -9562,15 +9564,31 @@ static int forward_prefill_chunk_gpu(
         ple_nh   = (hp->ple_ngram_size - 1U) * hp->ple_heads_per_ngram;
         ple_rows = (uint32_t *)malloc((size_t)P * ple_nh * sizeof(uint32_t));
         if (!ple_rows) return -5;
-        for (uint32_t m = 0U; m < P; ++m) {
-            sc_ple_compute_rows(hp, tokens[m], eng->ple_prev_tok[0], eng->ple_prev_tok[1], &ple_rows[m * ple_nh]);
-            eng->ple_prev_tok[1] = eng->ple_prev_tok[0];
-            eng->ple_prev_tok[0] = tokens[m];
-            if (save_ckpts && m < n_save) {
-                eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
-                eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_base + m;
-                eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
-                eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
+        if (tree) {
+            int32_t nprev0[8], nprev1[8];
+            for (uint32_t m = 0U; m < P; ++m) {
+                int32_t par = tree->parents[m];
+                if (par < 0) { nprev0[m] = eng->ple_prev_tok[0]; nprev1[m] = eng->ple_prev_tok[1]; }
+                else         { nprev0[m] = tree->tokens[par];    nprev1[m] = nprev0[par]; }
+                sc_ple_compute_rows(hp, tree->tokens[m], nprev0[m], nprev1[m], &ple_rows[m * ple_nh]);
+                if (save_ckpts && m < n_save) {
+                    eng->ckpt_pos[ckpt_base + m]         = pos0 + tree->depths[m] + 1U;
+                    eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_base + m;
+                    eng->ckpt_ple_prev[ckpt_base + m][0] = tree->tokens[m];
+                    eng->ckpt_ple_prev[ckpt_base + m][1] = nprev0[m];
+                }
+            }
+        } else {
+            for (uint32_t m = 0U; m < P; ++m) {
+                sc_ple_compute_rows(hp, tokens[m], eng->ple_prev_tok[0], eng->ple_prev_tok[1], &ple_rows[m * ple_nh]);
+                eng->ple_prev_tok[1] = eng->ple_prev_tok[0];
+                eng->ple_prev_tok[0] = tokens[m];
+                if (save_ckpts && m < n_save) {
+                    eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
+                    eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_base + m;
+                    eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
+                    eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
+                }
             }
         }
     } else if (save_ckpts && n_save > 0U) {
@@ -9834,13 +9852,29 @@ static int forward_prefill_chunk_gpu(
                     if (save_ckpts && n_save > 0U && (bsub + k) < n_save) {
                         for (uint32_t m = 0U; m < sm; ++m) {
                             uint64_t m_off = (uint64_t)m * hc * D * 4ULL;
+                            uint64_t ck_off = (uint64_t)(ckpt_base + bsub + k + m) * eng->state_slab.size + eng->ple_hist_off;
+                            VkDeviceAddress hist_bda = eng->ple_hist_bda;
+                            if (tree && (bsub + k + m) < n_save) {
+                                int32_t par = tree->parents[bsub + k + m];
+                                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                                if (par < 0) {
+                                    VkBufferCopy cp = { eng->ple_hist_off, ck_off, eng->state_ple_bytes };
+                                    vkCmdCopyBuffer(cmd, eng->state_slab.buffer, eng->ckpt_slab.buffer, 1U, &cp);
+                                } else {
+                                    uint64_t p_off = (uint64_t)(ckpt_base + (uint32_t)par) * eng->state_slab.size + eng->ple_hist_off;
+                                    VkBufferCopy cp = { p_off, ck_off, eng->state_ple_bytes };
+                                    vkCmdCopyBuffer(cmd, eng->ckpt_slab.buffer, eng->ckpt_slab.buffer, 1U, &cp);
+                                }
+                                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                                hist_bda = eng->ckpt_slab.bda + ck_off;
+                            }
                             pc_ple_t p2 = {
-                                .a_bda = eng->bda_b3 + m_off, .b_bda = eng->ple_hist_bda, .c_bda = L->ple_conv1d,
+                                .a_bda = eng->bda_b3 + m_off, .b_bda = hist_bda, .c_bda = L->ple_conv1d,
                                 .d_bda = res_sub + m_off, .e_bda = eng->bda_b2 + m_off, .f_bda = res_sub + m_off,
                                 .M = 1U, .mode = 2U, .eps = hp->rms_eps, .D = D
                             };
                             sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p2, (hc * D + 127U) / 128U, 1U, 1U);
-                            if (bsub + k + m < n_save) {
+                            if (!tree && bsub + k + m < n_save) {
                                 sc_vk_cmd_barrier_compute_to_transfer(cmd);
                                 VkBufferCopy cc = {
                                     eng->ple_hist_off,
@@ -9952,9 +9986,17 @@ static int forward_prefill_chunk_gpu(
                 const uint64_t ck_base_bda = dn_save
                     ? (eng->ckpt_slab.bda + (uint64_t)(ckpt_base + sub) * eng->state_slab.size) : 0ULL;
                 const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
-                const bool use_dn_fused = (sm <= 8U) && (eng->conv_alt_slab.buffer != VK_NULL_HANDLE) &&
+                const bool use_dn_fused = (!tree) && (sm <= 8U) && (eng->conv_alt_slab.buffer != VK_NULL_HANDLE) &&
                                           (hp->ssm_group_count == 16U) && (hp->ssm_time_step_rank == 32U) &&
                                           (hp->ssm_state_size == 128U) && (hp->ssm_conv_kernel == 4U);
+                uint32_t tree_dn_par = 0U;
+                if (tree) {
+                    tree_dn_par = 2U | (eng->conv_parity[il] & 1U);
+                    for (uint32_t tm = 0U; tm < sm && tm < 8U; ++tm) {
+                        uint32_t pu = (tree->parents[tm] < 0) ? 7U : (uint32_t)tree->parents[tm];
+                        tree_dn_par |= ((pu & 7U) << (2U + 3U * tm));
+                    }
+                }
 
                 if (use_dn_fused) {
                     pc_deltanet_ckpt_t dn2 = {
@@ -9984,12 +10026,26 @@ static int forward_prefill_chunk_gpu(
                         .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
                         .M = sm, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
                         .ckpt_bda = dn_save ? (ck_base_bda + rs->conv_off) : 0ULL,
-                        .ckpt_stride = eng->state_slab.size, .n_save = dn_save
+                        .ckpt_stride = eng->state_slab.size, .n_save = dn_save,
+                        .conv_parity = tree_dn_par
                     };
-                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
+                    sc_vk_cmd_dispatch(cmd, tree ? &eng->p_deltanet_ckpt_m8 : &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
                     sc_vk_cmd_barrier_compute(cmd);
 
-                    if (sm > SC_MAX_BATCH_GPU) {
+                    if (tree && sm <= 8U) {
+                        pc_deltanet_ckpt_t dn1 = {
+                            .qkv_in_bda = eng->bda_b3, .qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
+                            .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
+                            .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
+                            .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
+                            .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                            .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
+                            .ckpt_stride = eng->state_slab.size, .n_save = dn_save,
+                            .out_q8 = ssm_q8 ? 1U : 0U,
+                            .conv_parity = tree_dn_par
+                        };
+                        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt_m8, &dn1, hp->ssm_time_step_rank, 1U, 1U);
+                    } else if (sm > SC_MAX_BATCH_GPU) {
                         pc_deltanet_ckpt_t dn1 = {
                             .qkv_in_bda = eng->bda_b3, .qkv_out_bda = eng->bda_b4,
                             .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
@@ -10051,7 +10107,7 @@ static int forward_prefill_chunk_gpu(
                     if (n_pool_total > top_k_pools) {
                         cmd_matvec(eng, cmd, &L->idx_q_proj, eng->bda_cur, eng->bda_cur_q8, eng->bda_b1, sm, 0U, 1.0f);
                     }
-                    for (uint32_t m = 0U; m < sm; ++m) {
+                    for (uint32_t m = 0U; m < sm && !tree; ++m) {
                         uint32_t pt = pos + m;
                         if (((pt + 1U) % kpool) == 0U && n_new_pools < SC_PF_SUB) {
                             new_pools[n_new_pools] = pt / kpool;
@@ -10062,8 +10118,14 @@ static int forward_prefill_chunk_gpu(
                 }
                 sc_vk_cmd_barrier_compute(cmd);
 
+                VkDeviceAddress tpos_bda = 0ULL;
+                if (tree) {
+                    int32_t *tpos = (int32_t *)(qptr0 + (SC_PF_QSA_CTRL_SUB - 64U));
+                    for (uint32_t m = 0U; m < sm && m < 8U; ++m) tpos[m] = (int32_t)(pos + tree->depths[m]);
+                    tpos_bda = qbda0 + (uint64_t)(SC_PF_QSA_CTRL_SUB - 64U);
+                }
                 pc_rmsnorm_rope_t pr_q = {
-                    .in_bda = eng->bda_b0, .w_bda = L->attn_q_norm, .out_bda = eng->bda_b0, .pos_bda = 0,
+                    .in_bda = eng->bda_b0, .w_bda = L->attn_q_norm, .out_bda = eng->bda_b0, .pos_bda = tpos_bda,
                     .n_heads = n_hq, .head_dim = hdim, .in_stride = hdim * 2U, .out_stride = hdim * 2U,
                     .M = sm, .flags = 3U, .eps = hp->rms_eps, .theta_base = hp->rope_freq_base,
                     .rope_dim = hp->rope_dim, .pos0 = (int32_t)pos,
@@ -10102,7 +10164,21 @@ static int forward_prefill_chunk_gpu(
                 sc_vk_cmd_barrier_compute(cmd);
 
                 /* P8-7B: Single-dispatch dense causal QSA Flash-Attn when n_pool_total <= top_k_pools (0 barriers!) */
-                if (n_pool_total <= top_k_pools && n_hq <= 16U && (n_hq % n_hkv) == 0U) {
+                if (tree && n_hq <= 16U && (n_hq % n_hkv) == 0U) {
+                    uint64_t tmasks = 0ULL;
+                    for (uint32_t m = 0U; m < sm && m < 8U; ++m) tmasks |= ((uint64_t)tree->anc_mask[m] << (m * 8U));
+                    pc_qsa_attn_t pa = {
+                        .q_bda = eng->bda_b0, .gate_bda = eng->bda_b0 + (uint64_t)hdim * 4ULL,
+                        .k_cache_bda = qc->k_tbl_bda, .v_cache_bda = qc->v_tbl_bda,
+                        .sel_cells_bda = tmasks, .sel_counts_bda = 0ULL,
+                        .out_bda = eng->bda_b2,
+                        .n_heads_q = n_hq, .n_heads_kv = n_hkv,
+                        .max_sel = 0x80000000U, .dense_len = pos,
+                        .q_head_stride = hdim * 2U, .gate_head_stride = hdim * 2U,
+                        .scale = 1.0f / sqrtf((float)hdim)
+                    };
+                    sc_vk_cmd_dispatch(cmd, &eng->p_qsa_attn_split[eng->cfg.kv_f16 ? 0U : 1U], &pa, n_hkv, sm, 1U);
+                } else if (n_pool_total <= top_k_pools && n_hq <= 16U && (n_hq % n_hkv) == 0U) {
                     pc_qsa_attn_t pa = {
                         .q_bda = eng->bda_b0, .gate_bda = eng->bda_b0 + (uint64_t)hdim * 4ULL,
                         .k_cache_bda = qc->k_tbl_bda, .v_cache_bda = qc->v_tbl_bda,
@@ -10325,13 +10401,23 @@ static int forward_prefill_chunk_gpu(
             }
             eng->total_expert_lookups += exps[u].cnt;
             eng->exp_freq[cl][exps[u].eid] += exps[u].cnt;
-            if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
-                exps[u].tok_m[0] >= 1U && eng->df2_step_refs_n < 2048U) {
-                uint32_t ri = eng->df2_step_refs_n++;
-                eng->df2_step_refs[ri].cl    = (uint8_t)cl;
-                eng->df2_step_refs[ri].eid   = (uint8_t)exps[u].eid;
-                eng->df2_step_refs[ri].min_m = (uint8_t)exps[u].tok_m[0];
-                eng->df2_step_refs[ri].cnt   = (uint8_t)exps[u].cnt;
+            if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M && eng->df2_step_refs_n < 2048U) {
+                uint8_t m_key = 0U;
+                bool keep_ref = false;
+                if (tree) {
+                    for (uint32_t c = 0U; c < exps[u].cnt; ++c) m_key |= (uint8_t)(1U << exps[u].tok_m[c]);
+                    keep_ref = ((m_key & 1U) == 0U) && (m_key != 0U);
+                } else {
+                    m_key = (uint8_t)exps[u].tok_m[0];
+                    keep_ref = (m_key >= 1U);
+                }
+                if (keep_ref) {
+                    uint32_t ri = eng->df2_step_refs_n++;
+                    eng->df2_step_refs[ri].cl    = (uint8_t)cl;
+                    eng->df2_step_refs[ri].eid   = (uint8_t)exps[u].eid;
+                    eng->df2_step_refs[ri].min_m = m_key;
+                    eng->df2_step_refs[ri].cnt   = (uint8_t)exps[u].cnt;
+                }
             }
         }
         /* Build exact canonical rank-order flat slot map [P, top_k] */
@@ -10748,7 +10834,7 @@ static int forward_prefill_chunk_gpu(
                     if (P > 16U && e->is_q2k && !force_b) continue;
                     if (e->cnt < 2U && (n_misses + n_pf_match) > 24U) continue;
                     if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
-                        e->cnt < 2U && e->tok_m[0] >= 4U) continue;
+                        e->cnt < 2U && (tree ? tree->depths[e->tok_m[0]] : e->tok_m[0]) >= 4U) continue;
                     sc_pending_promo_t *pr = &pf_promos[n_pf_promos];
                     memset(pr, 0, sizeof(*pr));
                     if (sc_cache_insert(eng->cache, cl, e->eid, &pr->plan) == 0) {
@@ -10877,7 +10963,7 @@ static int forward_prefill_chunk_gpu(
                 if (P > 16U && e->is_q2k && !force_b) continue;
                 if (e->cnt < 2U && n_misses > 24U) continue;
                 if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
-                    e->cnt < 2U && e->tok_m[0] >= 4U) continue;
+                    e->cnt < 2U && (tree ? tree->depths[e->tok_m[0]] : e->tok_m[0]) >= 4U) continue;
                 sc_pending_promo_t *pr = &promos[n_promos];
                 memset(pr, 0, sizeof(*pr));
                 if (sc_cache_insert(eng->cache, cl, e->eid, &pr->plan) == 0) {
@@ -13060,5 +13146,290 @@ int sc_engine_df2_draft_block(
     }
     eng->prof_df2_ms += elapsed;
     eng->decode_ms   += elapsed;
+    return 0;
+}
+
+int sc_engine_df2_draft_tree(
+    sc_engine_t   *eng,
+    int32_t        anchor_tok,
+    uint32_t       max_nodes,
+    sc_df2_tree_t *out_tree
+) {
+    if (!eng || !eng->df2_loaded || !out_tree || max_nodes < 2U) return -1;
+    if (max_nodes > 8U) max_nodes = 8U;
+    uint32_t k_max = max_nodes - 1U;
+    if (k_max > eng->df2_max_k) k_max = eng->df2_max_k;
+    if (k_max > eng->df2.hdr.block_size - 1U) k_max = eng->df2.hdr.block_size - 1U;
+    if (k_max == 0U) return -1;
+    const uint32_t block_len = k_max + 1U;
+    if (eng->df2.kv_pos + block_len > eng->max_ctx) return -2;
+
+    double t0 = now_ms(eng);
+    const uint32_t D = eng->hp.hidden_size;
+    const uint32_t top_k = eng->df2.hdr.selector_top_k;
+    if (!eng->df2_mask_ready) {
+        int32_t mid = (int32_t)eng->df2.hdr.mask_token_id;
+        if (!fetch_token_embeddings(eng, &mid, 1U, eng->df2_mask_emb)) return -4;
+        eng->df2_mask_ready = true;
+    }
+    if (!fetch_token_embeddings(eng, &anchor_tok, 1U, eng->df2_blk_emb_host)) return -4;
+    for (uint32_t s = 1U; s < block_len; ++s) {
+        memcpy(eng->df2_blk_emb_host + (size_t)s * D, eng->df2_mask_emb, (size_t)D * sizeof(float));
+    }
+    char err[192] = {0};
+    int rc = sc_df2_vk_forward_block(&eng->df2, eng->df2_blk_emb_host, block_len,
+                                     eng->pos, eng->df2_draft_hid_host, err, sizeof(err));
+    if (rc != 0) return rc;
+
+    const float *pred_hidden = eng->df2_draft_hid_host + D;
+    const uint64_t h_bytes = (uint64_t)k_max * D * 4ULL;
+    const bool use_pruned = (eng->hp.vocab_size >= 248080U) &&
+                            !(anchor_tok >= 96000 && anchor_tok < 248040);
+    const uint32_t r0_len = use_pruned ? 96000U : eng->hp.vocab_size;
+    const uint32_t r1_start = 248040U, r1_len = 40U;
+    const bool lm_q8 = mat_needs_q8_1(eng->output_weight.type);
+
+    memcpy(eng->bar_pf_res_ptr, pred_hidden, (size_t)h_bytes);
+    VkCommandBuffer cmd = comp_begin(eng);
+    VkBufferCopy c_in = { eng->bar_pf_res_off, eng->off_cur, h_bytes };
+    vkCmdCopyBuffer(cmd, eng->bar_slab.buffer, eng->scratch_slab.buffer, 1U, &c_in);
+    sc_vk_cmd_barrier_transfer_to_compute(cmd);
+    if (lm_q8) {
+        cmd_quant_q8_1(eng, cmd, eng->bda_cur, eng->bda_cur_q8, D, k_max);
+        sc_vk_cmd_barrier_compute(cmd);
+    }
+    sc_spec_sample_params_t sp_df2 = {
+        .temperature = 0.0f, .top_k = (int32_t)top_k, .top_p = 1.0f,
+        .repeat_penalty = 1.0f, .presence_penalty = 0.0f
+    };
+    const uint64_t spec_off = (uint64_t)k_max * r0_len * 4ULL;
+    const uint64_t spec_bytes = (uint64_t)k_max * r1_len * 4ULL;
+    if (use_pruned) {
+        cmd_matvec_rows(eng, cmd, &eng->output_weight, 0U, r0_len, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
+                        eng->bda_pf_moe_exp, k_max, 0U, 1.0f);
+        cmd_matvec_rows(eng, cmd, &eng->output_weight, r1_start, r1_len, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
+                        eng->bda_pf_moe_exp + spec_off, k_max, 0U, 1.0f);
+        cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, k_max, r0_len, r0_len, 0U, 0U, &sp_df2, 0ULL, false, false);
+        sc_vk_cmd_barrier_compute_to_transfer(cmd);
+        VkBufferCopy c_sp = { eng->off_pf_moe_exp + spec_off, eng->rb_logits_off, spec_bytes };
+        vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->rb_slab.buffer, 1U, &c_sp);
+    } else {
+        cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->bda_pf_moe_exp, k_max, 0U, 1.0f);
+        cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, k_max, eng->hp.vocab_size, eng->hp.vocab_size, 0U, 0U, &sp_df2, 0ULL, false, false);
+    }
+    uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+    comp_wait(eng, vh);
+
+    int32_t cand_ids[7U * 32U];
+    float   unary_logits[7U * 32U];
+    for (uint32_t e = 0U; e < k_max; ++e) {
+        sc_gpu_topk_row_t row = eng->rb_topk[e];
+        if (use_pruned) df2_merge_specials_topk(&row, eng->rb_logits + (size_t)e * r1_len, r1_start, r1_len, top_k);
+        for (uint32_t c = 0U; c < top_k; ++c) {
+            cand_ids[(size_t)e * top_k + c]     = (c < row.k) ? row.ids[c] : 0;
+            unary_logits[(size_t)e * top_k + c] = (c < row.k) ? row.vals[c] : -1e30f;
+        }
+    }
+    float *lattice = (float *)malloc((size_t)k_max * top_k * top_k * sizeof(float));
+    if (!lattice) return -5;
+    int32_t dummy_ids[8];
+    float   dummy_p[8];
+    rc = sc_df2_vk_selector_walk(&eng->df2, pred_hidden, k_max, anchor_tok,
+                                 cand_ids, unary_logits, NULL, lattice,
+                                 dummy_ids, dummy_p, err, sizeof(err));
+    if (rc == 0) {
+        memset(out_tree, 0, sizeof(*out_tree));
+        rc = sc_df2_build_ddtree(anchor_tok, k_max, top_k, cand_ids, lattice, k_max + 1U,
+                                 out_tree->tokens, out_tree->parents, out_tree->depths,
+                                 out_tree->anc_mask, out_tree->node_prob, &out_tree->n_nodes);
+        if (rc == 0 && out_tree->n_nodes > 2U) {
+            float e_tok = out_tree->node_prob[0] + out_tree->node_prob[1];
+            float best_rate = e_tok / (eng->df2_draft_ms_ema + eng->df2_m_verify_ms_ema[2]);
+            uint32_t best_m = 2U;
+            for (uint32_t m = 3U; m <= out_tree->n_nodes; ++m) {
+                e_tok += out_tree->node_prob[m - 1U];
+                float rate = e_tok / (eng->df2_draft_ms_ema + eng->df2_m_verify_ms_ema[m]);
+                if (rate >= best_rate) { best_rate = rate; best_m = m; }
+            }
+            out_tree->n_nodes = best_m;
+        }
+    }
+    free(lattice);
+    double elapsed = now_ms(eng) - t0;
+    if (elapsed > 0.5 && elapsed < 200.0) eng->df2_draft_ms_ema = 0.85f * eng->df2_draft_ms_ema + 0.15f * (float)elapsed;
+    eng->prof_df2_ms += elapsed;
+    eng->decode_ms   += elapsed;
+    return rc;
+}
+
+int sc_engine_forward_tree_greedy_top3(
+    sc_engine_t         *eng,
+    const sc_df2_tree_t *tree,
+    int32_t             *out_top3_ids
+) {
+    if (!eng || !tree || !out_top3_ids || tree->n_nodes < 2U || tree->n_nodes > 8U) return -1;
+    if (eng->pos + tree->n_nodes > eng->hp.idx_top_k) return -3;
+    if (eng->ckpt_cap < tree->n_nodes) return -4;
+
+    double t0 = now_ms(eng);
+    const uint32_t P = tree->n_nodes;
+    eng->ckpt_pre_pos = eng->pos;
+    eng->ckpt_had_mtp_draft = false;
+    eng->active_tree = tree;
+    int rc = forward_prefill_chunk_gpu(eng, tree->tokens, P, true, false, NULL,
+                                       out_top3_ids, true, NULL, NULL, NULL,
+                                       false, UINT32_MAX, true, false, 0U, P);
+    eng->active_tree = NULL;
+    if (rc == 0) {
+        eng->pos += P;
+        eng->decode_forwarded_tokens += P;
+    }
+    eng->decode_ms += now_ms(eng) - t0;
+    return rc;
+}
+
+int sc_engine_commit_tree_path(
+    sc_engine_t         *eng,
+    const sc_df2_tree_t *tree,
+    uint32_t             pre_pos,
+    const uint32_t      *path_nodes,
+    uint32_t             n_path
+) {
+    if (!eng || !tree || !path_nodes || n_path == 0U || n_path > tree->n_nodes) return -1;
+    const uint32_t win_node = path_nodes[n_path - 1U];
+    if (win_node >= tree->n_nodes) return -1;
+    double t0 = now_ms(eng);
+    flush_open_cmd(eng);
+    comp_wait(eng, eng->comp_val);
+    xfer_wait(eng, eng->xfer_val);
+
+    const sc_hparams_t *hp = &eng->hp;
+    const uint32_t n_hkv = hp->n_heads_kv;
+    const uint64_t idx_row_b = (uint64_t)hp->idx_key_length * 4ULL;
+    bool need_kv_copy = false;
+    for (uint32_t k = 1U; k < n_path; ++k) if (path_nodes[k] != k) { need_kv_copy = true; break; }
+
+    /* Compact winning K/V + idx_raw rows into pre_pos + [0..n_path-1] (ascending k: path[k] >= k guaranteed!). */
+    if (need_kv_copy) {
+        VkCommandBuffer cmd = comp_begin(eng);
+        for (uint32_t k = 1U; k < n_path; ++k) {
+            uint32_t src_n = path_nodes[k];
+            if (src_n == k) continue;
+            uint32_t c_src = pre_pos + src_n;
+            uint32_t c_dst = pre_pos + k;
+            for (uint32_t il = 0U; il < eng->n_trunk; ++il) {
+                if (hp->recurrent_layers[il]) continue;
+                const sc_gpu_qsa_t *qc = &eng->qsa[eng->qsa_slot[il]];
+                uint64_t row_b = (uint64_t)n_hkv * qc->kv_head_bytes;
+                VkBufferCopy ck = { qc->k_off + (uint64_t)c_src * row_b, qc->k_off + (uint64_t)c_dst * row_b, row_b };
+                VkBufferCopy cv = { qc->v_off + (uint64_t)c_src * row_b, qc->v_off + (uint64_t)c_dst * row_b, row_b };
+                vkCmdCopyBuffer(cmd, qc->buf, qc->buf, 1U, &ck);
+                vkCmdCopyBuffer(cmd, qc->buf, qc->buf, 1U, &cv);
+                if (hp->compress_ratios[il] > 0) {
+                    VkBufferCopy ci = {
+                        qc->idx_raw_off + (uint64_t)(c_src & SC_IDX_RAW_RING_MASK) * idx_row_b,
+                        qc->idx_raw_off + (uint64_t)(c_dst & SC_IDX_RAW_RING_MASK) * idx_row_b,
+                        idx_row_b
+                    };
+                    vkCmdCopyBuffer(cmd, qc->buf, qc->buf, 1U, &ci);
+                }
+            }
+            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+        }
+        uint64_t vc = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+        comp_wait(eng, vc);
+    }
+
+    /* Rebuild any QSA idx_pool rows crossed by compacted path [pre_pos .. pre_pos + n_path - 1] */
+    for (uint32_t il = 0U; il < eng->n_trunk; ++il) {
+        if (hp->recurrent_layers[il]) continue;
+        const uint32_t kpool = (uint32_t)hp->compress_ratios[il];
+        const sc_gpu_layer_t *L = &eng->layers[il];
+        if (kpool == 0U || !L->idx_k_proj.bda || !L->idx_q_proj.bda) continue;
+        uint32_t new_p[8], nn = 0U;
+        int32_t  new_pos[8];
+        for (uint32_t k = 0U; k < n_path; ++k) {
+            uint32_t pt = pre_pos + k;
+            if (((pt + 1U) % kpool) == 0U) {
+                new_p[nn] = pt / kpool;
+                new_pos[nn] = (int32_t)((pt / kpool) * kpool);
+                nn++;
+            }
+        }
+        if (nn > 0U) {
+            const sc_gpu_qsa_t *qc = &eng->qsa[eng->qsa_slot[il]];
+            memcpy(eng->bar_pf_ctrl_ptr + 0U, new_p, nn * sizeof(uint32_t));
+            memcpy(eng->bar_pf_ctrl_ptr + SC_PF_SUB * 4U, new_pos, nn * sizeof(int32_t));
+            VkCommandBuffer cmd = comp_begin(eng);
+            pc_qsa_idx_t pi0 = {
+                .a_bda = qc->idx_raw_bda, .b_bda = qc->idx_pool_bda, .c_bda = L->idx_k_norm,
+                .d_bda = eng->bar_pf_ctrl_bda + 0ULL, .e_bda = eng->bar_pf_ctrl_bda + (uint64_t)SC_PF_SUB * 4ULL,
+                .n_pool = nn, .top_k_pools = hp->idx_top_k / kpool, .max_sel = 2051U,
+                .M = n_path, .mode = 0U, .eps = hp->rms_eps, .theta_base = hp->rope_freq_base,
+                .rope_dim = hp->rope_dim,
+                .sec0 = (uint32_t)hp->rope_sections[0], .sec1 = (uint32_t)hp->rope_sections[1],
+                .sec2 = (uint32_t)hp->rope_sections[2]
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_qsa_idx, &pi0, nn, 1U, 1U);
+            uint64_t vp = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+            comp_wait(eng, vp);
+        }
+    }
+
+    /* Zero-copy O(1) swap live state to exact winning node checkpoint! */
+    set_live_state_slot(eng, win_node);
+    memset(eng->conv_parity, 0, sizeof(eng->conv_parity));
+    eng->pos             = pre_pos + n_path;
+    eng->decode_tokens  += n_path;
+    eng->decode_step_epoch++;
+    if (eng->decode_step_epoch == 0U) eng->decode_step_epoch = 1U;
+    eng->ple_prev_tok[0] = eng->ckpt_ple_prev[win_node][0];
+    eng->ple_prev_tok[1] = eng->ckpt_ple_prev[win_node][1];
+    eng->ckpt_count      = 0U;
+    if (eng->df2_step_refs_n > 0U && eng->cache) {
+        uint8_t win_mask = 0U;
+        for (uint32_t k = 0U; k < n_path; ++k) win_mask |= (uint8_t)(1U << path_nodes[k]);
+        for (uint32_t i = 0U; i < eng->df2_step_refs_n; ++i) {
+            if ((eng->df2_step_refs[i].min_m & win_mask) == 0U) {
+                uint32_t cl  = eng->df2_step_refs[i].cl;
+                uint32_t eid = eng->df2_step_refs[i].eid;
+                uint32_t cnt = eng->df2_step_refs[i].cnt;
+                sc_cache_demote_cold(eng->cache, cl, eid);
+                if (eng->exp_freq[cl][eid] >= cnt) eng->exp_freq[cl][eid] -= cnt;
+                else eng->exp_freq[cl][eid] = 0U;
+            }
+        }
+        eng->df2_step_refs_n = 0U;
+    }
+    if (eng->kv_tokens && pre_pos + n_path <= eng->max_ctx) {
+        for (uint32_t k = 0U; k < n_path; ++k) eng->kv_tokens[pre_pos + k] = tree->tokens[path_nodes[k]];
+        eng->kv_len = pre_pos + n_path;
+    }
+
+    /* Commit DFlash2 context taps for compacted winning path */
+    if (eng->df2_loaded && eng->df2_taps_enabled && pre_pos == eng->df2.kv_pos) {
+        if (!need_kv_copy && eng->df2_prep_valid && eng->df2_prep_pos == pre_pos && n_path <= eng->df2_prep_m) {
+            (void)sc_engine_df2_commit(eng, pre_pos, n_path);
+        } else {
+            eng->df2_prep_valid = false;
+            const uint32_t D = hp->hidden_size, n_taps = eng->df2_n_taps, tap_d = n_taps * D;
+            const uint64_t row_b = (uint64_t)D * 4ULL;
+            for (uint32_t ti = 0U; ti < n_taps; ++ti) {
+                uint64_t src_off = eng->off_df2_taps + (uint64_t)ti * SC_SPEC_MAX_VERIFY_M * row_b;
+                if (!sc_vk_copy_buffer_sync(&eng->vk, eng->scratch_slab.buffer, src_off,
+                                            eng->df2.io_slab.buffer, 0ULL, (uint64_t)tree->n_nodes * row_b)) return -2;
+                const float *src = (const float *)eng->df2.io_slab.mapped;
+                for (uint32_t k = 0U; k < n_path; ++k) {
+                    memcpy(eng->df2_taps_host + (size_t)k * tap_d + (size_t)ti * D,
+                           src + (size_t)path_nodes[k] * D, (size_t)row_b);
+                }
+            }
+            char err[192] = {0};
+            int rc = sc_df2_vk_ingest_context(&eng->df2, eng->df2_taps_host, n_path, pre_pos, NULL, err, sizeof(err));
+            if (rc != 0) return rc;
+            eng->df2_synced_pos = eng->df2.kv_pos;
+        }
+    }
+    eng->decode_ms += now_ms(eng) - t0;
     return 0;
 }
