@@ -974,6 +974,7 @@ struct sc_engine {
     float              df2_miss_ms_ema;
     float              df2_moe_gpu_per_u_ema;
     float              df2_dense_base_ms_ema;
+    float              df2_m_verify_ms_ema[9];
     double             df2_step_io_ms0;
     double             df2_step_gpu_ms0;
     double             df2_step_t0_ms;
@@ -4638,13 +4639,15 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         {
             static const float k_pos_prior[8] = { 0.80f, 0.72f, 0.65f, 0.58f, 0.52f, 0.46f, 0.40f, 0.35f };
             static const float k_u_prior[9]   = { 0.0f, 8.0f, 13.5f, 18.0f, 22.0f, 25.5f, 28.5f, 31.2f, 33.8f };
-            memcpy(eng->df2_pos_acc_ema,  k_pos_prior, sizeof(k_pos_prior));
-            memcpy(eng->df2_uniq_exp_ema, k_u_prior,   sizeof(k_u_prior));
+            static const float k_vms_prior[9] = { 0.0f, 95.0f, 118.0f, 140.0f, 162.0f, 190.0f, 212.0f, 228.0f, 245.0f };
+            memcpy(eng->df2_pos_acc_ema,     k_pos_prior, sizeof(k_pos_prior));
+            memcpy(eng->df2_uniq_exp_ema,    k_u_prior,   sizeof(k_u_prior));
+            memcpy(eng->df2_m_verify_ms_ema, k_vms_prior, sizeof(k_vms_prior));
         }
-        eng->df2_draft_ms_ema      = 9.0f;
-        eng->df2_miss_ms_ema       = 1.1f;
+        eng->df2_draft_ms_ema      = 11.0f;
+        eng->df2_miss_ms_ema       = 1.6f;
         eng->df2_moe_gpu_per_u_ema = 0.045f;
-        eng->df2_dense_base_ms_ema = 38.0f;
+        eng->df2_dense_base_ms_ema = 162.0f;
         fprintf(stderr, "[scoria] dflash2 loaded: dev=%.1f MiB host=%.1f MiB (block=%u max_k=%u taps=%u gov=%d turbo=%d)\n",
                 (double)sc_df2_vk_device_bytes(&eng->df2) / 1048576.0,
                 (double)sc_df2_vk_host_bytes(&eng->df2) / 1048576.0,
@@ -4717,7 +4720,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             if (live_mb < hard_ceil_mb) hard_ceil_mb = live_mb;
         }
         double ceil_mib = hard_ceil_mb * 1e6 / MiB;
-        double room_t2  = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 500.0;
+        double room_t2  = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 200.0;
         if (room_t2 < 256.0) room_t2 = 256.0;
         t2_mib = room_t2;
     }
@@ -4735,7 +4738,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             double cap_left_for_t2 = cap - t1a_mib - t1b_mib;
             if (cap_left_for_t2 < 0.0) cap_left_for_t2 = 0.0;
             double ceil_mib    = SC_CACHE_HARD_CEILING_MB * 1e6 / MiB;
-            double max_safe_t2 = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 500.0;
+            double max_safe_t2 = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 200.0;
             if (max_safe_t2 < 0.0) max_safe_t2 = 0.0;
             if (cap_left_for_t2 > max_safe_t2) cap_left_for_t2 = max_safe_t2;
             t2_mib = cap_left_for_t2;
@@ -8714,6 +8717,8 @@ static int forward_chunk_gpu(
         eng->step_miss_exps   = 0U;
         eng->step_mk_checked  = 0U;
         eng->step_mk_uncached = 0U;
+        if (eng->df2_loaded && M >= 2U && M <= 8U) eng->df2_step_t0_ms = now_ms(eng);
+        else eng->df2_step_t0_ms = 0.0;
     }
     if (!eng->draft_cache_only && eng->cache && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE) {
         sc_cache_tick(eng->cache);
@@ -8925,6 +8930,13 @@ static int forward_chunk_gpu(
     if (!eng->draft_cache_only && eng->step_act_exps > 0U) {
         float sr = (float)eng->step_miss_exps / (float)eng->step_act_exps;
         eng->step_miss_rate_ema = (eng->step_miss_rate_ema <= 0.0f) ? sr : (0.7f * eng->step_miss_rate_ema + 0.3f * sr);
+        if (eng->df2_loaded && eng->df2_step_t0_ms > 0.0 && M >= 2U && M <= 8U) {
+            double v_ms = now_ms(eng) - eng->df2_step_t0_ms;
+            if (v_ms > 5.0 && v_ms < 2000.0) {
+                eng->df2_m_verify_ms_ema[M] = 0.85f * eng->df2_m_verify_ms_ema[M] + 0.15f * (float)v_ms;
+            }
+            eng->df2_step_t0_ms = 0.0;
+        }
         if (eng->step_mk_checked > 0U) {
             float mr = (float)eng->step_mk_uncached / (float)eng->step_mk_checked;
             eng->last_markov_miss_risk = 0.7f * eng->last_markov_miss_risk + 0.3f * mr;
@@ -9513,6 +9525,7 @@ static int forward_prefill_chunk_gpu(
     if (eng->pos + P > eng->max_ctx) return -2;
     if (!ensure_kv_capacity(eng, eng->pos + P)) return -2;
     double t_psync0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+    const double df2_pf_t0 = (!eng->draft_cache_only && eng->df2_loaded && P >= 2U && P <= 8U) ? now_ms(eng) : 0.0;
     flush_open_cmd(eng);
     if (eng->xfer_val > 0ULL) xfer_wait(eng, eng->xfer_val);
     promo_pool_wait_all(&eng->promo_pool);
@@ -11166,6 +11179,12 @@ static int forward_prefill_chunk_gpu(
     if (!eng->draft_cache_only && P <= SC_SPEC_MAX_VERIFY_M && eng->step_act_exps > 0U) {
         float sr = (float)eng->step_miss_exps / (float)eng->step_act_exps;
         eng->step_miss_rate_ema = (eng->step_miss_rate_ema <= 0.0f) ? sr : (0.7f * eng->step_miss_rate_ema + 0.3f * sr);
+        if (df2_pf_t0 > 0.0 && P >= 2U && P <= 8U) {
+            double v_ms = now_ms(eng) - df2_pf_t0;
+            if (v_ms > 5.0 && v_ms < 2000.0) {
+                eng->df2_m_verify_ms_ema[P] = 0.85f * eng->df2_m_verify_ms_ema[P] + 0.15f * (float)v_ms;
+            }
+        }
     }
     if (eng->kv_tokens && pos0 + P <= eng->max_ctx) {
         memcpy(eng->kv_tokens + pos0, tokens, (size_t)P * sizeof(int32_t));
@@ -12770,7 +12789,7 @@ int sc_engine_df2_govern(
     }
 
     float r_miss = eng->step_miss_rate_ema;
-    if (r_miss > 0.14f && eng->df2_al_ema < 2.4f && eng->decode_step_epoch > 8U) {
+    if (r_miss > 0.14f && eng->df2_al_ema < 2.2f && eng->decode_step_epoch > 8U) {
         eng->df2_fallback_left = 16U;
         eng->df2_fallback_steps++;
         *out_use_fallback = true;
@@ -12779,11 +12798,11 @@ int sc_engine_df2_govern(
     }
 
     uint32_t eff = req_k;
-    if (r_miss > 0.10f && eff > 3U) {
-        eff = 3U; /* M = 4 fast path under heavy cold NVMe misses */
+    if (r_miss > 0.22f && eng->df2_al_ema < 3.5f && eff > 3U) {
+        eff = 3U; /* M = 4 fast path only under severe cold misses + low acceptance */
         eng->df2_gov_trunc++;
-    } else if (r_miss > 0.06f && eff > 5U) {
-        eff = 5U;
+    } else if (r_miss > 0.12f && eng->df2_al_ema < 4.5f && eff > 5U) {
+        eff = 5U; /* M = 6 keeps L+1 lookahead active without paying M=8 cold miss blowup */
         eng->df2_gov_trunc++;
     }
     *out_k_cap = eff;
@@ -12840,13 +12859,11 @@ uint32_t sc_engine_df2_select_k(
         }
 
         uint32_t M = k + 1U;
-        float u_m = (M <= 8U) ? eng->df2_uniq_exp_ema[M] : eng->df2_uniq_exp_ema[8];
-        float u_prev = eng->df2_uniq_exp_ema[1];
-        float d_cold = (u_m > u_prev) ? (u_m - u_prev) : 0.0f;
-        float est_cost = eng->df2_draft_ms_ema
-                       + eng->df2_dense_base_ms_ema * (1.0f + 0.03f * (float)k)
-                       + eng->df2_moe_gpu_per_u_ema * u_m
-                       + eng->df2_miss_ms_ema * r_miss * d_cold;
+        float v_ms = (M <= 8U && eng->df2_m_verify_ms_ema[M] > 1.0f)
+                   ? eng->df2_m_verify_ms_ema[M]
+                   : (eng->df2_dense_base_ms_ema + 14.0f * (float)k);
+        float est_cost = eng->df2_draft_ms_ema + v_ms;
+        if (M > 4U && r_miss > 0.20f) est_cost *= 1.0f + 1.5f * (r_miss - 0.20f);
         if (est_cost < 1.0f) est_cost = 1.0f;
         float ratio = exp_emitted / est_cost;
         if (ratio > best_ratio) {
@@ -13007,6 +13024,9 @@ int sc_engine_df2_draft_block(
 
     *out_k_drafted = k_max;
     double elapsed = now_ms(eng) - t0;
+    if (elapsed > 0.5 && elapsed < 200.0) {
+        eng->df2_draft_ms_ema = 0.85f * eng->df2_draft_ms_ema + 0.15f * (float)elapsed;
+    }
     eng->prof_df2_ms += elapsed;
     eng->decode_ms   += elapsed;
     return 0;
