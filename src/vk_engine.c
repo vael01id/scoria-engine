@@ -758,6 +758,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_ple;
     sc_vk_pipeline_t   p_deltanet;
     sc_vk_pipeline_t   p_deltanet_ckpt;
+    sc_vk_pipeline_t   p_deltanet_ckpt_m8;
     sc_vk_pipeline_t   p_deltanet_prefill;
     sc_vk_pipeline_t   p_qsa_idx;
     sc_vk_pipeline_t   p_qsa_attn[2];        /* 0=F16, 1=Q8_0 (QSA_MODE=0: 16-WG short-ctx + uvec2) */
@@ -4140,6 +4141,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_ple,         "ple_engram.spv",     sizeof(pc_ple_t),          32U, NULL);
     LOAD_PIPE(eng->p_deltanet,    "deltanet_step.spv",  sizeof(pc_deltanet_t),     32U, NULL);
     LOAD_PIPE(eng->p_deltanet_ckpt,"deltanet_ckpt.spv", sizeof(pc_deltanet_ckpt_t),32U, NULL);
+    LOAD_PIPE(eng->p_deltanet_ckpt_m8,"deltanet_ckpt_m8.spv", sizeof(pc_deltanet_ckpt_t),32U, NULL);
     LOAD_PIPE(eng->p_deltanet_prefill,"deltanet_prefill.spv", sizeof(pc_deltanet_ckpt_t),32U, NULL);
     LOAD_PIPE(eng->p_qsa_idx,     "qsa_indexer.spv",    sizeof(pc_qsa_idx_t),      32U, NULL);
     LOAD_PIPE(eng->p_router,      "moe_router.spv",     sizeof(pc_router_t),       32U, NULL);
@@ -6433,6 +6435,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_ple);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet_ckpt);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet_ckpt_m8);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_deltanet_prefill);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_qsa_idx);
     for (uint32_t i = 0; i < 2U; ++i) {
@@ -9930,50 +9933,77 @@ static int forward_prefill_chunk_gpu(
                                        ? ((n_save - sub < sm) ? (n_save - sub) : sm) : 0U;
                 const uint64_t ck_base_bda = dn_save
                     ? (eng->ckpt_slab.bda + (uint64_t)(ckpt_base + sub) * eng->state_slab.size) : 0ULL;
-
-                pc_deltanet_ckpt_t dn0 = {
-                    .qkv_in_bda = eng->bda_b0, .qkv_out_bda = eng->bda_b3,
-                    .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
-                    .M = sm, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
-                    .ckpt_bda = dn_save ? (ck_base_bda + rs->conv_off) : 0ULL,
-                    .ckpt_stride = eng->state_slab.size, .n_save = dn_save
-                };
-                sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
-                sc_vk_cmd_barrier_compute(cmd);
-
                 const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
-                if (sm > SC_MAX_BATCH_GPU) {
-                    pc_deltanet_ckpt_t dn1 = {
-                        .qkv_in_bda = eng->bda_b3, .qkv_out_bda = eng->bda_b4,
-                        .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
-                        .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
-                        .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
-                        .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
-                        .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
-                        .ckpt_stride = eng->state_slab.size, .n_save = dn_save,
-                        .out_q8 = ssm_q8 ? 1U : 0U
+                const bool use_dn_fused = (sm <= 8U) && (eng->conv_alt_slab.buffer != VK_NULL_HANDLE) &&
+                                          (hp->ssm_group_count == 16U) && (hp->ssm_time_step_rank == 32U) &&
+                                          (hp->ssm_state_size == 128U) && (hp->ssm_conv_kernel == 4U);
+
+                if (use_dn_fused) {
+                    pc_deltanet_ckpt_t dn2 = {
+                        .qkv_in_bda   = eng->bda_b0,
+                        .qkv_out_bda  = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
+                        .state_bda    = rs->ssm_bda,
+                        .w_conv_or_z  = L->ssm_conv1d,
+                        .ba_bda       = eng->bda_b2,
+                        .ssm_dt_bda   = L->ssm_dt,
+                        .ssm_a_bda    = L->ssm_a,
+                        .ssm_norm_bda = L->ssm_norm,
+                        .M = sm, .mode = 2U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                        .ckpt_bda     = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
+                        .ckpt_stride  = eng->state_slab.size,
+                        .n_save       = dn_save,
+                        .out_q8       = ssm_q8 ? 1U : 0U,
+                        .conv_alt_bda = rs->conv_alt_bda,
+                        .conv_rel_off = (int32_t)((int64_t)rs->conv_off - (int64_t)rs->ssm_off),
+                        .conv_parity  = eng->conv_parity[il]
                     };
-                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_prefill, &dn1, hp->ssm_time_step_rank, 8U, 1U);
-                    sc_vk_cmd_barrier_compute(cmd);
-                    pc_deltanet_ckpt_t dn2 = dn1;
-                    dn2.qkv_in_bda  = eng->bda_b4;
-                    dn2.qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4;
-                    dn2.mode        = 2U;
-                    dn2.ckpt_bda    = 0ULL;
-                    dn2.n_save      = 0U;
-                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_prefill, &dn2, hp->ssm_time_step_rank, (sm + 1U) >> 1U, 1U);
+                    const sc_vk_pipeline_t *dn_pipe = (sm <= SC_MAX_BATCH_GPU) ? &eng->p_deltanet_ckpt : &eng->p_deltanet_ckpt_m8;
+                    sc_vk_cmd_dispatch(cmd, dn_pipe, &dn2, hp->ssm_time_step_rank, 1U, 1U);
+                    eng->conv_parity[il] ^= 1U;
                 } else {
-                    pc_deltanet_ckpt_t dn1 = {
-                        .qkv_in_bda = eng->bda_b3, .qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
-                        .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
-                        .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
-                        .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
-                        .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
-                        .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
-                        .ckpt_stride = eng->state_slab.size, .n_save = dn_save,
-                        .out_q8 = ssm_q8 ? 1U : 0U
+                    pc_deltanet_ckpt_t dn0 = {
+                        .qkv_in_bda = eng->bda_b0, .qkv_out_bda = eng->bda_b3,
+                        .state_bda  = rs->conv_bda, .w_conv_or_z = L->ssm_conv1d,
+                        .M = sm, .mode = 0U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                        .ckpt_bda = dn_save ? (ck_base_bda + rs->conv_off) : 0ULL,
+                        .ckpt_stride = eng->state_slab.size, .n_save = dn_save
                     };
-                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn1, hp->ssm_time_step_rank, 1U, 1U);
+                    sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn0, conv_dim / 256U, 1U, 1U);
+                    sc_vk_cmd_barrier_compute(cmd);
+
+                    if (sm > SC_MAX_BATCH_GPU) {
+                        pc_deltanet_ckpt_t dn1 = {
+                            .qkv_in_bda = eng->bda_b3, .qkv_out_bda = eng->bda_b4,
+                            .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
+                            .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
+                            .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
+                            .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                            .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
+                            .ckpt_stride = eng->state_slab.size, .n_save = dn_save,
+                            .out_q8 = ssm_q8 ? 1U : 0U
+                        };
+                        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_prefill, &dn1, hp->ssm_time_step_rank, 8U, 1U);
+                        sc_vk_cmd_barrier_compute(cmd);
+                        pc_deltanet_ckpt_t dn2 = dn1;
+                        dn2.qkv_in_bda  = eng->bda_b4;
+                        dn2.qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4;
+                        dn2.mode        = 2U;
+                        dn2.ckpt_bda    = 0ULL;
+                        dn2.n_save      = 0U;
+                        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_prefill, &dn2, hp->ssm_time_step_rank, (sm + 1U) >> 1U, 1U);
+                    } else {
+                        pc_deltanet_ckpt_t dn1 = {
+                            .qkv_in_bda = eng->bda_b3, .qkv_out_bda = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
+                            .state_bda  = rs->ssm_bda, .w_conv_or_z = eng->bda_b0,
+                            .ba_bda     = eng->bda_b2, .ssm_dt_bda  = L->ssm_dt,
+                            .ssm_a_bda  = L->ssm_a,    .ssm_norm_bda = L->ssm_norm,
+                            .M = sm, .mode = 1U, .eps = hp->rms_eps, .n_k_heads = hp->ssm_group_count,
+                            .ckpt_bda = dn_save ? (ck_base_bda + rs->ssm_off) : 0ULL,
+                            .ckpt_stride = eng->state_slab.size, .n_save = dn_save,
+                            .out_q8 = ssm_q8 ? 1U : 0U
+                        };
+                        sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn1, hp->ssm_time_step_rank, 1U, 1U);
+                    }
                 }
                 sc_vk_cmd_barrier_compute(cmd);
 

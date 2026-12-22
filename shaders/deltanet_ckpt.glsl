@@ -33,13 +33,17 @@ layout(push_constant) uniform Push {
     uint     conv_parity;  /* mode 2: 0 = read state/write alt, 1 = read alt/write state */
 } pc;
 
+#ifndef DN_MAX_M
+#define DN_MAX_M 4
+#endif
+
 shared float s_sg[2][8];
-shared vec4  s_q[4][32];
-shared vec4  s_k[4][32];
-shared float s_v[4][128];
-shared float s_out[4][128];
-shared float s_beta[4];
-shared float s_decay[4];
+shared vec4  s_q[DN_MAX_M][32];
+shared vec4  s_k[DN_MAX_M][32];
+shared float s_v[DN_MAX_M][128];
+shared float s_out[DN_MAX_M][128];
+shared float s_beta[DN_MAX_M];
+shared float s_decay[DN_MAX_M];
 
 void main() {
     uint tid   = gl_LocalInvocationID.x;
@@ -210,11 +214,14 @@ void main() {
         /* Parallel 256T header load: sg 0..3 load s_q[0..M-1], sg 4..7 load s_k[0..M-1] via vec4 */
         F32Buf     QKV  = F32Buf(pc.qkv_in_bda);
         F32Vec4Buf QKV4 = F32Vec4Buf(pc.qkv_in_bda);
-        if (sg_id < pc.M) {
-            s_q[sg_id][lane] = QKV4.d[((sg_id * CONV_CH + kh * 128u) >> 2u) + lane];
-        } else if (sg_id >= 4u && (sg_id - 4u) < pc.M) {
-            uint mm = sg_id - 4u;
-            s_k[mm][lane] = QKV4.d[((mm * CONV_CH + K_OFF + kh * 128u) >> 2u) + lane];
+        for (uint mb = 0u; mb < pc.M; mb += 4u) {
+            if (sg_id < 4u) {
+                uint mm = mb + sg_id;
+                if (mm < pc.M) s_q[mm][lane] = QKV4.d[((mm * CONV_CH + kh * 128u) >> 2u) + lane];
+            } else {
+                uint mm = mb + (sg_id - 4u);
+                if (mm < pc.M) s_k[mm][lane] = QKV4.d[((mm * CONV_CH + K_OFF + kh * 128u) >> 2u) + lane];
+            }
         }
         for (uint mb = 0u; mb < pc.M; mb += 2u) {
             uint mm = mb + half_id;

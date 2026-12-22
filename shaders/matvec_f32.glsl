@@ -87,6 +87,46 @@ void main() {
             return;
         }
 
+        if (m_cnt <= 8u) {
+            vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+            for (uint i4 = lane; i4 < k4; i4 += sg_sz) {
+                vec4 wv = W4.d[w_row0 + i4];
+                a0.x += dot(wv, X4.d[xb + 0u * k4 + i4]);
+                if (m_cnt > 1u) a0.y += dot(wv, X4.d[xb + 1u * k4 + i4]);
+                if (m_cnt > 2u) a0.z += dot(wv, X4.d[xb + 2u * k4 + i4]);
+                if (m_cnt > 3u) a0.w += dot(wv, X4.d[xb + 3u * k4 + i4]);
+                if (m_cnt > 4u) a1.x += dot(wv, X4.d[xb + 4u * k4 + i4]);
+                if (m_cnt > 5u) a1.y += dot(wv, X4.d[xb + 5u * k4 + i4]);
+                if (m_cnt > 6u) a1.z += dot(wv, X4.d[xb + 6u * k4 + i4]);
+                if (m_cnt > 7u) a1.w += dot(wv, X4.d[xb + 7u * k4 + i4]);
+            }
+            a0 = vec4(subgroupAdd(a0.x), subgroupAdd(a0.y), subgroupAdd(a0.z), subgroupAdd(a0.w));
+            a1 = vec4(subgroupAdd(a1.x), subgroupAdd(a1.y), subgroupAdd(a1.z), subgroupAdd(a1.w));
+            if (subgroupElect()) {
+                float sc = pc.scale;
+                if (pc.accum != 0u) {
+                    Y.d[(m_start + 0u) * pc.N + row] += a0.x * sc;
+                    if (m_cnt > 1u) Y.d[(m_start + 1u) * pc.N + row] += a0.y * sc;
+                    if (m_cnt > 2u) Y.d[(m_start + 2u) * pc.N + row] += a0.z * sc;
+                    if (m_cnt > 3u) Y.d[(m_start + 3u) * pc.N + row] += a0.w * sc;
+                    if (m_cnt > 4u) Y.d[(m_start + 4u) * pc.N + row] += a1.x * sc;
+                    if (m_cnt > 5u) Y.d[(m_start + 5u) * pc.N + row] += a1.y * sc;
+                    if (m_cnt > 6u) Y.d[(m_start + 6u) * pc.N + row] += a1.z * sc;
+                    if (m_cnt > 7u) Y.d[(m_start + 7u) * pc.N + row] += a1.w * sc;
+                } else {
+                    Y.d[(m_start + 0u) * pc.N + row] = a0.x * sc;
+                    if (m_cnt > 1u) Y.d[(m_start + 1u) * pc.N + row] = a0.y * sc;
+                    if (m_cnt > 2u) Y.d[(m_start + 2u) * pc.N + row] = a0.z * sc;
+                    if (m_cnt > 3u) Y.d[(m_start + 3u) * pc.N + row] = a0.w * sc;
+                    if (m_cnt > 4u) Y.d[(m_start + 4u) * pc.N + row] = a1.x * sc;
+                    if (m_cnt > 5u) Y.d[(m_start + 5u) * pc.N + row] = a1.y * sc;
+                    if (m_cnt > 6u) Y.d[(m_start + 6u) * pc.N + row] = a1.z * sc;
+                    if (m_cnt > 7u) Y.d[(m_start + 7u) * pc.N + row] = a1.w * sc;
+                }
+            }
+            return;
+        }
+
         float acc[16];
         for (uint m = 0u; m < 16u; ++m) acc[m] = 0.0;
         for (uint i4 = lane; i4 < k4; i4 += sg_sz) {

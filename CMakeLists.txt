@@ -150,6 +150,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             )
             list(APPEND SCORIA_SPV_OUTPUTS "${_spv}")
         endforeach()
+        set(_dn8_src "${CMAKE_CURRENT_SOURCE_DIR}/shaders/deltanet_ckpt.glsl")
+        set(_dn8_spv "${SCORIA_SPV_DIR}/deltanet_ckpt_m8.spv")
+        add_custom_command(
+            OUTPUT "${_dn8_spv}"
+            COMMAND "${SCORIA_GLSLC}" --target-env=vulkan1.3 -O -fshader-stage=compute
+                    -DDN_MAX_M=8
+                    -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+                    "${_dn8_src}" -o "${_dn8_spv}"
+            DEPENDS "${_dn8_src}" ${SCORIA_SHADER_HDRS}
+            COMMENT "Compiling GLSL deltanet_ckpt.glsl (-DDN_MAX_M=8) -> spv/deltanet_ckpt_m8.spv"
+            VERBATIM
+        )
+        list(APPEND SCORIA_SPV_OUTPUTS "${_dn8_spv}")
         add_custom_target(scoria_shaders ALL DEPENDS ${SCORIA_SPV_OUTPUTS})
     endif()
 
