@@ -237,6 +237,7 @@ void sc_cache_get_stats(const sc_cache_t *cache, sc_cache_stats_t *out);
 void sc_cache_reset_stats(sc_cache_t *cache);
 void sc_cache_tick(sc_cache_t *cache);
 void sc_cache_record_weight(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, float router_weight);
+void sc_cache_demote_cold(sc_cache_t *cache, uint32_t layer, uint32_t expert_id);
 void sc_cache_set_prefill_mode(sc_cache_t *cache, bool in_prefill);
 /* P9-3: short-TTL Markov lookahead eviction protection (expires after ttl_steps ticks). */
 void sc_cache_protect(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, uint32_t ttl_steps);

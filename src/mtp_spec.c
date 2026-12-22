@@ -1924,6 +1924,7 @@ int sc_spec_step(
         } else {
             uint32_t eff_pld_k = (pld_guarded && ctx->cur_pld_k > 0U && ctx->cur_pld_k <= pld_k)
                                ? ctx->cur_pld_k : pld_k;
+            if (has_df2 && ctx->pld_ema < 0.80f && eff_pld_k > 7U) eff_pld_k = 7U;
             if (pld_guarded && ctx->sam && ctx->sam->match_len >= 6U && eff_pld_k < pld_k) {
                 eff_pld_k = pld_k;
             }

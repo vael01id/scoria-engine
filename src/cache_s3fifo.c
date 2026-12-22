@@ -1060,6 +1060,14 @@ void sc_cache_tick(sc_cache_t *c) {
     }
 }
 void sc_cache_set_prefill_mode(sc_cache_t *c, bool in_prefill) { if (c) c->in_prefill = in_prefill; }
+void sc_cache_demote_cold(sc_cache_t *c, uint32_t layer, uint32_t expert) {
+    if (!c || !key_ok(layer, expert)) return;
+    int32_t ei = c->lookup[layer][expert];
+    if (ei < 0) return;
+    ent_t *e = &c->ents[ei];
+    if (e->freq > 0) e->freq--;
+    if (e->freq == 0) e->ref = 0;
+}
 void sc_cache_protect(sc_cache_t *c, uint32_t layer, uint32_t expert, uint32_t ttl_steps) {
     if (!c || !key_ok(layer, expert) || ttl_steps == 0U) return;
     if (ttl_steps > 16U) ttl_steps = 16U;

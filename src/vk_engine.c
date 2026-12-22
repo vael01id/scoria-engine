@@ -978,6 +978,8 @@ struct sc_engine {
     double             df2_step_io_ms0;
     double             df2_step_gpu_ms0;
     double             df2_step_t0_ms;
+    struct { uint8_t cl, eid, min_m, cnt; } df2_step_refs[2048];
+    uint32_t           df2_step_refs_n;
 
     /* Fixed sub-allocations in bar_slab (heap[2], CPU->GPU) */
     uint64_t           bar_res_off;
@@ -9526,6 +9528,9 @@ static int forward_prefill_chunk_gpu(
     if (!ensure_kv_capacity(eng, eng->pos + P)) return -2;
     double t_psync0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
     const double df2_pf_t0 = (!eng->draft_cache_only && eng->df2_loaded && P >= 2U && P <= 8U) ? now_ms(eng) : 0.0;
+    if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M) {
+        eng->df2_step_refs_n = 0U;
+    }
     flush_open_cmd(eng);
     if (eng->xfer_val > 0ULL) xfer_wait(eng, eng->xfer_val);
     promo_pool_wait_all(&eng->promo_pool);
@@ -10320,6 +10325,14 @@ static int forward_prefill_chunk_gpu(
             }
             eng->total_expert_lookups += exps[u].cnt;
             eng->exp_freq[cl][exps[u].eid] += exps[u].cnt;
+            if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
+                exps[u].tok_m[0] >= 1U && eng->df2_step_refs_n < 2048U) {
+                uint32_t ri = eng->df2_step_refs_n++;
+                eng->df2_step_refs[ri].cl    = (uint8_t)cl;
+                eng->df2_step_refs[ri].eid   = (uint8_t)exps[u].eid;
+                eng->df2_step_refs[ri].min_m = (uint8_t)exps[u].tok_m[0];
+                eng->df2_step_refs[ri].cnt   = (uint8_t)exps[u].cnt;
+            }
         }
         /* Build exact canonical rank-order flat slot map [P, top_k] */
         uint32_t exp_cursor[SC_N_EXPERTS];
@@ -10734,6 +10747,8 @@ static int forward_prefill_chunk_gpu(
                     bool force_b = eng->pool_b_q3s && (sc_cache_pool_for_layer(cl) == SC_POOL_B);
                     if (P > 16U && e->is_q2k && !force_b) continue;
                     if (e->cnt < 2U && (n_misses + n_pf_match) > 24U) continue;
+                    if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
+                        e->cnt < 2U && e->tok_m[0] >= 4U) continue;
                     sc_pending_promo_t *pr = &pf_promos[n_pf_promos];
                     memset(pr, 0, sizeof(*pr));
                     if (sc_cache_insert(eng->cache, cl, e->eid, &pr->plan) == 0) {
@@ -10861,6 +10876,8 @@ static int forward_prefill_chunk_gpu(
                 bool force_b = eng->pool_b_q3s && (sc_cache_pool_for_layer(cl) == SC_POOL_B);
                 if (P > 16U && e->is_q2k && !force_b) continue;
                 if (e->cnt < 2U && n_misses > 24U) continue;
+                if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
+                    e->cnt < 2U && e->tok_m[0] >= 4U) continue;
                 sc_pending_promo_t *pr = &promos[n_promos];
                 memset(pr, 0, sizeof(*pr));
                 if (sc_cache_insert(eng->cache, cl, e->eid, &pr->plan) == 0) {
@@ -12789,7 +12806,8 @@ int sc_engine_df2_govern(
     }
 
     float r_miss = eng->step_miss_rate_ema;
-    if (r_miss > 0.14f && eng->df2_al_ema < 2.2f && eng->decode_step_epoch > 8U) {
+    if (((r_miss > 0.14f && eng->df2_al_ema < 2.2f) ||
+         (eng->df2_al_ema < 2.05f)) && eng->decode_step_epoch > 8U) {
         eng->df2_fallback_left = 16U;
         eng->df2_fallback_steps++;
         *out_use_fallback = true;
@@ -12816,6 +12834,19 @@ void sc_engine_df2_record_outcome(sc_engine_t *eng, uint32_t k_drafted, uint32_t
     for (uint32_t j = 0U; j < k_drafted && j < 8U; ++j) {
         float hit = (j < accepted) ? 1.0f : 0.0f;
         eng->df2_pos_acc_ema[j] = 0.90f * eng->df2_pos_acc_ema[j] + 0.10f * hit;
+    }
+    if (eng->df2_step_refs_n > 0U && eng->cache) {
+        for (uint32_t i = 0U; i < eng->df2_step_refs_n; ++i) {
+            if ((uint32_t)eng->df2_step_refs[i].min_m > accepted) {
+                uint32_t cl  = eng->df2_step_refs[i].cl;
+                uint32_t eid = eng->df2_step_refs[i].eid;
+                uint32_t cnt = eng->df2_step_refs[i].cnt;
+                sc_cache_demote_cold(eng->cache, cl, eid);
+                if (eng->exp_freq[cl][eid] >= cnt) eng->exp_freq[cl][eid] -= cnt;
+                else eng->exp_freq[cl][eid] = 0U;
+            }
+        }
+        eng->df2_step_refs_n = 0U;
     }
 }
 
