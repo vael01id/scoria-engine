@@ -9705,6 +9705,13 @@ static int forward_prefill_chunk_gpu(
                         };
                         vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_tap);
                         sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                        if (eng->df2_loaded && !eng->df2_pf_active && !eng->draft_cache_only &&
+                            P <= SC_SPEC_MAX_VERIFY_M && il == eng->df2_last_tap_il &&
+                            sub + cpy_m >= P) {
+                            eng->df2_taps_ready = true;
+                            eng->df2_prep_pos   = pos0;
+                            eng->df2_prep_m     = P;
+                        }
                         break;
                     }
                 }
@@ -10121,6 +10128,10 @@ static int forward_prefill_chunk_gpu(
         }
         /* Sort NVMe misses by ascending eid (= strictly sequential Shard-1 file offset!) */
         if (n_misses > 1U) qsort(miss_eids, n_misses, sizeof(uint32_t), cmp_pf_exp_eid_asc);
+        if (!eng->draft_cache_only && il < eng->n_trunk && P <= SC_SPEC_MAX_VERIFY_M) {
+            eng->step_act_exps  += n_exps;
+            eng->step_miss_exps += n_misses;
+        }
 
         const uint32_t exp_class = exp_class_for_types(
             eng->gguf->expert_loc[il][0][SC_EXP_GATE].ggml_type,
@@ -10336,6 +10347,24 @@ static int forward_prefill_chunk_gpu(
         }
         if (eng->cfg.enable_profile) eng->prof_moe_gpu_ms += now_ms(eng) - t_mgpu;
 
+        /* DF-4 Mod #1 (M=5..8): Hide DFlash2 context fusion (fc + hidden_norm + 5L K/V) inside L36-39 MoE_IO wait! */
+        if (eng->df2_loaded && eng->df2_taps_ready && !eng->df2_pf_active && !eng->draft_cache_only &&
+            n_misses > 0U && P <= SC_SPEC_MAX_VERIFY_M && eng->df2.kv_pos == eng->df2_prep_pos) {
+            VkCommandBuffer pcmd = comp_begin(eng);
+            cmd_barrier_compute_to_all(pcmd);
+            if (sc_df2_vk_cmd_prepare_context_planar(&eng->df2, pcmd, eng->bda_df2_taps,
+                                                     SC_SPEC_MAX_VERIFY_M, eng->df2_prep_m,
+                                                     eng->df2_prep_pos) == 0) {
+                cmd_barrier_compute_to_all(pcmd);
+                (void)comp_submit(eng, pcmd, VK_NULL_HANDLE, 0);
+                eng->df2_taps_ready = false;
+                eng->df2_prep_valid = true;
+                eng->df2_prep_overlaps++;
+            } else {
+                sc_vk_cmd_free_one(&eng->vk, false, pcmd);
+            }
+        }
+
         /* Wave B: Double-Buffered High-QD Sequential Sorted NVMe Misses + Overlapped GPU + Hot Promotion */
         int cur_b = 0;
         while (rc == 0 && bank_ready[cur_b]) {
@@ -10509,6 +10538,23 @@ static int forward_prefill_chunk_gpu(
         }
         if (eng->reap) eng->reap->pend_valid = false;
         return rc;
+    }
+
+    /* DF-4 Mod #1 fallback (M=5..8): if L36-39 had zero NVMe misses, record context prep before LM head */
+    if (eng->df2_loaded && eng->df2_taps_ready && !eng->df2_pf_active && !eng->draft_cache_only &&
+        P <= SC_SPEC_MAX_VERIFY_M && eng->df2.kv_pos == eng->df2_prep_pos) {
+        VkCommandBuffer pcmd = (chained_cmd != VK_NULL_HANDLE) ? chained_cmd : comp_begin(eng);
+        cmd_barrier_compute_to_all(pcmd);
+        if (sc_df2_vk_cmd_prepare_context_planar(&eng->df2, pcmd, eng->bda_df2_taps,
+                                                 SC_SPEC_MAX_VERIFY_M, eng->df2_prep_m,
+                                                 eng->df2_prep_pos) == 0) {
+            cmd_barrier_compute_to_all(pcmd);
+            chained_cmd         = pcmd;
+            eng->df2_taps_ready = false;
+            eng->df2_prep_valid = true;
+        } else if (pcmd != chained_cmd) {
+            sc_vk_cmd_free_one(&eng->vk, false, pcmd);
+        }
     }
 
     eng->pos += P;
@@ -10685,6 +10731,10 @@ static int forward_prefill_chunk_gpu(
         if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_tail;
     }
 
+    if (!eng->draft_cache_only && P <= SC_SPEC_MAX_VERIFY_M && eng->step_act_exps > 0U) {
+        float sr = (float)eng->step_miss_exps / (float)eng->step_act_exps;
+        eng->step_miss_rate_ema = (eng->step_miss_rate_ema <= 0.0f) ? sr : (0.7f * eng->step_miss_rate_ema + 0.3f * sr);
+    }
     if (eng->kv_tokens && pos0 + P <= eng->max_ctx) {
         memcpy(eng->kv_tokens + pos0, tokens, (size_t)P * sizeof(int32_t));
         eng->kv_len = pos0 + P;
