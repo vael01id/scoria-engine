@@ -2626,11 +2626,11 @@ static void print_spec_stats(const sc_spec_ctx_t *spec, const sc_spec_config_t *
                 (unsigned long long)ss.self_accepted, (unsigned long long)ss.self_drafted);
     }
     if (ss.df2_drafted > 0ULL || scfg->dflash2_max_k > 0U) {
-        fprintf(fp, " | DF2 accept=%.1f%% (%llu/%llu) | replays=%llu",
+        fprintf(fp, " | DF2 accept=%.1f%% (%llu/%llu)",
                 ss.df2_accept_rate * 100.0,
-                (unsigned long long)ss.df2_accepted, (unsigned long long)ss.df2_drafted,
-                (unsigned long long)ss.replay_count);
+                (unsigned long long)ss.df2_accepted, (unsigned long long)ss.df2_drafted);
     }
+    fprintf(fp, " | replays=%llu", (unsigned long long)ss.replay_count);
     if (ss.evict_truncated > 0ULL) {
         fprintf(fp, " | EVICT_trunc=%llu", (unsigned long long)ss.evict_truncated);
     }
@@ -3115,6 +3115,8 @@ int main(int argc, char **argv) {
     uint32_t df2_k = scfg.dflash2_max_k;
     uint32_t max_ck = (scfg.max_draft_k > pld_k) ? scfg.max_draft_k : pld_k;
     if (df2_k > max_ck) max_ck = df2_k;
+    if (scfg.self_draft_k > max_ck) max_ck = scfg.self_draft_k;
+    if (max_ck > 0U && max_ck < 3U) max_ck = 3U; /* P6-5 Token Recycling extends k_drafted up to 3 (M <= 4) */
     ecfg.max_ckpt_slots = (int32_t)max_ck;
 
     char auto_s1[512], auto_s2[512];
