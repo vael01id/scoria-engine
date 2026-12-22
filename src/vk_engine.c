@@ -4715,7 +4715,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             if (live_mb < hard_ceil_mb) hard_ceil_mb = live_mb;
         }
         double ceil_mib = hard_ceil_mb * 1e6 / MiB;
-        double room_t2  = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 96.0;
+        double room_t2  = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 500.0;
         if (room_t2 < 256.0) room_t2 = 256.0;
         t2_mib = room_t2;
     }
@@ -4725,10 +4725,19 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         double cap = eng->cfg.max_cache_mib;
         double c1a = cap * 0.40;
         double c1b = cap * 0.35;
-        double c2  = cap * 0.25;
         if (c1a < t1a_mib) t1a_mib = c1a;
         if (c1b < t1b_mib) t1b_mib = c1b;
-        t2_mib = c2;
+        if (tiny_test_cap) {
+            t2_mib = cap * 0.25;
+        } else {
+            double cap_left_for_t2 = cap - t1a_mib - t1b_mib;
+            if (cap_left_for_t2 < 0.0) cap_left_for_t2 = 0.0;
+            double ceil_mib    = SC_CACHE_HARD_CEILING_MB * 1e6 / MiB;
+            double max_safe_t2 = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 500.0;
+            if (max_safe_t2 < 0.0) max_safe_t2 = 0.0;
+            if (cap_left_for_t2 > max_safe_t2) cap_left_for_t2 = max_safe_t2;
+            t2_mib = cap_left_for_t2;
+        }
     }
 
     double cache_ceil_mb = SC_CACHE_HARD_CEILING_MB;
