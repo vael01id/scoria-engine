@@ -10619,13 +10619,37 @@ static int forward_prefill_chunk_gpu(
                 if (n_misses > miss_budget) {
                     uint32_t n_drop = n_misses - miss_budget;
                     if (n_drop > n_draft) n_drop = n_draft;
+                    float kept_w_sum[SC_SPEC_MAX_VERIFY_M];
+                    memset(kept_w_sum, 0, sizeof(kept_w_sum));
+                    for (uint32_t u = 0U; u < n_exps; ++u) {
+                        const sc_pf_exp_t *e = &exps[u];
+                        for (uint32_t c = 0U; c < e->cnt; ++c) {
+                            uint32_t tm = (uint32_t)e->tok_m[c];
+                            if (tm >= 1U && tm < P) kept_w_sum[tm] += e->tok_w[c];
+                        }
+                    }
                     uint8_t dropped_u[SC_N_EXPERTS];
                     memset(dropped_u, 0, n_exps);
-                    for (uint32_t d = 0U; d < n_drop; ++d) {
+                    uint32_t dropped_cnt = 0U;
+                    for (uint32_t d = 0U; d < n_draft && dropped_cnt < n_drop; ++d) {
                         uint32_t u = dmiss[d].u;
                         sc_pf_exp_t *e = &exps[u];
+                        bool safe = true;
+                        for (uint32_t c = 0U; c < e->cnt; ++c) {
+                            uint32_t tm = (uint32_t)e->tok_m[c];
+                            if (tm >= 1U && tm < P && (kept_w_sum[tm] - e->tok_w[c]) < 0.72f) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if (!safe) continue;
+                        for (uint32_t c = 0U; c < e->cnt; ++c) {
+                            uint32_t tm = (uint32_t)e->tok_m[c];
+                            if (tm >= 1U && tm < P) kept_w_sum[tm] -= e->tok_w[c];
+                        }
                         dropped_u[u] = 1U;
                         e->is_miss   = false;
+                        dropped_cnt++;
                         if (eng->exp_freq[cl][e->eid] >= e->cnt) eng->exp_freq[cl][e->eid] -= e->cnt;
                         else eng->exp_freq[cl][e->eid] = 0U;
                         if (e->is_q2k && eng->hobbit_q2k_loads > 0ULL) {
@@ -10641,52 +10665,44 @@ static int forward_prefill_chunk_gpu(
                             }
                         }
                     }
-                    uint32_t dropped_tok_mask = 0U;
-                    for (uint32_t m = 1U; m < P; ++m) {
-                        for (uint32_t k = 0U; k < top_k; ++k) {
-                            if (pf_skip[m][k] != 0U) continue;
-                            int32_t u = eid_to_u[eng->rb_router_ids[m * top_k + k]];
-                            if (u >= 0 && dropped_u[u] != 0U) {
-                                map_bar[m * top_k + k] = UINT32_MAX;
-                                pf_skip[m][k] = 1U;
-                                dropped_tok_mask |= (1U << m);
+                    if (dropped_cnt > 0U) {
+                        uint32_t dropped_tok_mask = 0U;
+                        for (uint32_t m = 1U; m < P; ++m) {
+                            for (uint32_t k = 0U; k < top_k; ++k) {
+                                if (pf_skip[m][k] != 0U) continue;
+                                int32_t u = eid_to_u[eng->rb_router_ids[m * top_k + k]];
+                                if (u >= 0 && dropped_u[u] != 0U) {
+                                    map_bar[m * top_k + k] = UINT32_MAX;
+                                    pf_skip[m][k] = 1U;
+                                    dropped_tok_mask |= (1U << m);
+                                }
                             }
                         }
-                    }
-                    float kept_w_sum[SC_SPEC_MAX_VERIFY_M];
-                    memset(kept_w_sum, 0, sizeof(kept_w_sum));
-                    for (uint32_t u = 0U; u < n_exps; ++u) {
-                        if (dropped_u[u] != 0U) continue;
-                        const sc_pf_exp_t *e = &exps[u];
-                        for (uint32_t c = 0U; c < e->cnt; ++c) {
-                            uint32_t tm = (uint32_t)e->tok_m[c];
-                            if (tm >= 1U && tm < P) kept_w_sum[tm] += e->tok_w[c];
-                        }
-                    }
-                    for (uint32_t u = 0U; u < n_exps; ++u) {
-                        if (dropped_u[u] != 0U) continue;
-                        sc_pf_exp_t *e = &exps[u];
-                        for (uint32_t c = 0U; c < e->cnt; ++c) {
-                            uint32_t tm = (uint32_t)e->tok_m[c];
-                            if (tm >= 1U && (dropped_tok_mask & (1U << tm)) != 0U && kept_w_sum[tm] > 0.0f) {
-                                e->tok_w[c] /= kept_w_sum[tm];
+                        for (uint32_t u = 0U; u < n_exps; ++u) {
+                            if (dropped_u[u] != 0U) continue;
+                            sc_pf_exp_t *e = &exps[u];
+                            for (uint32_t c = 0U; c < e->cnt; ++c) {
+                                uint32_t tm = (uint32_t)e->tok_m[c];
+                                if (tm >= 1U && (dropped_tok_mask & (1U << tm)) != 0U && kept_w_sum[tm] > 0.0f) {
+                                    e->tok_w[c] /= kept_w_sum[tm];
+                                }
                             }
                         }
-                    }
-                    uint32_t wr = 0U;
-                    for (uint32_t i = 0U; i < n_misses; ++i) {
-                        if (dropped_u[eid_to_u[miss_eids[i]]] == 0U) miss_eids[wr++] = miss_eids[i];
-                    }
-                    n_misses = wr;
-                    if (eng->df2_step_refs_n > df2_refs_start) {
-                        uint32_t rw = df2_refs_start;
-                        for (uint32_t r = df2_refs_start; r < eng->df2_step_refs_n; ++r) {
-                            int32_t u = eid_to_u[eng->df2_step_refs[r].eid];
-                            if (u < 0 || dropped_u[u] == 0U) eng->df2_step_refs[rw++] = eng->df2_step_refs[r];
+                        uint32_t wr = 0U;
+                        for (uint32_t i = 0U; i < n_misses; ++i) {
+                            if (dropped_u[eid_to_u[miss_eids[i]]] == 0U) miss_eids[wr++] = miss_eids[i];
                         }
-                        eng->df2_step_refs_n = rw;
+                        n_misses = wr;
+                        if (eng->df2_step_refs_n > df2_refs_start) {
+                            uint32_t rw = df2_refs_start;
+                            for (uint32_t r = df2_refs_start; r < eng->df2_step_refs_n; ++r) {
+                                int32_t u = eid_to_u[eng->df2_step_refs[r].eid];
+                                if (u < 0 || dropped_u[u] == 0U) eng->df2_step_refs[rw++] = eng->df2_step_refs[r];
+                            }
+                            eng->df2_step_refs_n = rw;
+                        }
+                        eng->moe_spec_dropped += dropped_cnt;
                     }
-                    eng->moe_spec_dropped += n_drop;
                 }
             }
         }
@@ -13061,22 +13077,34 @@ int sc_engine_df2_govern(
     *out_k_cap = req_k;
     if (!eng->df2_loaded || !eng->df2_governor) return 0;
 
-    if (eng->df2_fallback_left > 0U) {
-        eng->df2_fallback_left--;
-        eng->df2_fallback_steps++;
-        *out_use_fallback = true;
-        *out_k_cap = 0U;
-        return 0;
+    if (eng->has_mtp) {
+        if (eng->df2_fallback_left > 0U) {
+            eng->df2_fallback_left--;
+            eng->df2_fallback_steps++;
+            *out_use_fallback = true;
+            *out_k_cap = 0U;
+            return 0;
+        }
+    } else {
+        eng->df2_fallback_left = 0U;
     }
 
     float r_miss = eng->step_miss_rate_ema;
-    if (((r_miss > 0.14f && eng->df2_al_ema < 2.2f) ||
-         (eng->df2_al_ema < 2.05f)) && eng->decode_step_epoch > 8U) {
-        eng->df2_fallback_left = 16U;
-        eng->df2_fallback_steps++;
-        *out_use_fallback = true;
-        *out_k_cap = 0U;
-        return 0;
+    bool low_al = ((r_miss > 0.14f && eng->df2_al_ema < 2.2f) ||
+                   (eng->df2_al_ema < 2.05f)) && eng->decode_step_epoch > 8U;
+    if (low_al) {
+        if (eng->has_mtp) {
+            eng->df2_fallback_left = 16U;
+            eng->df2_fallback_steps++;
+            *out_use_fallback = true;
+            *out_k_cap = 0U;
+            return 0;
+        }
+        if (req_k > 3U) {
+            eng->df2_gov_trunc++;
+            *out_k_cap = 3U;
+            return 0;
+        }
     }
 
     uint32_t eff = req_k;
