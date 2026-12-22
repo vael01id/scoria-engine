@@ -4737,6 +4737,13 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     if (combined_vk_cap_mib > vk_cap_lim) combined_vk_cap_mib = vk_cap_lim;
     double gpu_cache_room_mib = combined_vk_cap_mib - vk_fixed_mib;
     if (gpu_cache_room_mib < 0.0) gpu_cache_room_mib = 0.0;
+    double hard_ceil_mb = global_ceil_mb;
+    if (eng->cfg.max_cache_mib <= 0.0 && eng->init_avail_phys_mb > 0.0) {
+        /* Live physical RAM + dedicated VRAM carveout (~2 GB) minus 1.0 GB OS headroom */
+        double live_mb = eng->init_avail_phys_mb + 1000.0;
+        if (live_mb < 4500.0) live_mb = 4500.0;
+        if (live_mb < hard_ceil_mb) hard_ceil_mb = live_mb;
+    }
     if (t1a_mib + t1b_mib > gpu_cache_room_mib) {
         double excess = (t1a_mib + t1b_mib) - gpu_cache_room_mib;
         /* Keep 320 MiB floor in T1B so Pool C (64 x Q8_0 = 204 MiB) + Pool A/B buffer fit while maximizing unsnooped T1A. */
@@ -4754,13 +4761,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             double cut1b2 = (excess <= t1b_mib) ? excess : t1b_mib;
             t1b_mib -= cut1b2;
         }
-        double hard_ceil_mb = global_ceil_mb;
-        if (eng->cfg.max_cache_mib <= 0.0 && eng->init_avail_phys_mb > 0.0) {
-            /* Live physical RAM + dedicated VRAM carveout (~2 GB) minus 1.0 GB OS headroom */
-            double live_mb = eng->init_avail_phys_mb + 1000.0;
-            if (live_mb < 4500.0) live_mb = 4500.0;
-            if (live_mb < hard_ceil_mb) hard_ceil_mb = live_mb;
-        }
+    }
+    if (eng->cfg.max_cache_mib <= 0.0) {
         double ceil_mib = hard_ceil_mb * 1e6 / MiB;
         double room_t2  = ceil_mib - non_cache_mib - t1a_mib - t1b_mib - 200.0;
         if (room_t2 < 256.0) room_t2 = 256.0;
