@@ -749,7 +749,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_gemm_q4_k_lds, p_gemm_q4_k_lds_w64;         /* M = 5..64 LDS-streaming Q4_K AoS */
     sc_vk_pipeline_t   p_gemm_q4_k_soa_lds, p_gemm_q4_k_soa_lds_w64; /* M = 5..64 LDS-streaming Q4_K SOA */
     sc_vk_pipeline_t   p_gemm_q8_0_lds_w64;                          /* M = 5..64 LDS-streaming Q8_0 (W64) */
-    sc_vk_pipeline_t   p_gemm_f32_m64;                               /* M = 5..64 F32 4-Wave shared-weight */
+    sc_vk_pipeline_t   p_gemm_f32_m64, p_gemm_f32_m8;                /* M = 5..64 / 1..8 F32 */
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
     sc_vk_pipeline_t   p_hc_up_mix[3];                           /* MAX_M = 1, 2, 4 */
@@ -2138,7 +2138,13 @@ static void cmd_matvec_rows(
                     .scale = scale,
                     .pad   = pad
                 };
-                sc_vk_cmd_dispatch(cmd, &eng->p_gemm_f32_m64, &pc, row_count, 1U, 1U);
+                if (sm <= 8U && eng->p_gemm_f32_m8.pipeline != VK_NULL_HANDLE) {
+                    uint32_t sg8 = eng->p_gemm_f32_m8.subgroup_size ? eng->p_gemm_f32_m8.subgroup_size : 32U;
+                    uint32_t rpw8 = 128U / sg8;
+                    sc_vk_cmd_dispatch(cmd, &eng->p_gemm_f32_m8, &pc, (row_count + rpw8 - 1U) / rpw8, 1U, 1U);
+                } else {
+                    sc_vk_cmd_dispatch(cmd, &eng->p_gemm_f32_m64, &pc, row_count, 1U, 1U);
+                }
             }
             return;
         }
@@ -4126,6 +4132,9 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
             VkSpecializationMapEntry e_tm = { 5, 0, sizeof(uint32_t) };
             VkSpecializationInfo si_tm = { 1, &e_tm, sizeof(uint32_t), &tm64 };
             LOAD_PIPE(eng->p_gemm_f32_m64, "matvec_f32.spv", sizeof(pc_matvec_t), 32U, &si_tm);
+            uint32_t tm8 = 2U;
+            VkSpecializationInfo si_tm8 = { 1, &e_tm, sizeof(uint32_t), &tm8 };
+            LOAD_PIPE(eng->p_gemm_f32_m8,  "matvec_f32.spv", sizeof(pc_matvec_t), 32U, &si_tm8);
         }
         if (build_w64) {
             uint32_t v_q4_a64[4] = { 0U, 256U, 1U, SC_PF_GEMM_RPT };
@@ -6435,6 +6444,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_lds_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_lds_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_f32_m64);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_f32_m8);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_combine_norm);
@@ -9986,9 +9996,10 @@ static int forward_prefill_chunk_gpu(
                 const uint64_t ck_base_bda = dn_save
                     ? (eng->ckpt_slab.bda + (uint64_t)(ckpt_base + sub) * eng->state_slab.size) : 0ULL;
                 const bool ssm_q8 = mat_needs_q8_1(L->ssm_out.type);
-                const bool use_dn_fused = (!tree) && (sm <= 8U) && (eng->conv_alt_slab.buffer != VK_NULL_HANDLE) &&
+                const bool use_dn_fused = (sm <= 8U) && (eng->conv_alt_slab.buffer != VK_NULL_HANDLE) &&
                                           (hp->ssm_group_count == 16U) && (hp->ssm_time_step_rank == 32U) &&
-                                          (hp->ssm_state_size == 128U) && (hp->ssm_conv_kernel == 4U);
+                                          (hp->ssm_state_size == 128U) && (hp->ssm_conv_kernel == 4U) &&
+                                          (!tree || (dn_save == sm && eng->conv_parity[il] == 0U));
                 uint32_t tree_dn_par = 0U;
                 if (tree) {
                     tree_dn_par = 2U | (eng->conv_parity[il] & 1U);
@@ -10015,11 +10026,11 @@ static int forward_prefill_chunk_gpu(
                         .out_q8       = ssm_q8 ? 1U : 0U,
                         .conv_alt_bda = rs->conv_alt_bda,
                         .conv_rel_off = (int32_t)((int64_t)rs->conv_off - (int64_t)rs->ssm_off),
-                        .conv_parity  = eng->conv_parity[il]
+                        .conv_parity  = tree ? tree_dn_par : eng->conv_parity[il]
                     };
-                    const sc_vk_pipeline_t *dn_pipe = (sm <= SC_MAX_BATCH_GPU) ? &eng->p_deltanet_ckpt : &eng->p_deltanet_ckpt_m8;
+                    const sc_vk_pipeline_t *dn_pipe = (!tree && sm <= SC_MAX_BATCH_GPU) ? &eng->p_deltanet_ckpt : &eng->p_deltanet_ckpt_m8;
                     sc_vk_cmd_dispatch(cmd, dn_pipe, &dn2, hp->ssm_time_step_rank, 1U, 1U);
-                    eng->conv_parity[il] ^= 1U;
+                    if (!tree) eng->conv_parity[il] ^= 1U;
                 } else {
                     pc_deltanet_ckpt_t dn0 = {
                         .qkv_in_bda = eng->bda_b0, .qkv_out_bda = eng->bda_b3,
@@ -13309,12 +13320,30 @@ int sc_engine_commit_tree_path(
     bool need_kv_copy = false;
     for (uint32_t k = 1U; k < n_path; ++k) if (path_nodes[k] != k) { need_kv_copy = true; break; }
 
-    /* Compact winning K/V + idx_raw rows into pre_pos + [0..n_path-1] (ascending k: path[k] >= k guaranteed!). */
+    /* Compact winning K/V + idx_raw rows into pre_pos + [0..n_path-1] (ascending k: path[k] >= k guaranteed!).
+     * Insert a TRANSFER_READ -> TRANSFER_WRITE barrier only when k overwrites an earlier copy's source slot. */
     if (need_kv_copy) {
         VkCommandBuffer cmd = comp_begin(eng);
+        uint8_t read_mask = 0U;
         for (uint32_t k = 1U; k < n_path; ++k) {
             uint32_t src_n = path_nodes[k];
             if (src_n == k) continue;
+            if ((read_mask & (1U << k)) != 0U) {
+                VkMemoryBarrier2 mb = {
+                    .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                    .srcStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                    .dstStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT
+                };
+                VkDependencyInfo dep = {
+                    .sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                    .memoryBarrierCount = 1U,
+                    .pMemoryBarriers    = &mb
+                };
+                vkCmdPipelineBarrier2(cmd, &dep);
+                read_mask = 0U;
+            }
             uint32_t c_src = pre_pos + src_n;
             uint32_t c_dst = pre_pos + k;
             for (uint32_t il = 0U; il < eng->n_trunk; ++il) {
@@ -13334,8 +13363,9 @@ int sc_engine_commit_tree_path(
                     vkCmdCopyBuffer(cmd, qc->buf, qc->buf, 1U, &ci);
                 }
             }
-            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            read_mask |= (uint8_t)(1U << src_n);
         }
+        sc_vk_cmd_barrier_transfer_to_compute(cmd);
         uint64_t vc = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
         comp_wait(eng, vc);
     }

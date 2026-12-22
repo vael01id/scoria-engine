@@ -139,6 +139,11 @@ void main() {
     uint  h_base  = h * 128u * 32u;
 
     if (pc.mode == 2u) {
+#if DN_MAX_M >= 8
+        bool is_tree_2 = ((pc.conv_parity & 2u) != 0u);
+#else
+        const bool is_tree_2 = false;
+#endif
         uint64_t conv_bda = (pc.conv_rel_off >= 0)
             ? (pc.state_bda + uint64_t(pc.conv_rel_off))
             : (pc.state_bda - uint64_t(-pc.conv_rel_off));
@@ -147,10 +152,10 @@ void main() {
                 ? (pc.ckpt_bda + uint64_t(pc.conv_rel_off))
                 : (pc.ckpt_bda - uint64_t(-pc.conv_rel_off)))
             : 0ul;
-        uint64_t qk_in_bda   = (pc.conv_parity == 0u) ? conv_bda        : pc.conv_alt_bda;
-        uint64_t qk_out_bda  = (pc.conv_parity == 0u) ? pc.conv_alt_bda : conv_bda;
-        uint     qk_in_str   = (pc.conv_parity == 0u) ? CONV_CH         : 4096u;
-        uint     qk_out_str  = (pc.conv_parity == 0u) ? 4096u           : CONV_CH;
+        uint64_t qk_in_bda   = (is_tree_2 || pc.conv_parity == 0u) ? conv_bda        : pc.conv_alt_bda;
+        uint64_t qk_out_bda  = (is_tree_2 || pc.conv_parity == 0u) ? pc.conv_alt_bda : conv_bda;
+        uint     qk_in_str   = (is_tree_2 || pc.conv_parity == 0u) ? CONV_CH         : 4096u;
+        uint     qk_out_str  = (is_tree_2 || pc.conv_parity == 0u) ? 4096u           : CONV_CH;
 
         F32Buf     QKV_IN = F32Buf(pc.qkv_in_bda);
         F32Vec4Buf CW4    = F32Vec4Buf(pc.w_conv_or_z);
@@ -163,7 +168,18 @@ void main() {
         float s1 = QK_IN.d[1u * qk_in_str + qc];
         float s2 = QK_IN.d[2u * qk_in_str + qc];
         vec4  cw = CW4.d[qc];
+#if DN_MAX_M >= 8
+        float init_s0 = s0, init_s1 = s1, init_s2 = s2;
+        float qk_h0[DN_MAX_M], qk_h1[DN_MAX_M], qk_h2[DN_MAX_M];
+#endif
         for (uint m = 0u; m < pc.M; ++m) {
+#if DN_MAX_M >= 8
+            if (is_tree_2) {
+                uint par = (pc.conv_parity >> (2u + 3u * m)) & 7u;
+                if (par == 7u) { s0 = init_s0; s1 = init_s1; s2 = init_s2; }
+                else if (par + 1u != m) { s0 = qk_h0[par]; s1 = qk_h1[par]; s2 = qk_h2[par]; }
+            }
+#endif
             float s3  = QKV_IN.d[m * IN_STRIDE + qc];
             float val = sc_silu(cw.x * s0 + cw.y * s1 + cw.z * s2 + cw.w * s3);
             uint  sb  = m & 1u;
@@ -187,9 +203,12 @@ void main() {
                 CKC.d[1u * CONV_CH + qc] = s2;
                 CKC.d[2u * CONV_CH + qc] = s3;
             }
+#if DN_MAX_M >= 8
+            if (is_tree_2) { qk_h0[m] = s1; qk_h1[m] = s2; qk_h2[m] = s3; }
+#endif
             s0 = s1; s1 = s2; s2 = s3;
         }
-        if (h < pc.n_k_heads) {
+        if (!is_tree_2 && h < pc.n_k_heads) {
             QK_OUT.d[0u * qk_out_str + qc] = s0;
             QK_OUT.d[1u * qk_out_str + qc] = s1;
             QK_OUT.d[2u * qk_out_str + qc] = s2;
@@ -203,7 +222,18 @@ void main() {
             float vs1 = CSTATE.d[1u * CONV_CH + vc];
             float vs2 = CSTATE.d[2u * CONV_CH + vc];
             vec4  vcw = CW4.d[vc];
+#if DN_MAX_M >= 8
+            float v_init0 = vs0, v_init1 = vs1, v_init2 = vs2;
+            float v_h0[DN_MAX_M], v_h1[DN_MAX_M], v_h2[DN_MAX_M];
+#endif
             for (uint m = 0u; m < pc.M; ++m) {
+#if DN_MAX_M >= 8
+                if (is_tree_2) {
+                    uint par = (pc.conv_parity >> (2u + 3u * m)) & 7u;
+                    if (par == 7u) { vs0 = v_init0; vs1 = v_init1; vs2 = v_init2; }
+                    else if (par + 1u != m) { vs0 = v_h0[par]; vs1 = v_h1[par]; vs2 = v_h2[par]; }
+                }
+#endif
                 float vs3 = QKV_IN.d[m * IN_STRIDE + vc];
                 s_v[m][local_t] = sc_silu(vcw.x * vs0 + vcw.y * vs1 + vcw.z * vs2 + vcw.w * vs3);
                 if (m < pc.n_save) {
@@ -212,11 +242,16 @@ void main() {
                     CKC.d[1u * CONV_CH + vc] = vs2;
                     CKC.d[2u * CONV_CH + vc] = vs3;
                 }
+#if DN_MAX_M >= 8
+                if (is_tree_2) { v_h0[m] = vs1; v_h1[m] = vs2; v_h2[m] = vs3; }
+#endif
                 vs0 = vs1; vs1 = vs2; vs2 = vs3;
             }
-            CSTATE.d[0u * CONV_CH + vc] = vs0;
-            CSTATE.d[1u * CONV_CH + vc] = vs1;
-            CSTATE.d[2u * CONV_CH + vc] = vs2;
+            if (!is_tree_2) {
+                CSTATE.d[0u * CONV_CH + vc] = vs0;
+                CSTATE.d[1u * CONV_CH + vc] = vs1;
+                CSTATE.d[2u * CONV_CH + vc] = vs2;
+            }
         }
         if (tid < pc.M) {
             float alpha = BA.d[tid * 64u + 32u + h];
@@ -248,7 +283,11 @@ void main() {
     }
     barrier();
 
+#if DN_MAX_M >= 8
+    bool is_tree = (pc.mode == 1u || pc.mode == 2u) && ((pc.conv_parity & 2u) != 0u);
+#else
     bool is_tree = (pc.mode == 1u) && ((pc.conv_parity & 2u) != 0u);
+#endif
     for (uint j = sg_id; j < 128u; j += 8u) {
         uint s_idx = h_base + j * 32u + lane;
         vec4 sv_init = S4.d[s_idx];
@@ -271,7 +310,7 @@ void main() {
             float out_j = subgroupAdd(dot(sv, s_q[m][lane])) * SCALE;
             if (lane == 0u) s_out[m][j] = out_j;
         }
-        S4.d[s_idx] = sv;
+        if (!is_tree) S4.d[s_idx] = sv;
     }
     barrier();
 
