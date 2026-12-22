@@ -9491,6 +9491,46 @@ static int forward_prefill_chunk_gpu(
     memset(pf_prev_top0, 0xFF, sizeof(pf_prev_top0));
 
     int rc = 0;
+    bool pre_ple_active = false;
+    uint32_t pre_ple_row_off[256];
+    if (ple_rows && hp->n_ple_layers > 0U && ple_nh > 0U && P <= 32U && P * ple_nh <= 256U) {
+        sc_io_info_t io_info;
+        sc_io_get_info(eng->io, &io_info);
+        uint32_t max_sq = (io_info.sq_size > 0U && io_info.sq_size < 256U) ? io_info.sq_size : 256U;
+        if (P * ple_nh <= max_sq) {
+            uint32_t nr = P * ple_nh;
+            sc_ple_sort_t ps[256];
+            uint32_t uniq[256];
+            uint32_t nu = 0U;
+            for (uint32_t i = 0U; i < nr; ++i) {
+                ps[i].row_id   = ple_rows[i];
+                ps[i].orig_idx = i;
+            }
+            if (nr > 1U) qsort(ps, nr, sizeof(sc_ple_sort_t), cmp_ple_sort_asc);
+            for (uint32_t i = 0U; i < nr; ++i) {
+                if (i == 0U || ps[i].row_id != ps[i - 1U].row_id) uniq[nu++] = ps[i].row_id;
+                sc_slice_loc_t loc = sc_gguf_ple_row_loc(eng->gguf, ps[i].row_id);
+                pre_ple_row_off[ps[i].orig_idx] = (nu - 1U) * SC_IO_PLE_SLOT_BYTES + loc.head_pad;
+            }
+            uint64_t ptag = ++eng->io_tag_seq;
+            eng->ple_inflight  = true;
+            eng->ple_completed = false;
+            eng->ple_io_tag    = ptag;
+            if (sc_io_submit_ple_rows(eng->io, eng->gguf, uniq, nu,
+                                      staging_slot_ptr(eng, SC_STAGING_PLE_SLOT),
+                                      SC_STAGING_PLE_SLOT, ptag) == SC_IO_OK &&
+                sc_io_flush(eng->io) == SC_IO_OK) {
+                pre_ple_active = true;
+            } else {
+                eng->ple_inflight = false;
+                rc = -10;
+            }
+        }
+    }
+    if (!eng->draft_cache_only && P <= SC_SPEC_MAX_VERIFY_M && eng->cache) {
+        sc_cache_prot_tick(eng->cache);
+    }
+
     VkCommandBuffer chained_cmd = VK_NULL_HANDLE;
     for (uint32_t il = 0U; il < eng->n_trunk && rc == 0; ++il) {
         const sc_gpu_layer_t *L = &eng->layers[il];
@@ -9549,21 +9589,59 @@ static int forward_prefill_chunk_gpu(
             pb_row_off[(B)][_ps[_i].orig_idx] = _u_idx * SC_IO_PLE_SLOT_BYTES + _loc.head_pad; \
         } \
         uint64_t _ptag = ++eng->io_tag_seq; \
+        eng->ple_inflight  = true; \
+        eng->ple_completed = false; \
+        eng->ple_io_tag    = _ptag; \
         if (sc_io_submit_ple_rows(eng->io, eng->gguf, _uniq, _nu, \
                                   staging_slot_ptr(eng, ple_slot[(B)]), ple_slot[(B)], _ptag) != SC_IO_OK || \
-            sc_io_flush(eng->io) != SC_IO_OK) { rc = -10; } \
+            sc_io_flush(eng->io) != SC_IO_OK) { eng->ple_inflight = false; rc = -10; } \
         next_sub += _cnt; \
     } \
 } while (0)
 
-            PLE_SUBMIT_BANK(0);
+            bool pre_ple_hit = pre_ple_active;
+            if (pre_ple_hit) {
+                pb_sub[0] = 0U;
+                pb_cnt[0] = P;
+                memcpy(pb_row_off[0], pre_ple_row_off, (size_t)P * ple_nh * sizeof(uint32_t));
+                next_sub = P;
+                pre_ple_active = false;
+            } else {
+                PLE_SUBMIT_BANK(0);
+            }
             int cur_pb = 0;
             bool first_pb = true;
             while (rc == 0 && pb_cnt[cur_pb] > 0U) {
-                uint64_t got_tag = 0ULL;
-                int32_t  got_st  = 0;
-                if (sc_io_poll_completions_ex(eng->io, &got_tag, &got_st, 1U, 1U, INFINITE) <= 0 ||
-                    got_st != SC_IO_OK) { rc = -10; break; }
+                if (pre_ple_hit) {
+                    while (!eng->ple_completed) {
+                        uint64_t ptags[48];
+                        int32_t  psts[48];
+                        int got = sc_io_poll_completions_ex(eng->io, ptags, psts, 48U, 1U, INFINITE);
+                        if (got <= 0) { rc = -10; break; }
+                        for (int g = 0; g < got; ++g) {
+                            if (psts[g] != SC_IO_OK) { rc = -10; break; }
+                            handle_bg_io_tag(eng, ptags[g]);
+                        }
+                        if (rc != 0) break;
+                    }
+                    eng->ple_inflight = false;
+                    pre_ple_hit = false;
+                    if (rc != 0) break;
+                } else {
+                    while (eng->ple_inflight && !eng->ple_completed) {
+                        uint64_t ptags[48];
+                        int32_t  psts[48];
+                        int got = sc_io_poll_completions_ex(eng->io, ptags, psts, 48U, 1U, INFINITE);
+                        if (got <= 0) { rc = -10; break; }
+                        for (int g = 0; g < got; ++g) {
+                            if (psts[g] != SC_IO_OK) { rc = -10; break; }
+                            handle_bg_io_tag(eng, ptags[g]);
+                        }
+                        if (rc != 0) break;
+                    }
+                    eng->ple_inflight = false;
+                    if (rc != 0) break;
+                }
 
                 int nxt_pb = 1 - cur_pb;
                 if (next_sub < P) {
@@ -10251,7 +10329,8 @@ static int forward_prefill_chunk_gpu(
         }
 
         /* Wave T2 (P8-6B): pack 2 experts/4MiB slot (<=2MiB each) into 1 CB/layer!
-         * If all T2 hits fit in disjoint slots 32..35, Bank 1 (16..31) overlaps Wave A + Wave T2. */
+         * If all T2 hits fit in disjoint slots 32..47, Bank 1 (16..31) overlaps Wave A + Wave T2. */
+        const uint32_t t2_slot_lim = SC_STAGING_EXP_SLOTS;
         bool t2_used_bank1 = false;
         if (n_hit_t2 > 0U) {
             uint32_t t2_cb_arr[SC_N_EXPERTS];
@@ -10263,11 +10342,11 @@ static int forward_prefill_chunk_gpu(
                                         : eng->pool_slot_bytes[e->cslot.pool];
                 t2_cb_arr[i] = cb;
                 if (cb <= 2097152U) {
-                    if (sim_s >= SC_STAGING_EXP_SLOTS) all_fit_32_35 = false;
+                    if (sim_s >= t2_slot_lim) all_fit_32_35 = false;
                     else { sim_sub++; if (sim_sub == 2U) { sim_sub = 0U; sim_s++; } }
                 } else {
                     if (sim_sub > 0U) { sim_sub = 0U; sim_s++; }
-                    if (sim_s >= SC_STAGING_EXP_SLOTS) all_fit_32_35 = false;
+                    if (sim_s >= t2_slot_lim) all_fit_32_35 = false;
                     else sim_s++;
                 }
             }
@@ -10286,14 +10365,14 @@ static int forward_prefill_chunk_gpu(
                 while (off + batch_cnt < n_hit_t2) {
                     uint32_t cb = t2_cb_arr[off + batch_cnt];
                     if (cb <= 2097152U) {
-                        if (cur_s >= SC_STAGING_EXP_SLOTS) break;
+                        if (cur_s >= t2_slot_lim) break;
                         t2_slot_of[batch_cnt] = cur_s;
                         t2_off_of[batch_cnt]  = cur_sub * 2097152U;
                         cur_sub++;
                         if (cur_sub == 2U) { cur_sub = 0U; cur_s++; }
                     } else {
                         if (cur_sub > 0U) { cur_sub = 0U; cur_s++; }
-                        if (cur_s >= SC_STAGING_EXP_SLOTS) break;
+                        if (cur_s >= t2_slot_lim) break;
                         t2_slot_of[batch_cnt] = cur_s++;
                         t2_off_of[batch_cnt]  = 0U;
                     }
@@ -10392,9 +10471,11 @@ static int forward_prefill_chunk_gpu(
                 if (got <= 0) { rc = -13; break; }
                 for (int g = 0; g < got; ++g) {
                     if (sts[g] != SC_IO_OK) { rc = -13; break; }
+                    bool matched = false;
                     for (uint32_t s = 0U; s < 2U * (uint32_t)PF_BANK; ++s) {
-                        if (slot_tag[s] == tags[g]) { slot_done[s] = true; break; }
+                        if (slot_tag[s] == tags[g]) { slot_done[s] = true; matched = true; break; }
                     }
+                    if (!matched) handle_bg_io_tag(eng, tags[g]);
                 }
             }
             if (eng->cfg.enable_profile) eng->prof_moe_io_ms += now_ms(eng) - io_t0;
@@ -10529,6 +10610,17 @@ static int forward_prefill_chunk_gpu(
         if (eng->cfg.enable_profile) eng->prof_pf_reduce_ms += now_ms(eng) - t_red_rec;
     }
 
+    if (eng->ple_inflight) {
+        while (!eng->ple_completed) {
+            uint64_t ptags[48];
+            int32_t  psts[48];
+            int got = sc_io_poll_completions_ex(eng->io, ptags, psts, 48U, 1U, INFINITE);
+            if (got <= 0) break;
+            for (int g = 0; g < got; ++g) handle_bg_io_tag(eng, ptags[g]);
+        }
+        eng->ple_inflight = false;
+    }
+    markov_drain_unused(eng);
     free(exps);
     free(ple_rows);
     if (rc != 0) {
