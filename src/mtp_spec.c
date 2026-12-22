@@ -2014,15 +2014,22 @@ int sc_spec_step(
     }
 
     /* 2. Phase 5 Iterative 1-layer MTP draft fallback / unified fill for remaining slots */
+    const bool can_mtp_fallback = df2_fallback_blk40 &&
+                                  (use_gpu_greedy
+                                       ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
+                                       : (use_gpu_topk ? (ctx->be.mtp_step_topk != NULL) : (ctx->be.mtp_step != NULL))) &&
+                                  (ctx->be.h_dim == 0U || ctx->has_last_h);
+    const bool     eff_has_mtp = has_mtp || can_mtp_fallback;
+    const uint32_t eff_cur_k   = has_mtp ? ctx->cur_k : (can_mtp_fallback ? 1U : 0U);
     uint32_t k_mtp_ran = 0U;
     float eff_evict_penalty = ctx->cfg.evict_miss_penalty;
     bool  eff_evict_set = false;
-    if (!used_df2 && has_mtp && k_drafted < ctx->cur_k) {
+    if (!used_df2 && eff_has_mtp && k_drafted < eff_cur_k) {
         const uint32_t k_pre = k_drafted;
         const float *h_in = (ctx->be.h_dim > 0U) ? ctx->last_h : NULL;
         float mtp_cum_p = 1.0f;
         float mtp_exp_tok = 1.0f;
-        for (uint32_t j = 0U; j < ctx->cur_k; ++j) {
+        for (uint32_t j = 0U; j < eff_cur_k; ++j) {
             const int32_t d_in = batch[j];
             if (use_gpu_greedy) {
                 int32_t d_tok = 0;
@@ -2050,14 +2057,14 @@ int sc_spec_step(
                     k_drafted++;
                     mtp_cum_p *= d_conf;
                     mtp_exp_tok += mtp_cum_p;
-                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < ctx->cur_k) {
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < eff_cur_k) {
                         float step_p = evict_tier_penalty(ctx, d_tok, j + 1U);
                         if (!eff_evict_set || step_p > eff_evict_penalty) {
                             eff_evict_penalty = step_p;
                             eff_evict_set = true;
                         }
                         if (!evict_marginal_ok(mtp_exp_tok, mtp_cum_p, j + 1U, step_p)) {
-                            ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                            ctx->evict_truncated += (uint64_t)(eff_cur_k - (j + 1U));
                             break;
                         }
                     }
@@ -2084,14 +2091,14 @@ int sc_spec_step(
                     k_drafted++;
                     mtp_cum_p *= d_conf;
                     mtp_exp_tok += mtp_cum_p;
-                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < ctx->cur_k) {
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < eff_cur_k) {
                         float step_p = evict_tier_penalty(ctx, d_tok, j + 1U);
                         if (!eff_evict_set || step_p > eff_evict_penalty) {
                             eff_evict_penalty = step_p;
                             eff_evict_set = true;
                         }
                         if (!evict_marginal_ok(mtp_exp_tok, mtp_cum_p, j + 1U, step_p)) {
-                            ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                            ctx->evict_truncated += (uint64_t)(eff_cur_k - (j + 1U));
                             break;
                         }
                     }
@@ -2129,14 +2136,14 @@ int sc_spec_step(
                     k_drafted++;
                     mtp_cum_p *= d_conf;
                     mtp_exp_tok += mtp_cum_p;
-                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < ctx->cur_k) {
+                    if (ctx->cfg.evict_miss_penalty > 0.0f && j + 1U < eff_cur_k) {
                         float step_p = evict_tier_penalty(ctx, d_tok, j + 1U);
                         if (!eff_evict_set || step_p > eff_evict_penalty) {
                             eff_evict_penalty = step_p;
                             eff_evict_set = true;
                         }
                         if (!evict_marginal_ok(mtp_exp_tok, mtp_cum_p, j + 1U, step_p)) {
-                            ctx->evict_truncated += (uint64_t)(ctx->cur_k - (j + 1U));
+                            ctx->evict_truncated += (uint64_t)(eff_cur_k - (j + 1U));
                             break;
                         }
                     }
@@ -2539,7 +2546,6 @@ verify_done:
     if (used_df2 && ctx->be.dflash2_outcome) {
         ctx->be.dflash2_outcome(ctx->be.ctx, k_df2, acc_df2);
     }
-    (void)df2_fallback_blk40;
 
     if (has_mtp && k_pld > 0U) {
         const float prate = (float)acc_pld / (float)k_pld;

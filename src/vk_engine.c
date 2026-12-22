@@ -9151,9 +9151,113 @@ typedef struct {
     bool            is_hit_gpu;
     bool            is_hit_t2;
     bool            is_miss;
+    bool            is_pf_match;
+    bool            pf_done;
+    uint32_t        pf_st_slot;
+    uint64_t        pf_io_tag;
     bool            is_q2k;
     bool            from_soa;
 } sc_pf_exp_t;
+
+static uint32_t submit_pf_la_m8(
+    sc_engine_t   *eng,
+    uint32_t       il,
+    uint32_t       P,
+    uint32_t       top_k,
+    const uint32_t pf_ids[SC_SPEC_MAX_VERIFY_M][16],
+    const float    pf_w[SC_SPEC_MAX_VERIFY_M][16]
+) {
+    if (il + 1U >= eng->n_trunk || P == 0U || eng->pf_count >= SC_PF_MAX_SLOTS) return 0U;
+    const uint32_t next_il = il + 1U;
+    const uint32_t next_cl = cache_layer_id(eng, next_il);
+    const uint32_t n_exp   = layer_n_experts(eng, next_il);
+    const uint32_t la_topk = (top_k < 4U) ? top_k : 4U;
+
+    bool slot_busy[SC_STAGING_EXP_SLOTS];
+    memset(slot_busy, 0, sizeof(slot_busy));
+    for (uint32_t i = 0U; i < eng->pf_count; ++i) {
+        if (eng->pf_inflight[i].active && eng->pf_inflight[i].st_slot < SC_STAGING_EXP_SLOTS) {
+            slot_busy[eng->pf_inflight[i].st_slot] = true;
+        }
+    }
+
+    uint32_t cands[16];
+    float    cand_w[16];
+    uint32_t n_cand = 0U;
+    const uint32_t max_cands = SC_PF_PER_LAYER;
+    for (uint32_t k = 0U; k < la_topk && n_cand < max_cands; ++k) {
+        for (uint32_t m = 0U; m < P && n_cand < max_cands; ++m) {
+            uint32_t pe = pf_ids[m][k];
+            float    pw = pf_w[m][k];
+            if (pe >= n_exp || pw < 0.12f) continue;
+            sc_cache_protect(eng->cache, next_cl, pe, 2U);
+            if (eng->in_cache[next_cl][pe] || pf_is_inflight(eng, next_il, pe)) continue;
+            bool dup = false;
+            for (uint32_t j = 0U; j < n_cand; ++j) {
+                if (cands[j] == pe) {
+                    if (pw > cand_w[j]) cand_w[j] = pw;
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                cand_w[n_cand] = pw;
+                cands[n_cand++] = pe;
+            }
+        }
+    }
+
+    uint32_t pf_sub = 0U;
+    for (uint32_t i = 0U; i < n_cand && eng->pf_count < SC_PF_MAX_SLOTS; ++i) {
+        uint32_t free_s = UINT32_MAX;
+        for (uint32_t s = 36U; s < SC_STAGING_EXP_SLOTS; ++s) {
+            if (!slot_busy[s]) { free_s = s; break; }
+        }
+        if (free_s == UINT32_MAX) break;
+        promo_pool_wait_range(&eng->promo_pool, free_s, 1U);
+
+        uint32_t pe = cands[i];
+        sc_markov_pf_t *pf = &eng->pf_inflight[eng->pf_count];
+        memset(pf, 0, sizeof(*pf));
+        pf->active        = true;
+        pf->layer         = next_il;
+        pf->cache_layer   = next_cl;
+        pf->eid           = pe;
+        pf->st_slot       = free_s;
+        pf->io_tag        = ++eng->io_tag_seq;
+        pf->is_lookahead  = true;
+        pf->is_l2         = false;
+        pf->skip_gate_pen = true;
+        for (uint32_t p = 0U; p < SC_EXP_N_PROJS; ++p) {
+            pf->loc[p] = eng->gguf->expert_loc[next_il][pe][p];
+        }
+        bool use_q2k = eng->has_hobbit && (next_il < eng->n_trunk) &&
+                       (eng->hobbit_off[pe & 1U][next_il][pe] != UINT64_MAX);
+        bool force_b = use_q2k && eng->pool_b_q3s && (sc_cache_pool_for_layer(next_cl) == SC_POOL_B);
+        if (use_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f &&
+            cand_w[i] >= eng->cfg.hobbit_full_thresh * 0.70f) {
+            use_q2k = false;
+        }
+        pf->is_q2k   = use_q2k;
+        pf->from_soa = eng_expert_is_soa_stripe(eng, next_il, pe, use_q2k);
+        uint32_t orig_len = pf->loc[0].logical_len + pf->loc[1].logical_len + pf->loc[2].logical_len;
+        if (eng_submit_expert_io(eng, next_il, pe, pf->loc, pf->data_off, free_s, pf->io_tag, use_q2k) == SC_IO_OK) {
+            if (use_q2k) {
+                uint32_t q2_len = pf->loc[0].logical_len + pf->loc[1].logical_len + pf->loc[2].logical_len;
+                eng->hobbit_q2k_loads++;
+                if (orig_len > q2_len) eng->hobbit_saved_bytes += (uint64_t)(orig_len - q2_len);
+            }
+            slot_busy[free_s] = true;
+            eng->pf_count++;
+            eng->la_pf_submitted++;
+            pf_sub++;
+        } else {
+            pf->active = false;
+        }
+    }
+    if (pf_sub > 0U) sc_io_flush(eng->io);
+    return pf_sub;
+}
 
 static int cmp_pf_exp_eid_asc(const void *pa, const void *pb) {
     const uint32_t a = *(const uint32_t *)pa;
@@ -9547,6 +9651,11 @@ static int forward_prefill_chunk_gpu(
         const bool is_recr      = (hp->recurrent_layers[il] != 0U);
         const int  sh_ec        = shexp_fused_ec(L);
         const bool shexp_fused  = (sh_ec >= 0);
+        const bool use_la_m8    = !eng->draft_cache_only &&
+                                  (eng->markov_active || (eng->df2_loaded && P >= 4U)) &&
+                                  (P <= SC_SPEC_MAX_VERIFY_M) &&
+                                  (il + 1U < eng->n_trunk) &&
+                                  (eng->layers[il + 1U].ffn_gate_inp.bda != 0ULL);
 
         /* Optional PLE pass (Layer 1 only): P2 Double-Buffered Batched IoRing + Multi-Sub GPU CB */
         if (L->has_ple && ple_rows) {
@@ -10071,6 +10180,24 @@ static int forward_prefill_chunk_gpu(
             };
             sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt, sm, 1U, 1U);
 
+            /* M8-1 / DF-4 Mod #2: async L+1 lookahead router for M=5..8 verify steps */
+            if (use_la_m8) {
+                const sc_gpu_layer_t *LN = &eng->layers[il + 1U];
+                const uint32_t la_off = SC_SPEC_MAX_VERIFY_M * 16U + sub * top_k;
+                cmd_matvec(eng, cmd, &LN->ffn_gate_inp, eng->bda_cur, cur_q8_sub, eng->bda_b5, sm, 0U, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                pc_router_t prt_la = {
+                    .x_bda            = eng->bda_cur,
+                    .w_router_bda     = eng->bda_b5,
+                    .w_shexp_gate_bda = 0ULL,
+                    .out_ids_bda      = eng->rb_router_ids_bda + (uint64_t)la_off * 4ULL,
+                    .out_weights_bda  = eng->rb_router_w_bda   + (uint64_t)la_off * 4ULL,
+                    .out_shexp_bda    = 0ULL,
+                    .K = D, .n_experts = layer_n_experts(eng, il + 1U), .top_k = top_k, .M = sm, .weight_scale = 1.0f, .pad = 1U
+                };
+                sc_vk_cmd_dispatch(cmd, &eng->p_router, &prt_la, sm, 1U, 1U);
+            }
+
             /* Non-fused shared expert fallback runs inline inside Phase A (M <= 16!) */
             if (!shexp_fused && L->ffn_gate_shexp.bda != 0ULL) {
                 cmd_matvec(eng, cmd, &L->ffn_gate_shexp, eng->bda_cur, cur_q8_sub, eng->bda_shexp_g, sm, 0U, 1.0f);
@@ -10164,11 +10291,52 @@ static int forward_prefill_chunk_gpu(
             }
         }
 
-        uint32_t hit_gpu_u[SC_N_EXPERTS], n_hit_gpu = 0U;
-        uint32_t hit_t2_u[SC_N_EXPERTS],  n_hit_t2  = 0U;
-        uint32_t miss_eids[SC_N_EXPERTS], n_misses  = 0U;
+        if (eng->pf_count > 0U) {
+            uint64_t rtags[48];
+            int got = sc_io_poll_completions(eng->io, rtags, 48U, 0U);
+            for (int g = 0; g < got; ++g) handle_bg_io_tag(eng, rtags[g]);
+        }
+
+        uint32_t hit_gpu_u[SC_N_EXPERTS],  n_hit_gpu  = 0U;
+        uint32_t hit_t2_u[SC_N_EXPERTS],   n_hit_t2   = 0U;
+        uint32_t pf_match_u[SC_N_EXPERTS], n_pf_match = 0U;
+        uint32_t miss_eids[SC_N_EXPERTS],  n_misses   = 0U;
         for (uint32_t u = 0U; u < n_exps; ++u) {
             sc_pf_exp_t *e = &exps[u];
+            bool matched_pf = false;
+            if (eng->pf_count > 0U && P <= SC_SPEC_MAX_VERIFY_M) {
+                for (uint32_t p = 0U; p < eng->pf_count; ++p) {
+                    sc_markov_pf_t *pf = &eng->pf_inflight[p];
+                    if (pf->active && pf->layer == il && pf->eid == e->eid) {
+                        bool force_b = (eng->pool_b_q3s && sc_cache_pool_for_layer(cl) == SC_POOL_B);
+                        if (pf->is_q2k && !force_b && eng->cfg.hobbit_full_thresh > 0.0f) {
+                            float max_rw = 0.0f;
+                            for (uint32_t c = 0U; c < e->cnt; ++c) {
+                                if (e->tok_w[c] > max_rw) max_rw = e->tok_w[c];
+                            }
+                            if (max_rw >= eng->cfg.hobbit_full_thresh) continue;
+                        }
+                        e->is_pf_match = true;
+                        e->pf_done     = pf->completed;
+                        e->pf_st_slot  = pf->st_slot;
+                        e->pf_io_tag   = pf->io_tag;
+                        e->is_q2k      = pf->is_q2k;
+                        e->from_soa    = pf->from_soa;
+                        memcpy(e->loc, pf->loc, sizeof(e->loc));
+                        memcpy(e->data_off, pf->data_off, sizeof(e->data_off));
+                        pf->active = false;
+                        if (pf->is_lookahead) eng->la_pf_hits++;
+                        else {
+                            eng->markov_pf_hits++;
+                            if (pf->is_l2) eng->markov_l2_hits++;
+                        }
+                        pf_match_u[n_pf_match++] = u;
+                        matched_pf = true;
+                        break;
+                    }
+                }
+            }
+            if (matched_pf) continue;
             if (sc_cache_lookup(eng->cache, cl, e->eid, &e->cslot)) {
                 if (eng->in_cache_q2k[cl][e->eid] != 0U) {
                     e->is_q2k = true;
@@ -10338,8 +10506,8 @@ static int forward_prefill_chunk_gpu(
         }
 
         /* Wave T2 (P8-6B): pack 2 experts/4MiB slot (<=2MiB each) into 1 CB/layer!
-         * If all T2 hits fit in disjoint slots 32..47, Bank 1 (16..31) overlaps Wave A + Wave T2. */
-        const uint32_t t2_slot_lim = SC_STAGING_EXP_SLOTS;
+         * Clamp to 36 when L+1 lookahead owns slots 36..47 so zero overlap occurs. */
+        const uint32_t t2_slot_lim = (use_la_m8 || eng->pf_count > 0U) ? 36U : SC_STAGING_EXP_SLOTS;
         bool t2_used_bank1 = false;
         if (n_hit_t2 > 0U) {
             uint32_t t2_cb_arr[SC_N_EXPERTS];
@@ -10453,6 +10621,109 @@ static int forward_prefill_chunk_gpu(
             }
         }
 
+        /* Wave PF (M8-1): execute L+1 lookahead hits sitting in disjoint slots 36..47 */
+        uint64_t pf_gpu_val = 0ULL;
+        if (n_pf_match > 0U) {
+            double pf_io_t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+            while (rc == 0) {
+                uint32_t need = 0U;
+                for (uint32_t i = 0U; i < n_pf_match; ++i) {
+                    if (!exps[pf_match_u[i]].pf_done) need++;
+                }
+                if (need == 0U) break;
+                uint64_t tags[48];
+                int32_t  sts[48];
+                int got = sc_io_poll_completions_ex(eng->io, tags, sts, 48U, need, INFINITE);
+                if (got <= 0) { rc = -13; break; }
+                for (int g = 0; g < got; ++g) {
+                    if (sts[g] != SC_IO_OK) { rc = -13; break; }
+                    bool matched = false;
+                    for (uint32_t i = 0U; i < n_pf_match; ++i) {
+                        sc_pf_exp_t *e = &exps[pf_match_u[i]];
+                        if (!e->pf_done && e->pf_io_tag == tags[g]) {
+                            e->pf_done = true;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) {
+                        for (uint32_t s = 0U; s < 2U * (uint32_t)PF_BANK; ++s) {
+                            if (slot_tag[s] == tags[g]) { slot_done[s] = true; matched = true; break; }
+                        }
+                    }
+                    if (!matched) handle_bg_io_tag(eng, tags[g]);
+                }
+            }
+            if (eng->cfg.enable_profile) eng->prof_moe_io_ms += now_ms(eng) - pf_io_t0;
+            if (rc == 0) {
+                double pf_g_t0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+                uint32_t wpf_off[2]  = {0}, wpf_cnt[2]  = {0};
+                uint32_t gwpf_off[2] = {0}, gwpf_cnt[2] = {0};
+                for (int q2p = 0; q2p < (eng->has_hobbit ? 2 : 1); ++q2p) {
+                    wpf_off[q2p]  = desc_used;
+                    gwpf_off[q2p] = gdesc_used;
+                    for (uint32_t i = 0U; i < n_pf_match; ++i) {
+                        const sc_pf_exp_t *e = &exps[pf_match_u[i]];
+                        if ((e->is_q2k ? 1 : 0) != q2p) continue;
+                        VkDeviceAddress sb = staging_slot_bda(eng, e->pf_st_slot);
+                        VkDeviceAddress g_b = sb + e->data_off[SC_EXP_GATE];
+                        if (exp_class == 0U && !e->is_q2k && e->from_soa) g_b |= 1ULL;
+                        build_pf_exp_descs_split(eng, e,
+                                                 g_b,
+                                                 sb + e->data_off[SC_EXP_UP],
+                                                 sb + e->data_off[SC_EXP_DOWN],
+                                                 descs_base, &desc_used, gdescs_base, &gdesc_used);
+                    }
+                    wpf_cnt[q2p]  = desc_used  - wpf_off[q2p];
+                    gwpf_cnt[q2p] = gdesc_used - gwpf_off[q2p];
+                }
+                cmd = comp_begin(eng);
+                cmd_barrier_host_to_gpu(cmd);
+                if (comp_tail != 0ULL) { cmd_barrier_compute_to_all(cmd); comp_tail = 0ULL; }
+                dispatch_pf_descs_classes(eng, cmd, exp_class, descs_base, descs_bda0, wpf_off, wpf_cnt,
+                                          gdescs_base, gdescs_bda0, gwpf_off, gwpf_cnt);
+                sc_pending_promo_t pf_promos[SC_PF_PER_LAYER];
+                uint32_t n_pf_promos = 0U;
+                for (uint32_t i = 0U; i < n_pf_match && n_pf_promos < SC_PF_PER_LAYER; ++i) {
+                    const sc_pf_exp_t *e = &exps[pf_match_u[i]];
+                    bool force_b = eng->pool_b_q3s && (sc_cache_pool_for_layer(cl) == SC_POOL_B);
+                    if (P > 16U && e->is_q2k && !force_b) continue;
+                    if (e->cnt < 2U && (n_misses + n_pf_match) > 24U) continue;
+                    sc_pending_promo_t *pr = &pf_promos[n_pf_promos];
+                    memset(pr, 0, sizeof(*pr));
+                    if (sc_cache_insert(eng->cache, cl, e->eid, &pr->plan) == 0) {
+                        if (pr->plan.evicted_any) {
+                            eng->in_cache[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
+                            eng->in_cache_q2k[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
+                            eng->in_cache_soa[pr->plan.evicted_layer][pr->plan.evicted_expert] = 0U;
+                        }
+                        eng->in_cache[cl][e->eid]     = 1U;
+                        eng->in_cache_q2k[cl][e->eid] = e->is_q2k ? 1U : 0U;
+                        eng->in_cache_soa[cl][e->eid] = 0U;
+                        sync_gpu_exp_bda_plan(eng, &pr->plan, cl, e->eid, e->is_q2k);
+                        pr->st_slot       = e->pf_st_slot;
+                        pr->src_is_padded = true;
+                        pr->from_soa      = e->from_soa;
+                        pr->cache_layer   = cl;
+                        pr->eid           = e->eid;
+                        memcpy(pr->loc, e->loc, sizeof(pr->loc));
+                        memcpy(pr->data_off, e->data_off, sizeof(pr->data_off));
+                        n_pf_promos++;
+                    }
+                }
+                double pf_pt0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+                if (record_promotions_inline(eng, cmd, pf_promos, n_pf_promos, NULL, false)) {
+                    pf_gpu_val = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
+                    comp_tail  = pf_gpu_val;
+                }
+                if (eng->cfg.enable_profile) {
+                    double pms = now_ms(eng) - pf_pt0;
+                    eng->prof_promo_ms   += pms;
+                    eng->prof_moe_gpu_ms += (now_ms(eng) - pf_g_t0) - pms;
+                }
+            }
+        }
+
         /* Wave B: Double-Buffered High-QD Sequential Sorted NVMe Misses + Overlapped GPU + Hot Promotion */
         int cur_b = 0;
         while (rc == 0 && bank_ready[cur_b]) {
@@ -10484,6 +10755,12 @@ static int forward_prefill_chunk_gpu(
                     for (uint32_t s = 0U; s < 2U * (uint32_t)PF_BANK; ++s) {
                         if (slot_tag[s] == tags[g]) { slot_done[s] = true; matched = true; break; }
                     }
+                    if (!matched) {
+                        for (uint32_t i = 0U; i < n_pf_match; ++i) {
+                            sc_pf_exp_t *e = &exps[pf_match_u[i]];
+                            if (!e->pf_done && e->pf_io_tag == tags[g]) { e->pf_done = true; matched = true; break; }
+                        }
+                    }
                     if (!matched) handle_bg_io_tag(eng, tags[g]);
                 }
             }
@@ -10493,6 +10770,10 @@ static int forward_prefill_chunk_gpu(
             /* Wait previous bank's GPU compute/promo (already done during this bank's NVMe read!)
              * so bda_moe_inter and T1B promotions have zero cross-bank overlap. */
             double t_wbw = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+            if (pf_gpu_val != 0ULL) {
+                comp_wait(eng, pf_gpu_val);
+                pf_gpu_val = 0ULL;
+            }
             if (bank_gpu_val[nxt_b] != 0ULL) {
                 comp_wait(eng, bank_gpu_val[nxt_b]);
                 bank_gpu_val[nxt_b] = 0ULL;
@@ -10574,6 +10855,7 @@ static int forward_prefill_chunk_gpu(
 #undef PF_SUBMIT_BANK
 
         double t_wbend = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
+        if (pf_gpu_val != 0ULL) comp_wait(eng, pf_gpu_val);
         for (int b = 0; b < 2; ++b) {
             if (bank_gpu_val[b] != 0ULL) comp_wait(eng, bank_gpu_val[b]);
         }
@@ -10588,6 +10870,23 @@ static int forward_prefill_chunk_gpu(
         promo_pool_wait_all(&eng->promo_pool);
         if (eng->cfg.enable_profile) eng->prof_pf_sync_ms += now_ms(eng) - t_ppw;
         if (rc != 0) break;
+
+        /* Reclaim any unmatched layer-il prefetch slots before issuing il+1 prefetches */
+        if (eng->pf_count > 0U) {
+            markov_drain_layer(eng, il, false);
+        }
+        if (use_la_m8) {
+            uint32_t pf_ids[SC_SPEC_MAX_VERIFY_M][16];
+            float    pf_w[SC_SPEC_MAX_VERIFY_M][16];
+            const uint32_t la_base = SC_SPEC_MAX_VERIFY_M * 16U;
+            for (uint32_t m = 0U; m < P; ++m) {
+                for (uint32_t k = 0U; k < top_k; ++k) {
+                    pf_ids[m][k] = eng->rb_router_ids[la_base + m * top_k + k];
+                    pf_w[m][k]   = eng->rb_router_w[la_base + m * top_k + k];
+                }
+            }
+            submit_pf_la_m8(eng, il, P, top_k, pf_ids, pf_w);
+        }
 
         /* ---- Canonical Rank-Order Reduction (mode 3) + HC FFN Post-Combine chained into L+1 Phase A! ---- */
         double t_red_rec = eng->cfg.enable_profile ? now_ms(eng) : 0.0;

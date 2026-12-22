@@ -458,7 +458,7 @@ static int run_generation(
     sc_spec_step_info_t sinfo;
     while (emitted < max_tokens && !g_stop_flag) {
         int n_em = sc_spec_step(app->spec, cur_tok, sp, step_out, &sinfo);
-        if (n_em <= 0) { rc = -5; break; }
+        if (n_em <= 0) { fprintf(stderr, "[scoria] sc_spec_step failed: rc=%d\n", n_em); rc = -5; break; }
         bool stop = false;
         for (int i = 0; i < n_em && emitted < max_tokens; ++i) {
             int32_t tid = step_out[i];
