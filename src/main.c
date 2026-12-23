@@ -2658,6 +2658,7 @@ static void print_usage(void) {
         "  --hc-q4k                 Opt-in Q4_K SOA hc_*_up weights (-80 MiB backbone/tok)\n"
         "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
         "  --dflash2 <path.scdf2>   DF-3 DFlash2 block-diffusion speculative drafter\n"
+        "  --dspine2 <path.scds2>   Track 4 DSpine2-b8 lossless drafter (no blk.40 needed)\n"
         "  --dflash2-max-k <1..7>   Max drafted tokens per DFlash2 block (default 7)\n"
         "  --dflash2-conf-thresh <f> Cumulative confidence cutoff (default 0.25; 0=OFF)\n"
         "  --dflash2-governor <0|1> DF-4 miss-risk roofline governor (default 1)\n"
@@ -3376,6 +3377,8 @@ int main(int argc, char **argv) {
             if (scfg.max_draft_k > SC_MTP_MAX_K) scfg.max_draft_k = SC_MTP_MAX_K;
         } else if (strcmp(argv[i], "--dflash2") == 0 && i + 1 < argc) {
             ecfg.dflash2_path = argv[++i];
+        } else if (strcmp(argv[i], "--dspine2") == 0 && i + 1 < argc) {
+            ecfg.dspine2_path = argv[++i];
         } else if (strcmp(argv[i], "--dflash2-max-k") == 0 && i + 1 < argc) {
             ecfg.dflash2_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
             if (ecfg.dflash2_max_k < 1U) ecfg.dflash2_max_k = 1U;
@@ -3556,10 +3559,16 @@ int main(int argc, char **argv) {
     if (scfg.adaptive_k && scfg.max_draft_k == 0U) {
         scfg.max_draft_k = 3U;
     }
-    if (ecfg.dflash2_path && ecfg.dflash2_path[0] != '\0') {
+    if (ecfg.dflash2_path && ecfg.dflash2_path[0] != '\0' &&
+        ecfg.dspine2_path && ecfg.dspine2_path[0] != '\0') {
+        fprintf(stderr, "Error: --dflash2 and --dspine2 are mutually exclusive\n");
+        return 1;
+    }
+    if ((ecfg.dflash2_path && ecfg.dflash2_path[0] != '\0') ||
+        (ecfg.dspine2_path && ecfg.dspine2_path[0] != '\0')) {
         scfg.dflash2_max_k       = ecfg.dflash2_max_k ? ecfg.dflash2_max_k : 7U;
-        scfg.dflash2_conf_thresh = ecfg.dflash2_conf_thresh;
-        scfg.dflash2_tree        = ecfg.dflash2_tree;
+        scfg.dflash2_conf_thresh = (ecfg.dspine2_path && ecfg.dspine2_path[0] != '\0') ? 0.0f : ecfg.dflash2_conf_thresh;
+        scfg.dflash2_tree        = (ecfg.dspine2_path && ecfg.dspine2_path[0] != '\0') ? false : ecfg.dflash2_tree;
     } else {
         scfg.dflash2_max_k = 0U;
         scfg.dflash2_tree  = false;

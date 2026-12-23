@@ -5,6 +5,7 @@
 #include "scoria_cache.h"
 #include "scoria_cpu_ref.h"
 #include "scoria_dflash2_vk.h"
+#include "scoria_dspine2_vk.h"
 #include "scoria_engine.h"
 #include "scoria_gguf.h"
 #include "scoria_io.h"
@@ -1037,6 +1038,21 @@ struct sc_engine {
     sc_gpu_mat_t       df2_vtrim_mat;
     uint32_t          *df2_vtrim_ids;
     uint32_t           df2_vtrim_n;
+    /* Track 4 opt-in DSpine2-b8 lossless drafter (mutually exclusive with df2_loaded) */
+    sc_ds2_vk_t        ds2;
+    bool               ds2_loaded;
+    uint64_t           off_ds2_h_prev;
+    uint64_t           off_ds2_bnd34;
+    uint64_t           off_ds2_bnd38;
+    float             *ds2_h_prev_host;
+    float             *ds2_bnd34_host;
+    float             *ds2_bnd38_host;
+    uint32_t           ds2_bnd_valid[3];
+    uint32_t           ds2_synced_pos;
+    bool               ds2_h_prev_ready;
+    uint32_t           ds2_last_h_m;
+    uint32_t           ds2_pf_n;
+    bool               ds2_pf_active;
     /* Track 1 opt-in target lm_head LoRA (.sclm, zero alloc when NULL) */
     sc_vk_slab_t       lm_lora_slab;
     VkDeviceAddress    lm_lora_a_bda;
@@ -4101,6 +4117,17 @@ static bool fetch_token_embeddings(sc_engine_t *eng, const int32_t *tokens, uint
     return true;
 }
 
+static bool ds2_fetch_emb_cb(void *user, const int32_t *ids, uint32_t count, float *out_f32) {
+    sc_engine_t *eng = (sc_engine_t *)user;
+    const uint32_t D = eng->hp.hidden_size;
+    for (uint32_t i0 = 0U; i0 < count; i0 += SC_MAX_BATCH_GPU) {
+        uint32_t cm = count - i0;
+        if (cm > SC_MAX_BATCH_GPU) cm = SC_MAX_BATCH_GPU;
+        if (!fetch_token_embeddings(eng, ids + i0, cm, out_f32 + (size_t)i0 * D)) return false;
+    }
+    return true;
+}
+
 /* ---- Resident Backbone Loader (Zero mmap, Chunked <= 64 MiB Upload, Hybrid-Q4 Hook) ---- */
 
 typedef struct {
@@ -4217,14 +4244,17 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         }
     }
 
-    /* Optional DF2 VocabTrim ID table (draft-only compact LM head, 100% lossless) */
-    if (eng->cfg.dflash2_path && eng->cfg.dflash2_path[0] != '\0' &&
+    /* Optional DF2/DS2 VocabTrim ID table (draft-only compact LM head, 100% lossless) */
+    if (((eng->cfg.dflash2_path && eng->cfg.dflash2_path[0] != '\0') ||
+         (eng->cfg.dspine2_path && eng->cfg.dspine2_path[0] != '\0')) &&
         !(eng->cfg.dflash2_vtrim_path && strcmp(eng->cfg.dflash2_vtrim_path, "0") == 0)) {
         char vt_path[512] = {0};
         if (eng->cfg.dflash2_vtrim_path && eng->cfg.dflash2_vtrim_path[0] != '\0') {
             snprintf(vt_path, sizeof(vt_path), "%s", eng->cfg.dflash2_vtrim_path);
         } else {
-            snprintf(vt_path, sizeof(vt_path), "%s", eng->cfg.dflash2_path);
+            const char *dp = (eng->cfg.dflash2_path && eng->cfg.dflash2_path[0] != '\0')
+                           ? eng->cfg.dflash2_path : eng->cfg.dspine2_path;
+            snprintf(vt_path, sizeof(vt_path), "%s", dp);
             char *sl = strrchr(vt_path, '\\');
             char *fs = strrchr(vt_path, '/');
             char *sep = (fs && (!sl || fs > sl)) ? fs : sl;
@@ -5339,6 +5369,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     uint64_t pf_inj_tmp_sz   = (uint64_t)SC_PF_SUB * hc * 4ULL;
     if (pf_inj_tmp_sz < 4096ULL) pf_inj_tmp_sz = 4096ULL;
     uint64_t df2_taps_sz = 5ULL * (uint64_t)SC_SPEC_MAX_VERIFY_M * (uint64_t)D * 4ULL;
+    uint64_t ds2_cap_sz  = (uint64_t)SC_SPEC_MAX_VERIFY_M * (uint64_t)D * 4ULL;
     uint64_t scratch_need =
         max_act + pf_b0_sz + pf_b1_sz + pf_b2_sz + pf_b3_sz + pf_b4_sz + max_act +
         2ULL * pf_cur_sz + pf_q8_sz + pf_tq8_sz + pf_inj_tmp_sz + max_act + scores_sz + sel_sz + 256ULL +
@@ -5350,7 +5381,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         (uint64_t)(SC_SPEC_MAX_VERIFY_M + 2U) * hc_dim * 4ULL + (uint64_t)hc * 2ULL * D * 4ULL +
         (uint64_t)SC_SPEC_MAX_VERIFY_M * 256ULL * (6ULL + 2ULL * SC_GPU_TOPK_MAX + 2ULL) * 4ULL +
         2ULL * (uint64_t)SC_MAX_ACTIVE_EXPS * sizeof(sc_moe_desc_t) + 128ULL + 256ULL +
-        df2_taps_sz + 64ULL +
+        df2_taps_sz + 3ULL * ds2_cap_sz + 256ULL +
         1572864ULL + 16384ULL + 1024ULL * 1024ULL;
     uint64_t scratch_sz = (scratch_need + 4095ULL) & ~4095ULL;
     if (!sc_vk_slab_alloc(&eng->vk, scratch_sz, SC_VK_MEM_DEVICE_LOCAL, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &eng->scratch_slab)) {
@@ -5400,6 +5431,9 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     sc_vk_slab_suballoc(&eng->scratch_slab, 128ULL, 64, NULL, &eng->bda_moe_ind_desc_shexp, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, 256ULL, 64, &eng->off_moe_ind_cmd, &eng->bda_moe_ind_cmd, NULL);
     sc_vk_slab_suballoc(&eng->scratch_slab, df2_taps_sz, 64, &eng->off_df2_taps, &eng->bda_df2_taps, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, ds2_cap_sz,  64, &eng->off_ds2_h_prev, NULL, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, ds2_cap_sz,  64, &eng->off_ds2_bnd34, NULL, NULL);
+    sc_vk_slab_suballoc(&eng->scratch_slab, ds2_cap_sz,  64, &eng->off_ds2_bnd38, NULL, NULL);
     if (!sc_vk_slab_suballoc(&eng->scratch_slab, 1572864ULL + 16384ULL, 64, NULL, &eng->bda_qsa_split, NULL)) {
         set_err(err_buf, err_cap, "scratch_slab suballoc overflow");
         return -4;
@@ -5619,6 +5653,63 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
                 (double)sc_df2_vk_host_bytes(&eng->df2) / 1048576.0,
                 eng->df2.hdr.block_size, eng->df2_max_k, eng->df2.hdr.n_taps,
                 eng->df2_governor ? 1 : 0, eng->df2_turbo ? 1 : 0);
+    }
+
+    /* 5b2. Track 4: DSpine2-b8 lossless drafter (.scds2, mutually exclusive with --dflash2) */
+    if (eng->cfg.dspine2_path && eng->cfg.dspine2_path[0] != '\0') {
+        if (eng->df2_loaded) {
+            set_err(err_buf, err_cap, "--dflash2 and --dspine2 are mutually exclusive");
+            return -6;
+        }
+        if (sc_ds2_vk_init(&eng->vk, eng->cfg.dspine2_path, eng->spv_dir,
+                           1024U, &eng->ds2, err_buf, err_cap) != 0) {
+            return -6;
+        }
+        if (eng->ds2.hdr.hidden_size != D || eng->ds2.hdr.vocab_size != hp->vocab_size ||
+            eng->ds2.hdr.n_taps != 5U || eng->ds2.hdr.num_proposals > 7U) {
+            set_err(err_buf, err_cap, "DSpine2 checkpoint incompatible with trunk");
+            sc_ds2_vk_free(&eng->ds2);
+            return -6;
+        }
+        for (uint32_t i = 0; i < SC_DS2_N_LAYERS; ++i) {
+            int32_t ql = eng->ds2.hdr.qsa_target_layers[i];
+            if (ql < 0 || (uint32_t)ql >= hp->n_layers || eng->qsa_slot[ql] < 0) {
+                set_err(err_buf, err_cap, "DSpine2 QSA target layer %d missing", ql);
+                sc_ds2_vk_free(&eng->ds2);
+                return -6;
+            }
+        }
+        if (eng->recr_slot[34] < 0 || eng->recr_slot[38] < 0) {
+            set_err(err_buf, err_cap, "DSpine2 requires DeltaNet layers 34 and 38");
+            sc_ds2_vk_free(&eng->ds2);
+            return -6;
+        }
+        if (sc_ds2_vk_load_emb_core(&eng->ds2, ds2_fetch_emb_cb, eng, err_buf, err_cap) != 0) {
+            sc_ds2_vk_free(&eng->ds2);
+            return -6;
+        }
+        if (sc_engine_df2_enable_taps(eng, eng->ds2.hdr.target_layer_ids, eng->ds2.hdr.n_taps) != 0) {
+            set_err(err_buf, err_cap, "sc_engine_df2_enable_taps failed for DSpine2");
+            sc_ds2_vk_free(&eng->ds2);
+            return -6;
+        }
+        eng->df2_taps_host   = (float *)calloc((size_t)eng->ds2.hdr.n_taps * D, sizeof(float));
+        eng->ds2_h_prev_host = (float *)calloc((size_t)D, sizeof(float));
+        eng->ds2_bnd34_host  = (float *)calloc(3ULL * D, sizeof(float));
+        eng->ds2_bnd38_host  = (float *)calloc(3ULL * D, sizeof(float));
+        if (!eng->df2_taps_host || !eng->ds2_h_prev_host || !eng->ds2_bnd34_host || !eng->ds2_bnd38_host) {
+            set_err(err_buf, err_cap, "DSpine2 host scratch alloc failed");
+            sc_ds2_vk_free(&eng->ds2);
+            return -6;
+        }
+        eng->df2_max_k = eng->cfg.dflash2_max_k ? eng->cfg.dflash2_max_k : eng->ds2.hdr.num_proposals;
+        if (eng->df2_max_k > eng->ds2.hdr.num_proposals) eng->df2_max_k = eng->ds2.hdr.num_proposals;
+        eng->df2_governor = false;
+        eng->ds2_loaded   = true;
+        fprintf(stderr, "[scoria] dspine2 loaded: dev=%.1f MiB (block=%u max_k=%u taps=%u vtrim=%u)\n",
+                (double)sc_ds2_vk_device_bytes(&eng->ds2) / 1048576.0,
+                eng->ds2.hdr.block_size, eng->df2_max_k, eng->ds2.hdr.n_taps,
+                eng->df2_vtrim_n);
     }
 
     /* 5c. Track 3b: optional Qwen4-Lookahead 4-stream HC router (.scq4la, zero mmap) BEFORE cache sizing */
@@ -6380,6 +6471,11 @@ void sc_engine_reset_state(sc_engine_t *eng) {
     eng->df2_taps_ready      = false;
     eng->df2_prep_valid      = false;
     if (eng->df2_loaded) sc_df2_vk_reset_kv(&eng->df2);
+    eng->ds2_synced_pos      = 0U;
+    eng->ds2_h_prev_ready    = false;
+    eng->ds2_last_h_m        = 0U;
+    eng->ds2_pf_n            = 0U;
+    memset(eng->ds2_bnd_valid, 0, sizeof(eng->ds2_bnd_valid));
     eng->ple_prev_tok[0]     = -1;
     eng->ple_prev_tok[1]     = -1;
     eng->ckpt_count          = 0U;
@@ -7468,6 +7564,13 @@ void sc_engine_destroy(sc_engine_t *eng) {
         sc_df2_vk_destroy(&eng->df2);
         eng->df2_loaded = false;
     }
+    if (eng->ds2_loaded) {
+        sc_ds2_vk_free(&eng->ds2);
+        eng->ds2_loaded = false;
+    }
+    free(eng->ds2_h_prev_host);
+    free(eng->ds2_bnd34_host);
+    free(eng->ds2_bnd38_host);
     free(eng->df2_taps_host);
     free(eng->df2_blk_emb_host);
     free(eng->df2_draft_hid_host);
@@ -8838,6 +8941,16 @@ static int run_gpu_layer(
                 }
                 break;
             }
+        }
+        if (eng->ds2_loaded && (il == 34U || il == 38U)) {
+            sc_vk_cmd_barrier_compute_to_transfer(cmd);
+            VkBufferCopy c_b = {
+                eng->off_cur,
+                (il == 34U) ? eng->off_ds2_bnd34 : eng->off_ds2_bnd38,
+                (uint64_t)M * D * 4ULL
+            };
+            vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_b);
+            sc_vk_cmd_barrier_transfer_to_compute(cmd);
         }
     }
 
@@ -10227,6 +10340,13 @@ static int forward_chunk_gpu(
             cmd_hc_mix(eng, cmd, h_src, eng->output_hc_norm, NULL, &eng->output_hc_down, &eng->output_hc_up,
                        eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, lm_M);
             sc_vk_cmd_barrier_compute(cmd);
+            if (eng->ds2_loaded && lm_M <= SC_SPEC_MAX_VERIFY_M) {
+                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                VkBufferCopy c_hp = { eng->off_cur, eng->off_ds2_h_prev, (uint64_t)lm_M * D * 4ULL };
+                vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_hp);
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                eng->ds2_last_h_m = lm_M;
+            }
             if (eng->lm_lora_loaded) {
                 cmd_lm_lora_compute_z(eng, cmd, eng->bda_cur, lm_M);
                 sc_vk_cmd_barrier_compute(cmd);
@@ -11334,7 +11454,70 @@ static int forward_prefill_chunk_gpu(
             cmd_hc_mix(eng, cmd, res_sub, L->hc_attn_norm, &L->hc_attn_down_inj, NULL, &L->hc_attn_up,
                        eng->bda_cur, eng->bda_cur_q8, eng->bda_inject, sm);
             sc_vk_cmd_barrier_compute(cmd);
-            if (eng->df2_pf_active && eng->df2_taps_enabled && sub < eng->df2_pf_cap) {
+            if (eng->ds2_loaded && eng->df2_taps_enabled) {
+                if (!eng->ds2_pf_active && P <= SC_SPEC_MAX_VERIFY_M) {
+                    if (sub < SC_SPEC_MAX_VERIFY_M) {
+                        uint32_t cpy_m = sm;
+                        if (sub + cpy_m > SC_SPEC_MAX_VERIFY_M) cpy_m = SC_SPEC_MAX_VERIFY_M - sub;
+                        for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
+                            if (eng->df2_tap_layers[ti] == il) {
+                                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                                VkBufferCopy c_tap = {
+                                    eng->off_cur,
+                                    eng->off_df2_taps + ((uint64_t)ti * SC_SPEC_MAX_VERIFY_M + sub) * D * 4ULL,
+                                    (uint64_t)cpy_m * D * 4ULL
+                                };
+                                vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_tap);
+                                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                                break;
+                            }
+                        }
+                        if (il == 34U || il == 38U) {
+                            sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                            VkBufferCopy c_b = {
+                                eng->off_cur,
+                                ((il == 34U) ? eng->off_ds2_bnd34 : eng->off_ds2_bnd38) + (uint64_t)sub * D * 4ULL,
+                                (uint64_t)cpy_m * D * 4ULL
+                            };
+                            vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_b);
+                            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                        }
+                    }
+                } else {
+                    if (sub + sm == P) {
+                        uint32_t last_r = P - 1U - sub;
+                        for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
+                            if (eng->df2_tap_layers[ti] == il) {
+                                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                                VkBufferCopy c_tap = {
+                                    eng->off_cur + (uint64_t)last_r * D * 4ULL,
+                                    eng->off_df2_taps + (uint64_t)ti * SC_SPEC_MAX_VERIFY_M * D * 4ULL,
+                                    (uint64_t)D * 4ULL
+                                };
+                                vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_tap);
+                                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                                break;
+                            }
+                        }
+                    }
+                    if (il == 34U || il == 38U) {
+                        uint32_t k_tail = (P < 3U) ? P : 3U;
+                        uint32_t t0 = P - k_tail;
+                        if (sub + sm > t0) {
+                            uint32_t g0 = (sub > t0) ? sub : t0;
+                            uint32_t cnt = (sub + sm) - g0;
+                            sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                            VkBufferCopy c_b = {
+                                eng->off_cur + (uint64_t)(g0 - sub) * D * 4ULL,
+                                ((il == 34U) ? eng->off_ds2_bnd34 : eng->off_ds2_bnd38) + (uint64_t)(g0 - t0) * D * 4ULL,
+                                (uint64_t)cnt * D * 4ULL
+                            };
+                            vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_b);
+                            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                        }
+                    }
+                }
+            } else if (eng->df2_pf_active && eng->df2_taps_enabled && sub < eng->df2_pf_cap) {
                 uint32_t cap_m = eng->df2_pf_cap - sub;
                 uint32_t cpy_m = (sm < cap_m) ? sm : cap_m;
                 for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
@@ -12776,6 +12959,23 @@ static int forward_prefill_chunk_gpu(
                        &eng->output_hc_down, &eng->output_hc_up, eng->bda_cur,
                        lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, lm_M);
             sc_vk_cmd_barrier_compute(cmd);
+            if (eng->ds2_loaded && lm_M >= 1U) {
+                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                if (!eng->ds2_pf_active && lm_M <= SC_SPEC_MAX_VERIFY_M) {
+                    VkBufferCopy c_hp = { eng->off_cur, eng->off_ds2_h_prev, (uint64_t)lm_M * D * 4ULL };
+                    vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_hp);
+                    eng->ds2_last_h_m = lm_M;
+                } else {
+                    VkBufferCopy c_hp = {
+                        eng->off_cur + (uint64_t)(lm_M - 1U) * D * 4ULL,
+                        eng->off_ds2_h_prev,
+                        (uint64_t)D * 4ULL
+                    };
+                    vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &c_hp);
+                    eng->ds2_last_h_m = 1U;
+                }
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            }
             if (eng->lm_lora_loaded) {
                 cmd_lm_lora_compute_z(eng, cmd, eng->bda_cur, lm_M);
                 sc_vk_cmd_barrier_compute(cmd);
@@ -12946,6 +13146,7 @@ int sc_engine_prefill(
     eng->in_mtp_draft = false;
 
     const bool df2_pf = eng->df2_loaded && eng->df2_taps_enabled;
+    const bool ds2_pf = eng->ds2_loaded && eng->df2_taps_enabled;
     const uint32_t df2_win = df2_pf ? eng->df2.hdr.sliding_window : 0U;
     const uint32_t df2_tail_start = (df2_pf && n_tokens > df2_win) ? (n_tokens - df2_win) : 0U;
     const uint32_t D = eng->hp.hidden_size;
@@ -12975,6 +13176,7 @@ int sc_engine_prefill(
                 }
             }
             eng->df2_pf_active = need_df2_cap;
+            eng->ds2_pf_active = ds2_pf;
             bool is_last = (done + chunk == n_tokens);
             rc = forward_prefill_chunk_gpu(eng, tokens + done, chunk,
                                            false, is_last && (out_last_logits != NULL),
@@ -12984,12 +13186,19 @@ int sc_engine_prefill(
                                            true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
                                            false, false, 0U, 0U);
             eng->df2_pf_active = false;
+            eng->ds2_pf_active = false;
             if (rc != 0) break;
             if (need_df2_cap) {
                 double td0 = now_ms(eng);
                 rc = df2_ingest_planar(eng, (const float *)eng->df2_pf_slab.mapped,
                                        eng->df2_pf_cap, chunk, pf_pos0);
                 eng->prof_df2_ms += now_ms(eng) - td0;
+                if (rc != 0) break;
+            }
+            if (ds2_pf) {
+                eng->ds2_pf_n = chunk;
+                rc = sc_engine_df2_commit(eng, pf_pos0, chunk);
+                eng->ds2_pf_n = 0U;
                 if (rc != 0) break;
             }
             done += chunk;
@@ -13004,7 +13213,7 @@ int sc_engine_prefill(
                                    true, (is_last && eng->has_mtp) ? 0U : UINT32_MAX,
                                    false, 0U, 0U, 0U);
             if (rc != 0) break;
-            if (df2_pf && done + chunk > df2_tail_start) {
+            if ((df2_pf && done + chunk > df2_tail_start) || ds2_pf) {
                 rc = sc_engine_df2_commit(eng, pf_pos0, chunk);
                 if (rc != 0) break;
             }
@@ -14556,11 +14765,58 @@ uint32_t sc_engine_df2_tap_stride_toks(const sc_engine_t *eng) {
 }
 
 bool sc_engine_has_dflash2(const sc_engine_t *eng) {
-    return eng ? eng->df2_loaded : false;
+    return eng ? (eng->df2_loaded || eng->ds2_loaded) : false;
 }
 
 int sc_engine_df2_commit(sc_engine_t *eng, uint32_t pre_pos, uint32_t n_verified) {
-    if (!eng || !eng->df2_loaded || !eng->df2_taps_enabled) return 0;
+    if (!eng || n_verified == 0U || !eng->df2_taps_enabled) return 0;
+    if (eng->ds2_loaded) {
+        if (pre_pos != eng->ds2_synced_pos) return 0;
+        flush_open_cmd(eng);
+        comp_wait(eng, eng->comp_val);
+        const uint32_t D = eng->hp.hidden_size;
+        const uint64_t row_b = (uint64_t)D * 4ULL;
+        const bool is_pf = (eng->ds2_pf_n > 0U);
+        const uint32_t aux_slot = is_pf ? 0U : (n_verified - 1U);
+        const uint32_t k_tail = (n_verified < 3U) ? n_verified : 3U;
+        const uint32_t b_src0 = is_pf ? 0U : (n_verified - k_tail);
+        const uint32_t h_slot = is_pf ? 0U
+                              : ((eng->ds2_last_h_m > 1U && n_verified <= eng->ds2_last_h_m)
+                                 ? (n_verified - 1U)
+                                 : ((eng->ds2_last_h_m > 0U) ? (eng->ds2_last_h_m - 1U) : 0U));
+        if (is_pf || n_verified <= SC_SPEC_MAX_VERIFY_M) {
+            for (uint32_t ti = 0U; ti < eng->df2_n_taps; ++ti) {
+                uint64_t src = eng->off_df2_taps + ((uint64_t)ti * SC_SPEC_MAX_VERIFY_M + aux_slot) * row_b;
+                if (!sc_vk_copy_buffer_sync(&eng->vk, eng->scratch_slab.buffer, src,
+                                            eng->ds2.io_slab.buffer, 0ULL, row_b)) return -2;
+                memcpy(eng->df2_taps_host + (size_t)ti * D, eng->ds2.io_ptr, (size_t)row_b);
+            }
+            if (eng->ds2_last_h_m > 0U) {
+                uint64_t hsrc = eng->off_ds2_h_prev + (uint64_t)h_slot * row_b;
+                if (!sc_vk_copy_buffer_sync(&eng->vk, eng->scratch_slab.buffer, hsrc,
+                                            eng->ds2.io_slab.buffer, 0ULL, row_b)) return -2;
+                memcpy(eng->ds2_h_prev_host, eng->ds2.io_ptr, (size_t)row_b);
+                eng->ds2_h_prev_ready = true;
+            }
+            for (uint32_t s = 0; s < 3U - k_tail; ++s) {
+                memcpy(eng->ds2_bnd34_host + (size_t)s * D, eng->ds2_bnd34_host + (size_t)(s + k_tail) * D, (size_t)row_b);
+                memcpy(eng->ds2_bnd38_host + (size_t)s * D, eng->ds2_bnd38_host + (size_t)(s + k_tail) * D, (size_t)row_b);
+                eng->ds2_bnd_valid[s] = eng->ds2_bnd_valid[s + k_tail];
+            }
+            if (!sc_vk_copy_buffer_sync(&eng->vk, eng->scratch_slab.buffer, eng->off_ds2_bnd34 + (uint64_t)b_src0 * row_b,
+                                        eng->ds2.io_slab.buffer, 0ULL, (uint64_t)k_tail * row_b)) return -2;
+            memcpy(eng->ds2_bnd34_host + (size_t)(3U - k_tail) * D, eng->ds2.io_ptr, (size_t)k_tail * (size_t)row_b);
+            if (!sc_vk_copy_buffer_sync(&eng->vk, eng->scratch_slab.buffer, eng->off_ds2_bnd38 + (uint64_t)b_src0 * row_b,
+                                        eng->ds2.io_slab.buffer, 0ULL, (uint64_t)k_tail * row_b)) return -2;
+            memcpy(eng->ds2_bnd38_host + (size_t)(3U - k_tail) * D, eng->ds2.io_ptr, (size_t)k_tail * (size_t)row_b);
+            for (uint32_t s = 3U - k_tail; s < 3U; ++s) eng->ds2_bnd_valid[s] = 1U;
+        }
+        eng->ds2_synced_pos = pre_pos + n_verified;
+        eng->df2_synced_pos = eng->ds2_synced_pos;
+        eng->ds2_last_h_m   = 0U;
+        return 0;
+    }
+    if (!eng->df2_loaded) return 0;
     if (n_verified == 0U) return 0;
     if (n_verified > SC_SPEC_MAX_VERIFY_M) return -1;
     if (pre_pos != eng->df2.kv_pos) return 0;
@@ -14634,6 +14890,7 @@ int sc_engine_df2_govern(
     if (!eng || !out_k_cap || !out_use_fallback) return -1;
     *out_use_fallback = false;
     *out_k_cap = req_k;
+    if (eng->ds2_loaded) return 0;
     if (!eng->df2_loaded || !eng->df2_governor) return 0;
 
     if (eng->has_mtp) {
@@ -14679,7 +14936,7 @@ int sc_engine_df2_govern(
 }
 
 void sc_engine_df2_record_outcome(sc_engine_t *eng, uint32_t k_drafted, uint32_t accepted) {
-    if (!eng || !eng->df2_loaded || k_drafted == 0U) return;
+    if (!eng || (!eng->df2_loaded && !eng->ds2_loaded) || k_drafted == 0U) return;
     float al = 1.0f + (float)accepted;
     eng->df2_al_ema = 0.85f * eng->df2_al_ema + 0.15f * al;
     for (uint32_t j = 0U; j < k_drafted && j < 8U; ++j) {
@@ -14803,6 +15060,68 @@ int sc_engine_df2_draft_block_sp(
     (void)h_select_idx;
     if (!eng || !out_draft_ids || !out_draft_confs || !out_k_drafted) return -1;
     *out_k_drafted = 0U;
+    if (eng->ds2_loaded) {
+        if (max_draft_k == 0U) return -2;
+        if (eng->ds2_synced_pos != eng->pos || !eng->ds2_h_prev_ready) return -3;
+        if (eng->pos > eng->hp.idx_top_k) return -3; /* dense QSA target KV window check */
+        uint32_t k_max = max_draft_k;
+        if (k_max > eng->df2_max_k) k_max = eng->df2_max_k;
+        if (k_max == 0U) return -2;
+
+        double t0 = now_ms(eng);
+        flush_open_cmd(eng);
+        comp_wait(eng, eng->comp_val);
+
+        sc_ds2_target_view_t tv;
+        memset(&tv, 0, sizeof(tv));
+        for (uint32_t i = 0; i < SC_DS2_N_LAYERS; ++i) {
+            const sc_gpu_qsa_t *qc = &eng->qsa[eng->qsa_slot[eng->ds2.hdr.qsa_target_layers[i]]];
+            tv.qsa_k_tbl_bda[i] = qc->k_tbl_bda;
+            tv.qsa_v_tbl_bda[i] = qc->v_tbl_bda;
+        }
+        tv.qsa_n_heads_kv = eng->hp.n_heads_kv;
+        tv.qsa_kv_mode    = eng->cfg.kv_f16 ? 0U : 1U;
+        tv.gdn_ssm_bda[0] = eng->recr[eng->recr_slot[34]].ssm_bda;
+        tv.gdn_ssm_bda[1] = eng->recr[eng->recr_slot[38]].ssm_bda;
+        tv.anc_pos        = eng->pos;
+        tv.valid_prev     = 1U;
+        tv.h_prev         = eng->ds2_h_prev_host;
+        tv.aux_prev       = eng->df2_taps_host;
+        tv.gdn_bnd34      = eng->ds2_bnd34_host;
+        tv.gdn_bnd38      = eng->ds2_bnd38_host;
+        tv.gdn_bnd_valid  = eng->ds2_bnd_valid;
+        tv.lm_w_bda       = eng->output_weight.bda;
+        tv.lm_w_type      = eng->output_weight.type;
+        tv.lm_w_flags     = (eng->output_weight.is_q4k_soa ? 1U : 0U) | (eng->output_weight.is_q8_soa ? 2U : 0U);
+        tv.lm_vocab       = eng->hp.vocab_size;
+        if (eng->df2_vtrim_mat.bda != 0ULL && eng->df2_vtrim_ids != NULL && eng->df2_vtrim_n >= 256U) {
+            tv.vtrim_w_bda   = eng->df2_vtrim_mat.bda;
+            tv.vtrim_w_type  = eng->df2_vtrim_mat.type;
+            tv.vtrim_w_flags = eng->df2_vtrim_mat.is_q4k_soa ? 1U : 0U;
+            tv.vtrim_n       = eng->df2_vtrim_n;
+            tv.vtrim_ids     = eng->df2_vtrim_ids;
+        }
+        tv.fetch_emb  = ds2_fetch_emb_cb;
+        tv.fetch_user = eng;
+
+        char err[192] = {0};
+        int rc = sc_ds2_vk_draft_block(&eng->ds2, &tv, anchor_tok, k_max,
+                                       out_draft_ids, out_draft_confs, NULL, err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "[scoria] sc_ds2_vk_draft_block failed: %s\n", err);
+            return rc;
+        }
+        if (out_q_n) {
+            for (uint32_t j = 0; j < k_max; ++j) out_q_n[j] = 0U;
+        }
+        (void)sp; (void)pen_bits; (void)rng_state; (void)out_q_ids; (void)out_q_probs;
+        *out_k_drafted = k_max;
+        double elapsed = now_ms(eng) - t0;
+        eng->prof_df2_blk_ms += elapsed;
+        eng->prof_df2_ms     += elapsed;
+        eng->decode_ms       += elapsed;
+        return 0;
+    }
     if (!eng->df2_loaded || max_draft_k == 0U) return -2;
     if (eng->df2.kv_pos != eng->pos) return -3;
 

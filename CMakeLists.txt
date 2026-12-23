@@ -215,6 +215,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             src/reap_calib.c
             src/dflash2_loader.c
             src/dflash2_vk.c
+            src/dspine2_loader.c
+            src/dspine2_vk.c
             src/vk_engine.c
         )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/requant_backbone.c")
@@ -259,6 +261,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             src/reap_calib.c
             src/dflash2_loader.c
             src/dflash2_vk.c
+            src/dspine2_loader.c
+            src/dspine2_vk.c
             src/mtp_spec.c
             src/http_server.c
             src/vk_engine.c
@@ -517,5 +521,32 @@ if(DEFINED SCORIA_VK_LIB
     endif()
     if(TARGET scoria_shaders)
         add_dependencies(test_q4la_gpu scoria_shaders)
+    endif()
+endif()
+
+# Track 4: DSpine2-b8 Vulkan forward engine parity test
+if(DEFINED SCORIA_VK_LIB
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dspine2_vk.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dspine2_gpu.c")
+    add_executable(test_dspine2_gpu
+        src/gguf_index.c
+        src/quant_cpu.c
+        src/dspine2_loader.c
+        src/vk_core.c
+        src/dspine2_vk.c
+        tests/test_dspine2_gpu.c
+    )
+    target_include_directories(test_dspine2_gpu PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${SCORIA_VK_INCLUDE}"
+    )
+    target_link_libraries(test_dspine2_gpu PRIVATE "${SCORIA_VK_LIB}")
+    if(WIN32)
+        target_link_libraries(test_dspine2_gpu PRIVATE kernel32)
+    else()
+        target_link_libraries(test_dspine2_gpu PRIVATE m)
+    endif()
+    if(TARGET scoria_shaders)
+        add_dependencies(test_dspine2_gpu scoria_shaders)
     endif()
 endif()
