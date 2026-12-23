@@ -191,8 +191,10 @@ def rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float = RMS_EPS) -> torch.Te
 
 def apply_neox_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """x: [..., n_heads, 128]; cos/sin: [..., 1, 64]"""
+    c = cos.to(x.dtype)
+    s = sin.to(x.dtype)
     x1, x2 = x[..., :64], x[..., 64:]
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
 
 
 class DF2Conv(nn.Module):
@@ -319,10 +321,10 @@ class DFlash2Trainable(nn.Module):
 
             k_all = torch.cat([kc, kb], dim=1).repeat_interleave(N_Q // N_KV, dim=2)  # [B, C+8, 16, 128]
             v_all = torch.cat([vc, vb], dim=1).repeat_interleave(N_Q // N_KV, dim=2)
-            qt = q.transpose(1, 2)       # [B, 16, 8, 128]
-            kt = k_all.transpose(1, 2)   # [B, 16, C+8, 128]
-            vt = v_all.transpose(1, 2)
-            att = F.scaled_dot_product_attention(qt, kt, vt, attn_mask=attn_bias)
+            qt = q.transpose(1, 2)
+            kt = k_all.transpose(1, 2).to(qt.dtype)
+            vt = v_all.transpose(1, 2).to(qt.dtype)
+            att = F.scaled_dot_product_attention(qt, kt, vt, attn_mask=attn_bias.to(qt.dtype))
             att = att.transpose(1, 2).contiguous().view(B, BLOCK_SIZE, HIDDEN)
 
             sub = ly.o_proj(att)
