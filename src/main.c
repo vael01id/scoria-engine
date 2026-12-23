@@ -2652,6 +2652,7 @@ static void print_usage(void) {
         "  --backbone-hybrid-q4     On-the-fly Q4_K/Q5_K backbone requant (+500 GPU expert slots)\n"
         "  --ssm-q5k-fallback       Keep DeltaNet attn_qkv_gate/ssm_out in Q5_K under hybrid-q4\n"
         "  --lm-q4k                 P5-3 opt-in Q4_K SOA LM head (-18.2%% output.weight size)\n"
+        "  --lm-lora <path.sclm>    Opt-in target lm_head LoRA (default OFF/lossless)\n"
         "  --hc-q4k                 Opt-in Q4_K SOA hc_*_up weights (-80 MiB backbone/tok)\n"
         "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
         "  --dflash2 <path.scdf2>   DF-3 DFlash2 block-diffusion speculative drafter\n"
@@ -3357,6 +3358,8 @@ int main(int argc, char **argv) {
             ecfg.ssm_q5k_fallback = true;
         } else if (strcmp(argv[i], "--lm-q4k") == 0) {
             ecfg.lm_q4k = true;
+        } else if (strcmp(argv[i], "--lm-lora") == 0 && i + 1 < argc) {
+            ecfg.lm_lora_path = argv[++i];
         } else if (strcmp(argv[i], "--hc-q4k") == 0) {
             ecfg.hc_q4k = true;
         } else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) {

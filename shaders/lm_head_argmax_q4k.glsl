@@ -10,7 +10,15 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 2) const uint MAX_M   = 4u;
 layout(constant_id = 3) const uint SOA_Q4K = 0u;
-layout(constant_id = 4) const uint LM_TYPE = 0u; /* 0u = Q4_K, 1u = Q5_K */
+layout(constant_id = 4) const uint LM_TYPE  = 0u; /* 0u = Q4_K, 1u = Q5_K */
+layout(constant_id = 5) const uint USE_LORA = 0u;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer LmLoraDescBuf {
+    uint64_t b_bda;
+    uint64_t z_bda;
+    uint     r;
+    uint     pad;
+};
 
 int sc_dot_u4_q8(uvec4 r0, uvec4 r1, BlockQ8_1 x) {
     return dotPacked4x8EXT(int(r0.x), int(x.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x.qs[1]))
@@ -35,6 +43,7 @@ layout(push_constant) uniform Push {
     int      d1;
     int      d2;
     int      d3;
+    uint64_t lora_desc_bda;
 } pc;
 
 shared float s_v[4][16][3];
@@ -64,6 +73,16 @@ void main() {
     ScTop3 b1 = sc_top3_init();
     ScTop3 b2 = sc_top3_init();
     ScTop3 b3 = sc_top3_init();
+
+    uint     lora_r = 0u;
+    uint64_t lora_b = 0ul;
+    uint64_t lora_z = 0ul;
+    if (USE_LORA != 0u && pc.lora_desc_bda != 0ul) {
+        LmLoraDescBuf ld = LmLoraDescBuf(pc.lora_desc_bda);
+        lora_b = ld.b_bda;
+        lora_z = ld.z_bda;
+        lora_r = ld.r;
+    }
 
     for (uint idx = wg_start + sg_id; idx < wg_end; idx += num_sg) {
         uint row    = (idx < pc.r0_len) ? idx : (pc.r1_start + (idx - pc.r0_len));
@@ -142,6 +161,19 @@ void main() {
                 BlockQ8_1 xh3 = X.b[3u * n_sb + sb1];
                 acc3 += (ds0 * float(xl3.d) * float(sc_dot_u4_q8(lo0, lo1, xl3)) - ms0 * float(xl3.s))
                       + (ds1 * float(xh3.d) * float(sc_dot_u4_q8(hi0, hi1, xh3)) - ms1 * float(xh3.s));
+            }
+        }
+
+        if (USE_LORA != 0u && lora_r != 0u) {
+            F16Buf LB = F16Buf(lora_b);
+            F32Buf LZ = F32Buf(lora_z);
+            uint b_row = row * lora_r;
+            for (uint r = lane; r < lora_r; r += sg_sz) {
+                float bv = float(LB.d[b_row + r]);
+                acc0 += bv * LZ.d[r];
+                if (MAX_M > 1u && pc.M > 1u) acc1 += bv * LZ.d[lora_r + r];
+                if (MAX_M > 2u && pc.M > 2u) acc2 += bv * LZ.d[2u * lora_r + r];
+                if (MAX_M > 3u && pc.M > 3u) acc3 += bv * LZ.d[3u * lora_r + r];
             }
         }
 

@@ -373,7 +373,32 @@ typedef struct {
     int32_t  d1;
     int32_t  d2;
     int32_t  d3;
+    uint64_t lora_desc_bda;
 } pc_lm_argmax_t;
+
+typedef struct {
+    uint64_t a_bda;
+    uint64_t b_bda;
+    uint64_t x_bda;
+    uint64_t z_bda;
+    uint64_t y_bda;
+    uint32_t N;
+    uint32_t K;
+    uint32_t R;
+    uint32_t M;
+    uint32_t mode;
+    float    scale;
+} pc_lm_lora_t;
+
+typedef struct {
+    uint64_t b_bda;
+    uint64_t z_bda;
+    uint32_t r;
+    uint32_t pad;
+} sc_lm_lora_desc_t;
+
+#define SC_LM_LORA_MAGIC 0x4D4C4353U
+#define SC_LM_LORA_MAX_M 64U
 
 typedef struct {
     uint64_t src_bda[3];
@@ -470,6 +495,7 @@ typedef struct {
     int32_t  d1;
     int32_t  d2;
     int32_t  d3;
+    uint64_t lora_desc_bda;
 } pc_lm_topk_t;
 
 typedef struct {
@@ -506,8 +532,10 @@ _Static_assert(sizeof(sc_pf_gemm_desc_t)     == 144, "sc_pf_gemm_desc_t");
 _Static_assert(sizeof(pc_moe_gemm_pf_t)      == 24,  "pc_moe_gemm_pf_t");
 _Static_assert(sizeof(pc_requant_q4k_t)      == 64,  "pc_requant_q4k_t");
 _Static_assert(sizeof(pc_argmax_t)           == 72,  "pc_argmax_t");
-_Static_assert(sizeof(pc_lm_argmax_t)        == 80,  "pc_lm_argmax_t");
-_Static_assert(sizeof(pc_lm_topk_t)          == 120, "pc_lm_topk_t");
+_Static_assert(sizeof(pc_lm_argmax_t)        == 88,  "pc_lm_argmax_t");
+_Static_assert(sizeof(pc_lm_topk_t)          == 128, "pc_lm_topk_t");
+_Static_assert(sizeof(pc_lm_lora_t)          == 64,  "pc_lm_lora_t");
+_Static_assert(sizeof(sc_lm_lora_desc_t)     == 24,  "sc_lm_lora_desc_t");
 _Static_assert(sizeof(pc_topk_reduce_t)      == 104, "pc_topk_reduce_t");
 _Static_assert(sizeof(sc_gpu_topk_row_t)     == 272, "sc_gpu_topk_row_t");
 _Static_assert(sizeof(pc_hc_up_mix_t)       == 64, "pc_hc_up_mix_t");
@@ -779,6 +807,13 @@ struct sc_engine {
     sc_vk_pipeline_t   p_lm_topk_q4k[3], p_lm_topk_q4k_w64[3];
     sc_vk_pipeline_t   p_lm_topk_q4k_soa[3], p_lm_topk_q4k_soa_w64[3];
     sc_vk_pipeline_t   p_lm_topk_q5k[3], p_lm_topk_q5k_w64[3];
+    sc_vk_pipeline_t   p_lm_lora_add;
+    sc_vk_pipeline_t   p_lm_argmax_q4k_lora[3], p_lm_argmax_q4k_w64_lora[3];
+    sc_vk_pipeline_t   p_lm_argmax_q4k_soa_lora[3], p_lm_argmax_q4k_soa_w64_lora[3];
+    sc_vk_pipeline_t   p_lm_argmax_q5k_lora[3], p_lm_argmax_q5k_w64_lora[3];
+    sc_vk_pipeline_t   p_lm_topk_q4k_lora[3], p_lm_topk_q4k_w64_lora[3];
+    sc_vk_pipeline_t   p_lm_topk_q4k_soa_lora[3], p_lm_topk_q4k_soa_w64_lora[3];
+    sc_vk_pipeline_t   p_lm_topk_q5k_lora[3], p_lm_topk_q5k_w64_lora[3];
     sc_vk_pipeline_t   p_topk_reduce;
     sc_vk_pipeline_t   p_requant_q4k;
 
@@ -963,6 +998,17 @@ struct sc_engine {
     sc_gpu_mat_t       df2_vtrim_mat;
     uint32_t          *df2_vtrim_ids;
     uint32_t           df2_vtrim_n;
+    /* Track 1 opt-in target lm_head LoRA (.sclm, zero alloc when NULL) */
+    sc_vk_slab_t       lm_lora_slab;
+    VkDeviceAddress    lm_lora_a_bda;
+    VkDeviceAddress    lm_lora_b_bda;
+    VkDeviceAddress    lm_lora_z_bda;
+    VkDeviceAddress    lm_lora_desc_bda;
+    uint32_t           lm_lora_vocab;
+    uint32_t           lm_lora_hidden;
+    uint32_t           lm_lora_rank;
+    float              lm_lora_scale;
+    bool               lm_lora_loaded;
     bool               df2_governor;
     bool               df2_turbo;
     float              df2_al_ema;
@@ -2350,6 +2396,52 @@ static inline bool lm_head_supports_fused_argmax(uint32_t type) {
     return type == SC_TYPE_Q4_K || type == SC_TYPE_Q5_K;
 }
 
+static void cmd_lm_lora_compute_z(
+    const sc_engine_t *eng,
+    VkCommandBuffer    cmd,
+    VkDeviceAddress    x_f32,
+    uint32_t           M
+) {
+    if (!eng->lm_lora_loaded || M == 0U) return;
+    pc_lm_lora_t pc = {
+        .a_bda = eng->lm_lora_a_bda,
+        .b_bda = eng->lm_lora_b_bda,
+        .x_bda = x_f32,
+        .z_bda = eng->lm_lora_z_bda,
+        .y_bda = 0ULL,
+        .N     = eng->lm_lora_vocab,
+        .K     = eng->lm_lora_hidden,
+        .R     = eng->lm_lora_rank,
+        .M     = M,
+        .mode  = 0U,
+        .scale = eng->lm_lora_scale
+    };
+    sc_vk_cmd_dispatch(cmd, &eng->p_lm_lora_add, &pc, eng->lm_lora_rank, M, 1U);
+}
+
+static void cmd_lm_lora_add_y(
+    const sc_engine_t *eng,
+    VkCommandBuffer    cmd,
+    VkDeviceAddress    y_f32,
+    uint32_t           M
+) {
+    if (!eng->lm_lora_loaded || M == 0U) return;
+    pc_lm_lora_t pc = {
+        .a_bda = eng->lm_lora_a_bda,
+        .b_bda = eng->lm_lora_b_bda,
+        .x_bda = 0ULL,
+        .z_bda = eng->lm_lora_z_bda,
+        .y_bda = y_f32,
+        .N     = eng->lm_lora_vocab,
+        .K     = eng->lm_lora_hidden,
+        .R     = eng->lm_lora_rank,
+        .M     = M,
+        .mode  = 1U,
+        .scale = eng->lm_lora_scale
+    };
+    sc_vk_cmd_dispatch(cmd, &eng->p_lm_lora_add, &pc, (eng->lm_lora_vocab + 255U) >> 8U, M, 1U);
+}
+
 static void cmd_lm_head_argmax_q4k_ex(
     const sc_engine_t  *eng,
     VkCommandBuffer     cmd,
@@ -2360,31 +2452,40 @@ static void cmd_lm_head_argmax_q4k_ex(
     uint32_t            r1_start,
     uint32_t            r1_len,
     const int32_t       draft_ids[4],
-    bool                write_regret
+    bool                write_regret,
+    bool                use_lora
 ) {
     const uint32_t ms = m_spec_idx(M);
     const bool w64 = (mat->ne0 >= 4096U) && (eng->vk.max_subgroup_size >= 64U);
-    const sc_vk_pipeline_t *p = (mat->type == SC_TYPE_Q5_K)
-        ? (w64 ? &eng->p_lm_argmax_q5k_w64[ms]     : &eng->p_lm_argmax_q5k[ms])
-        : (mat->is_q4k_soa
-            ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64[ms] : &eng->p_lm_argmax_q4k_soa[ms])
-            : (w64 ? &eng->p_lm_argmax_q4k_w64[ms]     : &eng->p_lm_argmax_q4k[ms]));
+    const bool lr  = use_lora && eng->lm_lora_loaded;
+    const sc_vk_pipeline_t *p = lr
+        ? ((mat->type == SC_TYPE_Q5_K)
+            ? (w64 ? &eng->p_lm_argmax_q5k_w64_lora[ms]     : &eng->p_lm_argmax_q5k_lora[ms])
+            : (mat->is_q4k_soa
+                ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64_lora[ms] : &eng->p_lm_argmax_q4k_soa_lora[ms])
+                : (w64 ? &eng->p_lm_argmax_q4k_w64_lora[ms]     : &eng->p_lm_argmax_q4k_lora[ms])))
+        : ((mat->type == SC_TYPE_Q5_K)
+            ? (w64 ? &eng->p_lm_argmax_q5k_w64[ms]     : &eng->p_lm_argmax_q5k[ms])
+            : (mat->is_q4k_soa
+                ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64[ms] : &eng->p_lm_argmax_q4k_soa[ms])
+                : (w64 ? &eng->p_lm_argmax_q4k_w64[ms]     : &eng->p_lm_argmax_q4k[ms])));
     pc_lm_argmax_t plm = {
-        .w_bda    = mat->bda,
-        .x_bda    = x_q8,
-        .pval_bda = eng->bda_argmax_val,
-        .pidx_bda = eng->bda_argmax_idx,
-        .dval_bda = write_regret ? (eng->rb_argmax_vals_bda + (uint64_t)SC_SPEC_MAX_VERIFY_M * sizeof(float)) : 0ULL,
-        .N        = mat->ne1,
-        .K        = mat->ne0,
-        .M        = M,
-        .r0_len   = r0_len,
-        .r1_start = r1_start,
-        .r1_len   = r1_len,
-        .d0       = (write_regret && draft_ids) ? draft_ids[0] : -1,
-        .d1       = (write_regret && draft_ids) ? draft_ids[1] : -1,
-        .d2       = (write_regret && draft_ids) ? draft_ids[2] : -1,
-        .d3       = (write_regret && draft_ids) ? draft_ids[3] : -1
+        .w_bda         = mat->bda,
+        .x_bda         = x_q8,
+        .pval_bda      = eng->bda_argmax_val,
+        .pidx_bda      = eng->bda_argmax_idx,
+        .dval_bda      = write_regret ? (eng->rb_argmax_vals_bda + (uint64_t)SC_SPEC_MAX_VERIFY_M * sizeof(float)) : 0ULL,
+        .N             = mat->ne1,
+        .K             = mat->ne0,
+        .M             = M,
+        .r0_len        = r0_len,
+        .r1_start      = r1_start,
+        .r1_len        = r1_len,
+        .d0            = (write_regret && draft_ids) ? draft_ids[0] : -1,
+        .d1            = (write_regret && draft_ids) ? draft_ids[1] : -1,
+        .d2            = (write_regret && draft_ids) ? draft_ids[2] : -1,
+        .d3            = (write_regret && draft_ids) ? draft_ids[3] : -1,
+        .lora_desc_bda = lr ? eng->lm_lora_desc_bda : 0ULL
     };
     sc_vk_cmd_dispatch(cmd, p, &plm, 256U, 1U, 1U);
     cmd_argmax_stage2_ex(eng, cmd, M, mat->ne1, 0ULL, write_regret);
@@ -2398,31 +2499,40 @@ static void cmd_lm_head_argmax_q4k_margin(
     uint32_t            M,
     uint32_t            r0_len,
     uint32_t            r1_start,
-    uint32_t            r1_len
+    uint32_t            r1_len,
+    bool                use_lora
 ) {
     const uint32_t ms = m_spec_idx(M);
     const bool w64 = (mat->ne0 >= 4096U) && (eng->vk.max_subgroup_size >= 64U);
-    const sc_vk_pipeline_t *p = (mat->type == SC_TYPE_Q5_K)
-        ? (w64 ? &eng->p_lm_argmax_q5k_w64[ms]     : &eng->p_lm_argmax_q5k[ms])
-        : (mat->is_q4k_soa
-            ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64[ms] : &eng->p_lm_argmax_q4k_soa[ms])
-            : (w64 ? &eng->p_lm_argmax_q4k_w64[ms]     : &eng->p_lm_argmax_q4k[ms]));
+    const bool lr  = use_lora && eng->lm_lora_loaded;
+    const sc_vk_pipeline_t *p = lr
+        ? ((mat->type == SC_TYPE_Q5_K)
+            ? (w64 ? &eng->p_lm_argmax_q5k_w64_lora[ms]     : &eng->p_lm_argmax_q5k_lora[ms])
+            : (mat->is_q4k_soa
+                ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64_lora[ms] : &eng->p_lm_argmax_q4k_soa_lora[ms])
+                : (w64 ? &eng->p_lm_argmax_q4k_w64_lora[ms]     : &eng->p_lm_argmax_q4k_lora[ms])))
+        : ((mat->type == SC_TYPE_Q5_K)
+            ? (w64 ? &eng->p_lm_argmax_q5k_w64[ms]     : &eng->p_lm_argmax_q5k[ms])
+            : (mat->is_q4k_soa
+                ? (w64 ? &eng->p_lm_argmax_q4k_soa_w64[ms] : &eng->p_lm_argmax_q4k_soa[ms])
+                : (w64 ? &eng->p_lm_argmax_q4k_w64[ms]     : &eng->p_lm_argmax_q4k[ms])));
     pc_lm_argmax_t plm = {
-        .w_bda    = mat->bda,
-        .x_bda    = x_q8,
-        .pval_bda = eng->bda_argmax_val,
-        .pidx_bda = eng->bda_argmax_idx,
-        .dval_bda = 0ULL,
-        .N        = mat->ne1,
-        .K        = mat->ne0,
-        .M        = M,
-        .r0_len   = r0_len,
-        .r1_start = r1_start,
-        .r1_len   = r1_len,
-        .d0       = -1,
-        .d1       = -1,
-        .d2       = -1,
-        .d3       = -1
+        .w_bda         = mat->bda,
+        .x_bda         = x_q8,
+        .pval_bda      = eng->bda_argmax_val,
+        .pidx_bda      = eng->bda_argmax_idx,
+        .dval_bda      = 0ULL,
+        .N             = mat->ne1,
+        .K             = mat->ne0,
+        .M             = M,
+        .r0_len        = r0_len,
+        .r1_start      = r1_start,
+        .r1_len        = r1_len,
+        .d0            = -1,
+        .d1            = -1,
+        .d2            = -1,
+        .d3            = -1,
+        .lora_desc_bda = lr ? eng->lm_lora_desc_bda : 0ULL
     };
     sc_vk_cmd_dispatch(cmd, p, &plm, 256U, 1U, 1U);
     cmd_argmax_stage2_vals(eng, cmd, M, mat->ne1, 0ULL, false, true);
@@ -2438,7 +2548,7 @@ static void cmd_lm_head_argmax_q4k(
     uint32_t            r1_start,
     uint32_t            r1_len
 ) {
-    cmd_lm_head_argmax_q4k_ex(eng, cmd, mat, x_q8, M, r0_len, r1_start, r1_len, NULL, false);
+    cmd_lm_head_argmax_q4k_ex(eng, cmd, mat, x_q8, M, r0_len, r1_start, r1_len, NULL, false, false);
 }
 
 static bool prep_asd_regret_inputs(
@@ -2562,15 +2672,23 @@ static void cmd_lm_head_topk_q4k(
     uint64_t                       pen_bits_bda,
     const int32_t                  pe[3],
     const int32_t                  d_ids[4],
-    bool                           has_draft
+    bool                           has_draft,
+    bool                           use_lora
 ) {
     const uint32_t ms = m_spec_idx(M);
     const bool w64 = (mat->ne0 >= 4096U) && (eng->vk.max_subgroup_size >= 64U);
-    const sc_vk_pipeline_t *p = (mat->type == SC_TYPE_Q5_K)
-        ? (w64 ? &eng->p_lm_topk_q5k_w64[ms]     : &eng->p_lm_topk_q5k[ms])
-        : (mat->is_q4k_soa
-            ? (w64 ? &eng->p_lm_topk_q4k_soa_w64[ms] : &eng->p_lm_topk_q4k_soa[ms])
-            : (w64 ? &eng->p_lm_topk_q4k_w64[ms]     : &eng->p_lm_topk_q4k[ms]));
+    const bool lr  = use_lora && eng->lm_lora_loaded;
+    const sc_vk_pipeline_t *p = lr
+        ? ((mat->type == SC_TYPE_Q5_K)
+            ? (w64 ? &eng->p_lm_topk_q5k_w64_lora[ms]     : &eng->p_lm_topk_q5k_lora[ms])
+            : (mat->is_q4k_soa
+                ? (w64 ? &eng->p_lm_topk_q4k_soa_w64_lora[ms] : &eng->p_lm_topk_q4k_soa_lora[ms])
+                : (w64 ? &eng->p_lm_topk_q4k_w64_lora[ms]     : &eng->p_lm_topk_q4k_lora[ms])))
+        : ((mat->type == SC_TYPE_Q5_K)
+            ? (w64 ? &eng->p_lm_topk_q5k_w64[ms]     : &eng->p_lm_topk_q5k[ms])
+            : (mat->is_q4k_soa
+                ? (w64 ? &eng->p_lm_topk_q4k_soa_w64[ms] : &eng->p_lm_topk_q4k_soa[ms])
+                : (w64 ? &eng->p_lm_topk_q4k_w64[ms]     : &eng->p_lm_topk_q4k[ms])));
     pc_lm_topk_t plm = {
         .w_bda            = mat->bda,
         .x_bda            = x_q8,
@@ -2594,7 +2712,8 @@ static void cmd_lm_head_topk_q4k(
         .d0               = has_draft ? d_ids[0] : -1,
         .d1               = has_draft ? d_ids[1] : -1,
         .d2               = has_draft ? d_ids[2] : -1,
-        .d3               = has_draft ? d_ids[3] : -1
+        .d3               = has_draft ? d_ids[3] : -1,
+        .lora_desc_bda    = lr ? eng->lm_lora_desc_bda : 0ULL
     };
     sc_vk_cmd_dispatch(cmd, p, &plm, 256U, 1U, 1U);
     cmd_topk_stage2(eng, cmd, M, mat->ne1, (sp->top_k > 0) ? (uint32_t)sp->top_k : SC_GPU_TOPK_MAX, has_draft);
@@ -4207,6 +4326,103 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
 #undef FIND_MAT
 #undef FIND_BDA
     free(locs);
+
+    if (eng->cfg.lm_lora_path && eng->cfg.lm_lora_path[0] != '\0') {
+        const char *lp = eng->cfg.lm_lora_path;
+        HANDLE hf = CreateFileA(lp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) {
+            set_err(err_buf, err_cap, "lm-lora open failed: %s", lp);
+            return -19;
+        }
+        uint32_t hdr[8] = {0};
+        DWORD got = 0;
+        if (!ReadFile(hf, hdr, sizeof(hdr), &got, NULL) || got != sizeof(hdr) ||
+            hdr[0] != SC_LM_LORA_MAGIC || hdr[1] != 1U) {
+            CloseHandle(hf);
+            set_err(err_buf, err_cap, "lm-lora invalid header: %s", lp);
+            return -19;
+        }
+        const uint32_t l_vocab  = hdr[2];
+        const uint32_t l_hidden = hdr[3];
+        const uint32_t l_rank   = hdr[4];
+        float l_scale = 0.0f;
+        memcpy(&l_scale, &hdr[5], sizeof(float));
+        if (l_vocab != eng->hp.vocab_size || l_hidden != eng->hp.hidden_size ||
+            l_rank == 0U || l_rank > 256U || !isfinite(l_scale)) {
+            CloseHandle(hf);
+            set_err(err_buf, err_cap, "lm-lora shape mismatch (v=%u h=%u r=%u s=%.3f vs model v=%u h=%u)",
+                    l_vocab, l_hidden, l_rank, (double)l_scale, eng->hp.vocab_size, eng->hp.hidden_size);
+            return -19;
+        }
+        const uint64_t a_bytes = (uint64_t)l_rank * l_hidden * 2ULL;
+        const uint64_t a_pad   = (16ULL - (a_bytes & 15ULL)) & 15ULL;
+        const uint64_t b_bytes = (uint64_t)l_vocab * l_rank * 2ULL;
+        const uint64_t z_bytes = (uint64_t)SC_LM_LORA_MAX_M * l_rank * 4ULL;
+        const uint64_t b_off   = (a_bytes + 15ULL) & ~15ULL;
+        const uint64_t z_off   = (b_off + b_bytes + 15ULL) & ~15ULL;
+        const uint64_t d_off   = (z_off + z_bytes + 15ULL) & ~15ULL;
+        const uint64_t tot_sz  = (d_off + 32ULL + 4095ULL) & ~4095ULL;
+        if (!sc_vk_slab_alloc(&eng->vk, tot_sz, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->lm_lora_slab)) {
+            CloseHandle(hf);
+            set_err(err_buf, err_cap, "lm-lora DEVICE_LOCAL alloc (%llu B) failed", (unsigned long long)tot_sz);
+            return -19;
+        }
+        const uint64_t file_payload = a_bytes + a_pad + b_bytes;
+        const uint64_t chunk_cap = (eng->staging_slab.size < (16ULL << 20)) ? eng->staging_slab.size : (16ULL << 20);
+        uint64_t f_done = 0ULL;
+        bool ok_io = true;
+        while (f_done < file_payload) {
+            uint64_t want = file_payload - f_done;
+            if (want > chunk_cap) want = chunk_cap;
+            uint64_t off_in_chunk = 0ULL;
+            while (off_in_chunk < want) {
+                DWORD nread = 0;
+                DWORD req = (DWORD)(want - off_in_chunk);
+                if (!ReadFile(hf, (uint8_t *)eng->staging_slab.mapped + off_in_chunk, req, &nread, NULL) || nread == 0) {
+                    ok_io = false;
+                    break;
+                }
+                off_in_chunk += nread;
+            }
+            if (!ok_io || !sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                                  eng->lm_lora_slab.buffer, f_done, want)) {
+                ok_io = false;
+                break;
+            }
+            f_done += want;
+        }
+        CloseHandle(hf);
+        if (!ok_io) {
+            sc_vk_slab_free(&eng->vk, &eng->lm_lora_slab);
+            set_err(err_buf, err_cap, "lm-lora read/upload failed: %s", lp);
+            return -19;
+        }
+        eng->lm_lora_a_bda    = eng->lm_lora_slab.bda;
+        eng->lm_lora_b_bda    = eng->lm_lora_slab.bda + b_off;
+        eng->lm_lora_z_bda    = eng->lm_lora_slab.bda + z_off;
+        eng->lm_lora_desc_bda = eng->lm_lora_slab.bda + d_off;
+        eng->lm_lora_vocab    = l_vocab;
+        eng->lm_lora_hidden   = l_hidden;
+        eng->lm_lora_rank     = l_rank;
+        eng->lm_lora_scale    = l_scale;
+        sc_lm_lora_desc_t desc = {
+            .b_bda = eng->lm_lora_b_bda,
+            .z_bda = eng->lm_lora_z_bda,
+            .r     = l_rank,
+            .pad   = 0U
+        };
+        memcpy(eng->staging_slab.mapped, &desc, sizeof(desc));
+        if (!sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                    eng->lm_lora_slab.buffer, d_off, sizeof(desc))) {
+            sc_vk_slab_free(&eng->vk, &eng->lm_lora_slab);
+            set_err(err_buf, err_cap, "lm-lora desc upload failed");
+            return -19;
+        }
+        eng->lm_lora_loaded = true;
+        fprintf(stderr, "[scoria] lm-lora loaded: %s (vocab=%u hidden=%u r=%u scale=%.4f, %.2f MiB)\n",
+                lp, l_vocab, l_hidden, l_rank, (double)l_scale, (double)tot_sz / 1048576.0);
+    }
     return 0;
 }
 
@@ -4268,11 +4484,51 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
             LOAD_PIPE(eng->p_lm_topk_q4k_soa_w64[ms],  "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   64U, &sim_soa);
             LOAD_PIPE(eng->p_lm_topk_q5k_w64[ms],      "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   64U, &sim_q5k);
         }
+        if (eng->cfg.lm_lora_path && eng->cfg.lm_lora_path[0] != '\0') {
+            uint32_t sv_l[2] = { mm, 1U };
+            VkSpecializationMapEntry em_l[2] = {
+                { 2, 0, sizeof(uint32_t) },
+                { 5, sizeof(uint32_t), sizeof(uint32_t) }
+            };
+            VkSpecializationInfo sim_l = { 2, em_l, sizeof(sv_l), sv_l };
+            uint32_t sv_sl[3] = { mm, 1U, 1U };
+            VkSpecializationMapEntry em_sl[3] = {
+                { 2, 0, sizeof(uint32_t) },
+                { 3, sizeof(uint32_t), sizeof(uint32_t) },
+                { 5, 2U * sizeof(uint32_t), sizeof(uint32_t) }
+            };
+            VkSpecializationInfo sim_sl = { 3, em_sl, sizeof(sv_sl), sv_sl };
+            uint32_t sv_q5l[4] = { mm, 0U, 1U, 1U };
+            VkSpecializationMapEntry em_q5l[4] = {
+                { 2, 0, sizeof(uint32_t) },
+                { 3, sizeof(uint32_t), sizeof(uint32_t) },
+                { 4, 2U * sizeof(uint32_t), sizeof(uint32_t) },
+                { 5, 3U * sizeof(uint32_t), sizeof(uint32_t) }
+            };
+            VkSpecializationInfo sim_q5l = { 4, em_q5l, sizeof(sv_q5l), sv_q5l };
+            LOAD_PIPE(eng->p_lm_argmax_q4k_lora[ms],     "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 32U, &sim_l);
+            LOAD_PIPE(eng->p_lm_argmax_q4k_soa_lora[ms], "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 32U, &sim_sl);
+            LOAD_PIPE(eng->p_lm_argmax_q5k_lora[ms],     "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 32U, &sim_q5l);
+            LOAD_PIPE(eng->p_lm_topk_q4k_lora[ms],       "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   32U, &sim_l);
+            LOAD_PIPE(eng->p_lm_topk_q4k_soa_lora[ms],   "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   32U, &sim_sl);
+            LOAD_PIPE(eng->p_lm_topk_q5k_lora[ms],       "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   32U, &sim_q5l);
+            if (build_w64) {
+                LOAD_PIPE(eng->p_lm_argmax_q4k_w64_lora[ms],     "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim_l);
+                LOAD_PIPE(eng->p_lm_argmax_q4k_soa_w64_lora[ms], "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim_sl);
+                LOAD_PIPE(eng->p_lm_argmax_q5k_w64_lora[ms],     "lm_head_argmax_q4k.spv", sizeof(pc_lm_argmax_t), 64U, &sim_q5l);
+                LOAD_PIPE(eng->p_lm_topk_q4k_w64_lora[ms],       "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   64U, &sim_l);
+                LOAD_PIPE(eng->p_lm_topk_q4k_soa_w64_lora[ms],   "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   64U, &sim_sl);
+                LOAD_PIPE(eng->p_lm_topk_q5k_w64_lora[ms],       "lm_head_topk_q4k.spv",   sizeof(pc_lm_topk_t),   64U, &sim_q5l);
+            }
+        }
         LOAD_PIPE(eng->p_mv_q4_k_multi3[ms], "matvec_q4_k_multi3.spv", sizeof(pc_mv_q4k_multi3_t), 32U, &sim);
         LOAD_PIPE(eng->p_hc_up_mix[ms],      "hc_up_mix.spv",          sizeof(pc_hc_up_mix_t),     32U, &sim);
         LOAD_PIPE(eng->p_hc_up_mix_q4k[ms],  "hc_up_mix.spv",          sizeof(pc_hc_up_mix_t),     32U, &sim_soa);
     }
     LOAD_PIPE(eng->p_mv_f16_dual,  "matvec_f16_dual.spv",   sizeof(pc_mv_f16_dual_t),   32U, NULL);
+    if (eng->cfg.lm_lora_path && eng->cfg.lm_lora_path[0] != '\0') {
+        LOAD_PIPE(eng->p_lm_lora_add, "lm_lora_add.spv", sizeof(pc_lm_lora_t), 32U, NULL);
+    }
     LOAD_PIPE(eng->p_iq4xs_repack, "iq4xs_repack_soa.spv",  sizeof(pc_iq4xs_repack_t), 32U, NULL);
     LOAD_PIPE(eng->p_hc_up_mix_pf, "hc_up_mix_prefill.spv", sizeof(pc_hc_up_mix_t),     32U, NULL);
     LOAD_PIPE(eng->p_mv_iq4_xs,   "matvec_iq4_xs.spv",  sizeof(pc_matvec_t),       32U, NULL);
@@ -6608,6 +6864,8 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_slab_free(&eng->vk, &eng->state_slab);
     if (eng->df2_pf_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->df2_pf_slab);
     if (eng->df2_vtrim_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->df2_vtrim_slab);
+    if (eng->lm_lora_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->lm_lora_slab);
+    eng->lm_lora_loaded = false;
     free(eng->df2_vtrim_ids);
     eng->df2_vtrim_ids = NULL;
     eng->df2_vtrim_n   = 0U;
@@ -6665,12 +6923,25 @@ void sc_engine_destroy(sc_engine_t *eng) {
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q4k_soa_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k_w64[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_soa_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_w64_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q4k_soa_w64_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q5k_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_argmax_q5k_w64_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q4k_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q4k_soa_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q4k_w64_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q4k_soa_w64_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k_lora[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k_w64_lora[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix_q4k[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_multi3[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_multi3_w64[ms]);
     }
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_f16_dual);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_lora_add);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_iq4xs_repack);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix_pf);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
@@ -9318,6 +9589,10 @@ static int forward_chunk_gpu(
             cmd_hc_mix(eng, cmd, h_src, eng->output_hc_norm, NULL, &eng->output_hc_down, &eng->output_hc_up,
                        eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, lm_M);
             sc_vk_cmd_barrier_compute(cmd);
+            if (eng->lm_lora_loaded) {
+                cmd_lm_lora_compute_z(eng, cmd, eng->bda_cur, lm_M);
+                sc_vk_cmd_barrier_compute(cmd);
+            }
             if (topk != NULL && out_logits == NULL && out_argmax_ids == NULL) {
                 int32_t pe[3], d_ids[4];
                 bool has_pen = false, has_draft = false;
@@ -9326,10 +9601,15 @@ static int forward_chunk_gpu(
                 if (lm_head_supports_fused_argmax(eng->output_weight.type) && lm_M <= SC_MAX_BATCH_GPU) {
                     cmd_lm_head_topk_q4k(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
                                          lm_M, hp->vocab_size, 0U, 0U,
-                                         topk->sp, pen_bda, pe, d_ids, has_draft);
+                                         topk->sp, pen_bda, pe, d_ids, has_draft, eng->lm_lora_loaded);
                 } else {
                     cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur,
                                lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->bda_pf_moe_exp, lm_M, 0U, 1.0f);
+                    if (eng->lm_lora_loaded) {
+                        sc_vk_cmd_barrier_compute(cmd);
+                        cmd_lm_lora_add_y(eng, cmd, eng->bda_pf_moe_exp, lm_M);
+                        sc_vk_cmd_barrier_compute(cmd);
+                    }
                     cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, lm_M, hp->vocab_size,
                                         hp->vocab_size, 0U, 0U,
                                         topk->sp, pen_bda, has_pen && lm_M > 1U, has_draft);
@@ -9347,14 +9627,19 @@ static int forward_chunk_gpu(
                     lm_head_supports_fused_argmax(eng->output_weight.type) && lm_M <= SC_MAX_BATCH_GPU) {
                     if (want_margin) {
                         cmd_lm_head_argmax_q4k_margin(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
-                                                      lm_M, hp->vocab_size, 0U, 0U);
+                                                      lm_M, hp->vocab_size, 0U, 0U, eng->lm_lora_loaded);
                     } else {
                         cmd_lm_head_argmax_q4k_ex(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
-                                                  lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg);
+                                                  lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg, eng->lm_lora_loaded);
                     }
                 } else {
                     cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->rb_logits_bda, lm_M, 0U, 1.0f);
+                    if (eng->lm_lora_loaded) {
+                        sc_vk_cmd_barrier_compute(cmd);
+                        cmd_lm_lora_add_y(eng, cmd, eng->rb_logits_bda, lm_M);
+                    }
                     if (out_argmax_ids != NULL) {
+                        if (eng->lm_lora_loaded) sc_vk_cmd_barrier_compute(cmd);
                         if (want_margin) {
                             cmd_argmax_logits_margin(eng, cmd, lm_M, hp->vocab_size, hp->vocab_size, 0U, 0U);
                         } else {
@@ -11775,8 +12060,13 @@ static int forward_prefill_chunk_gpu(
                        &eng->output_hc_down, &eng->output_hc_up, eng->bda_cur,
                        lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, sm);
             sc_vk_cmd_barrier_compute(cmd);
+            if (eng->lm_lora_loaded) cmd_lm_lora_compute_z(eng, cmd, eng->bda_cur, sm);
             cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur,
                        lm_q8 ? eng->bda_cur_q8 : 0ULL, dst_b, sm, 0U, 1.0f);
+            if (eng->lm_lora_loaded) {
+                sc_vk_cmd_barrier_compute(cmd);
+                cmd_lm_lora_add_y(eng, cmd, dst_b, sm);
+            }
             uint64_t vlm = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
             comp_wait(eng, vlm);
             reap_flush_pending(eng);
@@ -11825,6 +12115,10 @@ static int forward_prefill_chunk_gpu(
                        &eng->output_hc_down, &eng->output_hc_up, eng->bda_cur,
                        lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, lm_M);
             sc_vk_cmd_barrier_compute(cmd);
+            if (eng->lm_lora_loaded) {
+                cmd_lm_lora_compute_z(eng, cmd, eng->bda_cur, lm_M);
+                sc_vk_cmd_barrier_compute(cmd);
+            }
             if (topk != NULL && out_logits == NULL && out_argmax_ids == NULL) {
                 int32_t pe[3], d_ids[4];
                 bool has_pen = false, has_draft = false;
@@ -11833,10 +12127,15 @@ static int forward_prefill_chunk_gpu(
                 if (lm_M <= SC_MAX_BATCH_GPU && lm_head_supports_fused_argmax(eng->output_weight.type)) {
                     cmd_lm_head_topk_q4k(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
                                          lm_M, hp->vocab_size, 0U, 0U,
-                                         topk->sp, pen_bda, pe, d_ids, has_draft);
+                                         topk->sp, pen_bda, pe, d_ids, has_draft, eng->lm_lora_loaded);
                 } else {
                     cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur,
                                lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->bda_pf_moe_exp, lm_M, 0U, 1.0f);
+                    if (eng->lm_lora_loaded) {
+                        sc_vk_cmd_barrier_compute(cmd);
+                        cmd_lm_lora_add_y(eng, cmd, eng->bda_pf_moe_exp, lm_M);
+                        sc_vk_cmd_barrier_compute(cmd);
+                    }
                     cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, lm_M, hp->vocab_size,
                                         hp->vocab_size, 0U, 0U,
                                         topk->sp, pen_bda, has_pen && lm_M > 1U, has_draft);
@@ -11849,11 +12148,16 @@ static int forward_prefill_chunk_gpu(
                     if (out_argmax_ids != NULL && out_logits == NULL &&
                         lm_head_supports_fused_argmax(eng->output_weight.type)) {
                         cmd_lm_head_argmax_q4k_ex(eng, cmd, &eng->output_weight, eng->bda_cur_q8,
-                                                  lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg);
+                                                  lm_M, hp->vocab_size, 0U, 0U, d_ids, want_reg, eng->lm_lora_loaded);
                     } else {
                         cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur,
                                    lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->rb_logits_bda, lm_M, 0U, 1.0f);
+                        if (eng->lm_lora_loaded) {
+                            sc_vk_cmd_barrier_compute(cmd);
+                            cmd_lm_lora_add_y(eng, cmd, eng->rb_logits_bda, lm_M);
+                        }
                         if (out_argmax_ids != NULL) {
+                            if (eng->lm_lora_loaded) sc_vk_cmd_barrier_compute(cmd);
                             cmd_argmax_logits_bda_ex(eng, cmd, eng->rb_logits_bda, lm_M, hp->vocab_size,
                                                      hp->vocab_size, 0U, 0U, want_reg);
                         }
@@ -11862,7 +12166,12 @@ static int forward_prefill_chunk_gpu(
                     /* Reuse dead 32 MiB bda_pf_moe_exp buffer on heap[0] for single-pass M=5..12 logits + GPU argmax */
                     cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur,
                                lm_q8 ? eng->bda_cur_q8 : 0ULL, eng->bda_pf_moe_exp, lm_M, 0U, 1.0f);
+                    if (eng->lm_lora_loaded) {
+                        sc_vk_cmd_barrier_compute(cmd);
+                        cmd_lm_lora_add_y(eng, cmd, eng->bda_pf_moe_exp, lm_M);
+                    }
                     if (out_argmax_ids != NULL) {
+                        if (eng->lm_lora_loaded) sc_vk_cmd_barrier_compute(cmd);
                         cmd_argmax_logits_bda_ex(eng, cmd, eng->bda_pf_moe_exp, lm_M, hp->vocab_size,
                                                  hp->vocab_size, 0U, 0U, want_reg);
                     }
@@ -12364,7 +12673,7 @@ int sc_engine_mtp_step_greedy_top3_margin(
             cmd_lm_head_argmax_q4k_margin(eng, cmd, &eng->output_weight, eng->bda_cur_q8, 1U,
                                           use_pruned_draft ? 96000U : hp->vocab_size,
                                           use_pruned_draft ? 248040U : 0U,
-                                          use_pruned_draft ? 40U : 0U);
+                                          use_pruned_draft ? 40U : 0U, false);
         } else {
             cmd_lm_head_argmax_q4k(eng, cmd, &eng->output_weight, eng->bda_cur_q8, 1U,
                                    use_pruned_draft ? 96000U : hp->vocab_size,
@@ -12508,7 +12817,7 @@ int sc_engine_mtp_step_topk(
 
     if (lm_head_supports_fused_argmax(eng->output_weight.type)) {
         cmd_lm_head_topk_q4k(eng, cmd, &eng->output_weight, eng->bda_cur_q8, 1U,
-                             r0_len, r1_start, r1_len, sp, pen_bda, pe, d_ids, false);
+                             r0_len, r1_start, r1_len, sp, pen_bda, pe, d_ids, false, false);
     } else {
         if (use_pruned_draft) {
             cmd_matvec_rows(eng, cmd, &eng->output_weight, 0U, 96000U,
@@ -13882,7 +14191,7 @@ int sc_engine_df2_draft_block_sp(
                 sc_vk_cmd_barrier_compute(cmd);
             }
             cmd_lm_head_topk_q4k(eng, cmd, &eng->df2_vtrim_mat, eng->bda_cur_q8 + (uint64_t)m0 * xq_step,
-                                 sm, eng->df2_vtrim_n, 0U, 0U, &sp_df2, 0ULL, pe_none, d_none, false);
+                                 sm, eng->df2_vtrim_n, 0U, 0U, &sp_df2, 0ULL, pe_none, d_none, false, false);
             uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
             comp_wait(eng, vh);
             for (uint32_t e = 0U; e < sm; ++e) {
@@ -14067,7 +14376,7 @@ int sc_engine_df2_draft_tree_sp(
                 sc_vk_cmd_barrier_compute(cmd);
             }
             cmd_lm_head_topk_q4k(eng, cmd, &eng->df2_vtrim_mat, eng->bda_cur_q8 + (uint64_t)m0 * xq_step,
-                                 sm, eng->df2_vtrim_n, 0U, 0U, &sp_df2, 0ULL, pe_none, d_none, false);
+                                 sm, eng->df2_vtrim_n, 0U, 0U, &sp_df2, 0ULL, pe_none, d_none, false, false);
             uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
             comp_wait(eng, vh);
             for (uint32_t e = 0U; e < sm; ++e) {
