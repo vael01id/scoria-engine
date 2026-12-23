@@ -25,8 +25,9 @@ typedef enum {
 } sc_cache_preset_t;
 
 typedef enum {
-    SC_CACHE_POLICY_S3FIFO      = 0,
-    SC_CACHE_POLICY_LEAST_STALE = 1
+    SC_CACHE_POLICY_S3FIFO       = 0,
+    SC_CACHE_POLICY_LEAST_STALE  = 1,
+    SC_CACHE_POLICY_ADMIT_VICTIM = 2
 } sc_cache_policy_t;
 
 #define SC_CACHE_MAX_SLAB_BYTES     (1730ULL * 1024ULL * 1024ULL) /* <= 1.69 GiB (< 2 GiB RDNA2 limit) */
@@ -130,6 +131,7 @@ typedef struct {
     uint64_t tier_demotions;
     uint64_t tier_repromotions;
     uint64_t t1b_demote_suppressed;
+    uint64_t admit_bypasses;
 } sc_cache_stats_t;
 
 typedef struct {
@@ -244,6 +246,9 @@ void sc_cache_protect(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, uin
 void sc_cache_prot_tick(sc_cache_t *cache);
 void sc_cache_prot_clear(sc_cache_t *cache);
 bool sc_cache_is_protected(const sc_cache_t *cache, uint32_t layer, uint32_t expert_id);
+
+/* Track 3/3b: record predicted reuse probability (0..255) for admit-victim policy. */
+void sc_cache_set_keep_prob(sc_cache_t *cache, uint32_t layer, uint32_t expert_id, uint8_t prob_u8);
 
 /* Access embedded hot token_embd row cache (NULL if enable_embd_cache was false). */
 sc_embd_cache_t *sc_cache_embd(sc_cache_t *cache);

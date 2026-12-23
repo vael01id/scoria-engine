@@ -2689,7 +2689,7 @@ static void print_usage(void) {
         "  --max-cache-mib <f>      Optional expert cache cap in MiB (0 = auto <=10 GB)\n"
         "  --cache-ceil-mb <MB>     Override global RAM ceiling in MB (0 = auto: 10 GB if <20 GiB RAM)\n"
         "  --no-mtp-load            Skip blk.40 MTP load & Pool C (~528 MiB redirected to trunk cache)\n"
-        "  --cache-policy <pol>     P7-3 cache eviction policy: s3fifo (default) | least-stale\n"
+        "  --cache-policy <pol>     Cache eviction policy: s3fifo (default) | least-stale | admit-victim\n"
         "  --session-affinity       P7-9 opt-in fast-decay session domain affinity EWMA\n"
         "  --threads <n>            CPU threads for startup requant\n"
         "  --warm-cache <path>      Pre-warm cache sequentially from ~42 KB hot-expert file\n"
@@ -3463,6 +3463,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--cache-policy") == 0 && i + 1 < argc) {
             const char *pol = argv[++i];
             if (strcmp(pol, "least-stale") == 0) ecfg.cache_policy = SC_CACHE_POLICY_LEAST_STALE;
+            else if (strcmp(pol, "admit-victim") == 0) ecfg.cache_policy = SC_CACHE_POLICY_ADMIT_VICTIM;
             else if (strcmp(pol, "s3fifo") == 0) ecfg.cache_policy = SC_CACHE_POLICY_S3FIFO;
             else {
                 fprintf(stderr, "Unknown --cache-policy: %s\n", pol);

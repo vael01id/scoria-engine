@@ -3595,6 +3595,7 @@ static uint32_t submit_next_layer_prefetches(
         n_l1_any = markov_predict_top_any(eng, il, top_ids[0][0], top_l1_any, 2U);
         for (uint32_t i = 0U; i < n_l1_any; ++i) {
             sc_cache_protect(eng->cache, next_cl, top_l1_any[i], 2U);
+            sc_cache_set_keep_prob(eng->cache, next_cl, top_l1_any[i], 192U);
         }
     }
 
@@ -3616,6 +3617,11 @@ static uint32_t submit_next_layer_prefetches(
                 uint32_t pe = pf_ids[m][k];
                 if (pe >= n_exp || pf_w[m][k] < s_la_min_w) continue;
                 sc_cache_protect(eng->cache, next_cl, pe, 2U);
+                {
+                    int pu = (int)(pf_w[m][k] * 255.0f + 0.5f);
+                    if (pu > 255) pu = 255;
+                    sc_cache_set_keep_prob(eng->cache, next_cl, pe, (uint8_t)pu);
+                }
                 if (eng->in_cache[next_cl][pe] || pf_is_inflight(eng, next_il, pe)) continue;
                 bool dup = false;
                 for (uint32_t j = 0; j < n_cand; ++j) {
@@ -3717,6 +3723,7 @@ static uint32_t submit_next_layer_prefetches(
             uint32_t nl2_any = markov_predict_top_any(eng, next_il, l1_anchor, l2_any, 2U);
             for (uint32_t i = 0U; i < nl2_any; ++i) {
                 sc_cache_protect(eng->cache, l2_cl, l2_any[i], 3U);
+                sc_cache_set_keep_prob(eng->cache, l2_cl, l2_any[i], 140U);
             }
             uint32_t l2_cands[2];
             uint32_t nl2 = markov_predict_uncached(eng, next_il, l2_cl, l1_anchor, l2_cands, 2U);
@@ -9606,7 +9613,7 @@ static int run_gpu_layer(
         }
     }
     for (uint32_t u = 0; u < n_act; ++u) {
-        if (!draft_co && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE && il < eng->n_trunk) {
+        if (!draft_co && eng->cfg.cache_policy != SC_CACHE_POLICY_S3FIFO && il < eng->n_trunk) {
             float max_rw = 0.0f;
             for (uint32_t m = 0U; m < M; ++m) {
                 if (act[u].rw[m] > max_rw) max_rw = act[u].rw[m];
@@ -9678,7 +9685,7 @@ static int forward_chunk_gpu(
         if (eng->df2_loaded && M >= 2U && M <= 8U) eng->df2_step_t0_ms = now_ms(eng);
         else eng->df2_step_t0_ms = 0.0;
     }
-    if (!eng->draft_cache_only && eng->cache && eng->cfg.cache_policy == SC_CACHE_POLICY_LEAST_STALE) {
+    if (!eng->draft_cache_only && eng->cache && eng->cfg.cache_policy != SC_CACHE_POLICY_S3FIFO) {
         sc_cache_tick(eng->cache);
     }
 
@@ -13868,6 +13875,13 @@ void sc_engine_print_telemetry(const sc_engine_t *eng, FILE *fp) {
         t.tier1a_hit_pct, t.tier1b_hit_pct, t.tier2_hit_pct, t.nvme_miss_pct, t.nvme_mb_per_tok,
         (unsigned long long)t.experts_pruned,
         (unsigned long long)t.markov_prefetch_hits, (unsigned long long)t.markov_prefetch_submitted);
+    if (eng->cache) {
+        sc_cache_stats_t cs_p;
+        sc_cache_get_stats(eng->cache, &cs_p);
+        if (cs_p.admit_bypasses > 0ULL) {
+            fprintf(fp, " | admit_bypass=%llu", (unsigned long long)cs_p.admit_bypasses);
+        }
+    }
     if (eng->mk_gate_pauses > 0ULL) {
         fprintf(fp, " (gate pause=%llu resume=%llu)",
                 (unsigned long long)eng->mk_gate_pauses, (unsigned long long)eng->mk_gate_resumes);

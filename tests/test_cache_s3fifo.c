@@ -804,7 +804,7 @@ static void test_p9_pingpong_thrash(void) {
 
 static void test_p9_markov_prot_eviction(void) {
     printf("[P9-3 Markov-protected eviction + TTL + deadlock-free fallback]\n");
-    for (int pol = 0; pol < 2; ++pol) {
+    for (int pol = 0; pol < 3; ++pol) {
         sc_cache_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 4U;
@@ -815,9 +815,10 @@ static void test_p9_markov_prot_eviction(void) {
         if (!c) continue;
         sc_cache_plan_t pl;
         for (uint32_t e = 0U; e < 4U; ++e) CHECK(sc_cache_insert(c, 3U, e, &pl) == 0, "fill %u", e);
-        /* Protect e=0 for 2 ticks, then evict 3 slots -> e=0 must survive! */
+        /* Protect e=0 for 2 ticks, then evict 3 slots on next token step -> e=0 must survive! */
         sc_cache_protect(c, 3U, 0U, 2U);
         CHECK(sc_cache_is_protected(c, 3U, 0U), "e=0 protected");
+        sc_cache_tick(c);
         for (uint32_t e = 10U; e < 13U; ++e) CHECK(sc_cache_insert(c, 3U, e, &pl) == 0, "evict %u", e);
         CHECK(sc_cache_is_gpu_hit(c, 3U, 0U, NULL), "protected e=0 survived pol=%d", pol);
         /* Advance 2 ticks -> protection expires cleanly */
@@ -827,10 +828,110 @@ static void test_p9_markov_prot_eviction(void) {
         CHECK(!sc_cache_is_protected(c, 3U, 0U), "e=0 expired after 2 ticks");
         /* Protect EVERY cached slot and insert -> must fall back without deadlock! */
         for (uint32_t e = 0U; e < 20U; ++e) sc_cache_protect(c, 3U, e, 3U);
-        CHECK(sc_cache_insert(c, 3U, 99U, &pl) == 0, "fallback insert succeeds when all protected pol=%d", pol);
+        if (pol == (int)SC_CACHE_POLICY_ADMIT_VICTIM) {
+            CHECK(sc_cache_insert(c, 3U, 99U, &pl) == 1, "cold insert bypassed when all protected pol=%d", pol);
+            sc_cache_protect(c, 3U, 99U, 3U);
+            CHECK(sc_cache_insert(c, 3U, 99U, &pl) == 0, "protected fallback insert succeeds pol=%d", pol);
+        } else {
+            CHECK(sc_cache_insert(c, 3U, 99U, &pl) == 0, "fallback insert succeeds when all protected pol=%d", pol);
+        }
         check_cache_invariants(c, 4U, "p9-3-prot");
         sc_cache_destroy(c);
     }
+}
+
+static void test_track3_admit_victim(void) {
+    printf("[Track 3 Augur admit-gate + global victim queue]\n");
+    sc_cache_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 16U;
+    cfg.explicit_slots[SC_TIER_1B][SC_POOL_A] = 16U;
+    cfg.eviction_policy = SC_CACHE_POLICY_ADMIT_VICTIM;
+    cfg.prefer_free_slot_on_evict = true;
+
+    sc_cache_t *c = NULL;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create admit-victim cache");
+    if (!c) return;
+
+    /* 1. Fill 32 slots and warm hot set (L=3..6, e=0..7) over 4 token steps (H=8) */
+    sc_cache_plan_t pl;
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        CHECK(sc_cache_insert(c, 3U + (i >> 3), i & 7U, &pl) == 0, "fill %u", i);
+    }
+    for (uint32_t step = 0U; step < 4U; ++step) {
+        sc_cache_tick(c);
+        for (uint32_t i = 0U; i < 32U; ++i) {
+            CHECK(sc_cache_lookup(c, 3U + (i >> 3), i & 7U, NULL), "warm %u", i);
+        }
+    }
+
+    /* 2. Stream 64 one-hit cold experts: admission gate MUST bypass them & keep all 32 hot slots */
+    uint32_t bypassed = 0U;
+    for (uint32_t b = 0U; b < 64U; ++b) {
+        int rc = sc_cache_insert(c, 10U + (b % 8U), 100U + b, &pl);
+        CHECK(rc == 0 || rc == 1, "cold insert rc=%d", rc);
+        if (rc == 1) bypassed++;
+    }
+    sc_cache_stats_t st;
+    sc_cache_get_stats(c, &st);
+    CHECK(bypassed == 64U && st.admit_bypasses == 64ULL, "all 64 one-hit wonders bypassed (%u / %llu)",
+          bypassed, (unsigned long long)st.admit_bypasses);
+    uint32_t kept = 0U;
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        if (sc_cache_is_gpu_hit(c, 3U + (i >> 3), i & 7U, NULL)) kept++;
+    }
+    CHECK(kept == 32U, "all 32 hot slots survived (%u/32)", kept);
+    check_cache_invariants(c, 32U, "track3-bypass");
+
+    /* 3. Markov predicted future expert bypasses cold gate and enters immediately */
+    sc_cache_set_keep_prob(c, 12U, 250U, 240U);
+    CHECK(sc_cache_insert(c, 12U, 250U, &pl) == 0, "markov-predicted admit");
+    CHECK(sc_cache_is_gpu_hit(c, 12U, 250U, NULL), "markov-predicted expert resident");
+
+    /* 4. Distribution shift: age hot set past staleness window, then repeat new domain experts */
+    for (uint32_t t = 0U; t < 200U; ++t) sc_cache_tick(c);
+    uint32_t admitted_shift = 0U;
+    for (uint32_t rep = 0U; rep < 3U; ++rep) {
+        sc_cache_tick(c);
+        for (uint32_t e = 0U; e < 8U; ++e) {
+            if (sc_cache_lookup(c, 20U, e, NULL)) continue;
+            if (sc_cache_insert(c, 20U, e, &pl) == 0) admitted_shift++;
+        }
+    }
+    uint32_t resident_shift = 0U;
+    for (uint32_t e = 0U; e < 8U; ++e) {
+        if (sc_cache_is_gpu_hit(c, 20U, e, NULL)) resident_shift++;
+    }
+    CHECK(admitted_shift == 8U && resident_shift == 8U,
+          "all 8 repeated shifted-domain experts admitted/resident (%u/%u)", admitted_shift, resident_shift);
+    check_cache_invariants(c, 32U, "track3-shift");
+
+    /* 5. Reclaim/return slab consistency under admit-victim */
+    sc_cache_destroy(c);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 64U;
+    cfg.explicit_slots[SC_TIER_1B][SC_POOL_A] = 32U;
+    cfg.borrow_slabs[SC_TIER_1A][SC_POOL_A]   = 2U;
+    cfg.borrow_slab_slots[SC_TIER_1A][SC_POOL_A] = 16U;
+    cfg.eviction_policy = SC_CACHE_POLICY_ADMIT_VICTIM;
+    cfg.prefer_free_slot_on_evict = true;
+    CHECK(sc_cache_create(&c, &cfg) == 0, "create track3 reclaim cache");
+    if (!c) return;
+    for (uint32_t i = 0U; i < 96U; ++i) {
+        CHECK(sc_cache_insert(c, 3U + (i >> 5), i & 31U, NULL) == 0, "reclaim fill %u", i);
+    }
+    sc_cache_xfer_t xfers[16];
+    uint16_t evk[16];
+    uint32_t n_xf = 0U, n_ev = 0U, rec = 0U;
+    uint16_t sid = 0U;
+    CHECK(sc_cache_reclaim_last_slab(c, SC_TIER_1A, SC_POOL_A, xfers, 16U, &n_xf, evk, 16U, &n_ev, &sid, &rec) == 0,
+          "reclaim under admit-victim");
+    CHECK(rec == 16U, "reclaimed 16 slots (%u)", rec);
+    check_cache_invariants(c, 80U, "track3-reclaimed");
+    CHECK(sc_cache_return_last_slab(c, SC_TIER_1A, SC_POOL_A, sid, 0x200000000ULL, NULL) == 0,
+          "return under admit-victim");
+    check_cache_invariants(c, 96U, "track3-returned");
+    sc_cache_destroy(c);
 }
 
 int main(void) {
@@ -847,6 +948,7 @@ int main(void) {
     test_p8_t1b_2hit_hysteresis();
     test_p9_pingpong_thrash();
     test_p9_markov_prot_eviction();
+    test_track3_admit_victim();
     test_leak();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

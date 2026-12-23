@@ -146,6 +146,27 @@ typedef struct {
     bool      host_owned;
 } tp_t;
 
+#define SC_ADMIT_REUSE_HORIZON 8U
+#define SC_ADMIT_MARGIN        0.0f
+#define SC_VICTIM_Q_CAP        64U
+#define SC_VICTIM_Q_SCAN       64U
+
+typedef struct {
+    uint32_t last_step;
+    float    ewma_reuse;
+    uint16_t ghost_hits;
+    uint8_t  hit_streak;
+    uint8_t  predicted_keep_prob;
+    uint32_t markov_step;
+} admit_meta_t;
+
+typedef struct {
+    uint32_t ents[SC_VICTIM_Q_CAP];
+    float    scores[SC_VICTIM_Q_CAP];
+    uint32_t len;
+    uint32_t hand;
+} victim_q_t;
+
 struct sc_cache {
     sc_cache_sizing_t sz;
     ent_t            *ents;
@@ -163,6 +184,7 @@ struct sc_cache {
     bool              session_affinity;
     bool              in_prefill;
     uint32_t          access_step;
+    uint32_t          token_step;
     uint32_t          sess_tick;
     uint32_t          layer_res[SC_N_LAYERS];
     uint32_t          layer_floor[SC_N_LAYERS];
@@ -172,6 +194,12 @@ struct sc_cache {
     uint16_t          sess_ewma[SC_N_LAYERS][SC_N_EXPERTS];
     uint32_t          prot_step;
     uint32_t          prot_until[SC_N_LAYERS][SC_N_EXPERTS];
+    admit_meta_t     *admit_meta;
+    uint32_t         *admit_u32;
+    uint32_t         *res_buf[SC_POOL_COUNT];
+    uint32_t          res_len[SC_POOL_COUNT];
+    uint32_t         *res_pos;
+    victim_q_t        vq[SC_POOL_COUNT];
 };
 
 /* Exact preset slot splits [tier][pool]: MiB totals match the plan to the KiB. */
@@ -292,6 +320,7 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     c->policy = cfg->eviction_policy;
     c->session_affinity = cfg->session_affinity;
     c->prot_step = 1U;
+    c->token_step = 1U;
     compute_sizing(cfg, &c->sz);
     memset(c->lookup, 0xFF, sizeof(c->lookup));
 
@@ -368,7 +397,18 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
         sc_cache_destroy(c);
         return -4;
     }
-    if (c->policy == SC_CACHE_POLICY_LEAST_STALE) {
+    if (c->policy == SC_CACHE_POLICY_ADMIT_VICTIM) {
+        c->admit_meta = (admit_meta_t *)calloc(N_KEYS, sizeof(admit_meta_t));
+        c->admit_u32  = (uint32_t *)calloc(2ULL * (size_t)(c->sz.total_slots + 1U), sizeof(uint32_t));
+        if (!c->admit_meta || !c->admit_u32) { sc_cache_destroy(c); return -1; }
+        uint32_t *rcur = c->admit_u32;
+        for (uint32_t p = 0U; p < SC_POOL_COUNT; ++p) {
+            c->res_buf[p] = rcur;
+            rcur += c->sz.pool_slots[p];
+        }
+        c->res_pos = rcur;
+    }
+    if (c->policy != SC_CACHE_POLICY_S3FIFO) {
         for (uint32_t p = 0; p < SC_POOL_COUNT; ++p) rebalance_layer_floors(c, p);
     }
     *out = c;
@@ -383,6 +423,8 @@ void sc_cache_destroy(sc_cache_t *c) {
                 for (uint32_t sl = 0; sl < SC_CACHE_MAX_SLABS_PER_TP; ++sl)
                     if (c->tp[t][p].host[sl]) VirtualFree(c->tp[t][p].host[sl], 0, MEM_RELEASE);
     sc_embd_cache_destroy(c->embd);
+    free(c->admit_meta);
+    free(c->admit_u32);
     free(c->ents);
     free(c->u32);
     free(c);
@@ -721,7 +763,177 @@ static int32_t s3_evict_prot(sc_cache_t *c, s3_t *s, ent_t *ents, uint64_t *prom
     return -1;
 }
 
+static void res_add(sc_cache_t *c, uint32_t p, uint32_t ei) {
+    uint32_t pos = c->res_len[p]++;
+    c->res_buf[p][pos] = ei;
+    c->res_pos[ei] = pos;
+}
+
+static void res_del(sc_cache_t *c, uint32_t p, uint32_t ei) {
+    uint32_t pos  = c->res_pos[ei];
+    uint32_t last = --c->res_len[p];
+    if (pos < last) {
+        uint32_t moved = c->res_buf[p][last];
+        c->res_buf[p][pos] = moved;
+        c->res_pos[moved] = pos;
+    }
+}
+
+static void vq_remove_ent(victim_q_t *vq, uint32_t ei) {
+    for (uint32_t i = 0U; i < vq->len; ++i) {
+        if (vq->ents[i] == ei) {
+            uint32_t last = --vq->len;
+            vq->ents[i]   = vq->ents[last];
+            vq->scores[i] = vq->scores[last];
+            return;
+        }
+    }
+}
+
+static void vq_offer(victim_q_t *vq, uint32_t ei, float score) {
+    uint32_t max_i = 0U;
+    float    max_s = -1.0e30f;
+    for (uint32_t i = 0U; i < vq->len; ++i) {
+        if (vq->ents[i] == ei) { vq->scores[i] = score; return; }
+        if (vq->scores[i] > max_s) { max_s = vq->scores[i]; max_i = i; }
+    }
+    if (vq->len < SC_VICTIM_Q_CAP) {
+        vq->ents[vq->len]   = ei;
+        vq->scores[vq->len] = score;
+        vq->len++;
+    } else if (score < max_s) {
+        vq->ents[max_i]   = ei;
+        vq->scores[max_i] = score;
+    }
+}
+
+static void admit_meta_touch(sc_cache_t *c, uint32_t l, uint32_t ex, bool is_hit) {
+    admit_meta_t *m = &c->admit_meta[l * SC_N_EXPERTS + ex];
+    uint32_t now = c->token_step;
+    if (m->last_step != 0U && now >= m->last_step) {
+        uint32_t dt = now - m->last_step;
+        if (dt <= SC_ADMIT_REUSE_HORIZON) {
+            m->ewma_reuse = 0.65f * m->ewma_reuse + 0.35f;
+            if ((is_hit || dt > 0U) && m->hit_streak < 255U) m->hit_streak++;
+        } else {
+            m->ewma_reuse *= 0.65f;
+            m->hit_streak = 0U;
+        }
+    } else {
+        m->ewma_reuse = 0.0f;
+        m->hit_streak = 0U;
+    }
+    m->last_step = now;
+}
+
+static float admit_future_bonus(const sc_cache_t *c, uint32_t key, const admit_meta_t *m) {
+    float b = 0.0f;
+    if (is_prot_key(c, key)) b += 2.0f;
+    if (m->markov_step > 0U && c->token_step >= m->markov_step &&
+        (c->token_step - m->markov_step) <= 4U && m->predicted_keep_prob > 0U) {
+        b += 1.8f * ((float)m->predicted_keep_prob * (1.0f / 255.0f));
+    }
+    return b;
+}
+
+static bool admit_resident_score(const sc_cache_t *c, uint32_t ei, bool use_prot, float *out_score) {
+    const ent_t *e = &c->ents[ei];
+    uint32_t l = e->key >> 8, ex = e->key & 0xFFU;
+    if (e->pinned || c->lookup[l][ex] != (int32_t)ei) return false;
+    if (use_prot && is_prot_key(c, e->key)) return false;
+    const admit_meta_t *m = &c->admit_meta[l * SC_N_EXPERTS + ex];
+    uint32_t dt  = (m->last_step > 0U && c->token_step >= m->last_step) ? (c->token_step - m->last_step) : 0U;
+    float decay  = 1.0f / (1.0f + (float)dt * (1.0f / 32.0f));
+    float reuse  = 0.50f * m->ewma_reuse * decay;
+    float streak = 0.30f * ((float)(m->hit_streak > 8U ? 8U : m->hit_streak) * 0.125f) * decay;
+    float gh_b   = 0.20f * ((float)(m->ghost_hits > 4U ? 4U : m->ghost_hits) * 0.25f) * decay;
+    float f_b    = 0.35f * ((float)e->freq * (1.0f / 3.0f)) * decay;
+    float w_b    = 0.25f * e->rw_ema * decay;
+    float sess   = (c->session_affinity && c->sess_ewma[l][ex] > 0U)
+                 ? (0.35f * (float)c->sess_ewma[l][ex] * (1.0f / 1024.0f)) : 0.0f;
+    float fl_b   = (c->layer_res[l] <= c->layer_floor[l]) ? 0.25f : 0.0f;
+    float tie    = (dt == 0U && m->last_step != 0U) ? 0.25f : 0.0f;
+    *out_score   = reuse + streak + gh_b + f_b + w_b + sess + fl_b + tie + admit_future_bonus(c, e->key, m);
+    return true;
+}
+
+static float admit_candidate_score(const sc_cache_t *c, uint32_t l, uint32_t ex, bool gh) {
+    uint32_t key = (l << 8) | ex;
+    const admit_meta_t *m = &c->admit_meta[l * SC_N_EXPERTS + ex];
+    uint32_t dt  = (m->last_step > 0U && c->token_step >= m->last_step) ? (c->token_step - m->last_step) : 0U;
+    float decay  = 1.0f / (1.0f + (float)dt * (1.0f / 32.0f));
+    float reuse  = 0.50f * m->ewma_reuse * decay;
+    float streak = 0.30f * ((float)(m->hit_streak > 8U ? 8U : m->hit_streak) * 0.125f) * decay;
+    float gh_b   = 0.20f * ((float)(m->ghost_hits > 4U ? 4U : m->ghost_hits) * 0.25f) * decay;
+    float gh_now = gh ? 1.0f : 0.0f;
+    float sess   = (c->session_affinity && c->sess_ewma[l][ex] > 0U)
+                 ? (0.35f * (float)c->sess_ewma[l][ex] * (1.0f / 1024.0f)) : 0.0f;
+    return reuse + streak + gh_b + gh_now + sess + admit_future_bonus(c, key, m);
+}
+
+static int32_t vq_pick_victim(sc_cache_t *c, uint32_t p, float *out_score) {
+    victim_q_t *vq = &c->vq[p];
+    uint32_t rlen = c->res_len[p];
+    if (rlen == 0U) return -1;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool use_prot = (pass == 0);
+        uint32_t keep = 0U;
+        for (uint32_t i = 0U; i < vq->len; ++i) {
+            uint32_t ei = vq->ents[i];
+            float sc = 0.0f;
+            if (admit_resident_score(c, ei, use_prot, &sc)) {
+                vq->ents[keep]   = ei;
+                vq->scores[keep] = sc;
+                keep++;
+            }
+        }
+        vq->len = keep;
+        uint32_t budget = (rlen < SC_VICTIM_Q_SCAN) ? rlen : SC_VICTIM_Q_SCAN;
+        for (uint32_t s = 0U; s < budget; ++s) {
+            uint32_t ei = c->res_buf[p][vq->hand % rlen];
+            vq->hand = (vq->hand + 1U) % rlen;
+            float sc = 0.0f;
+            if (admit_resident_score(c, ei, use_prot, &sc)) vq_offer(vq, ei, sc);
+        }
+        if (vq->len == 0U && rlen > budget) {
+            for (uint32_t s = budget; s < rlen; ++s) {
+                uint32_t ei = c->res_buf[p][vq->hand % rlen];
+                vq->hand = (vq->hand + 1U) % rlen;
+                float sc = 0.0f;
+                if (admit_resident_score(c, ei, use_prot, &sc)) {
+                    vq_offer(vq, ei, sc);
+                    if (vq->len >= 8U) break;
+                }
+            }
+        }
+        if (vq->len > 0U) {
+            uint32_t min_i = 0U;
+            float    min_r = 1.0e30f;
+            for (uint32_t i = 0U; i < vq->len; ++i) {
+                uint8_t tr = c->ents[vq->ents[i]].tier;
+                float tpen = (tr == SC_TIER_1A) ? 0.12f : (tr == SC_TIER_1B ? 0.06f : 0.0f);
+                float r    = vq->scores[i] + tpen;
+                if (r < min_r) { min_r = r; min_i = i; }
+            }
+            if (out_score) *out_score = vq->scores[min_i];
+            return (int32_t)vq->ents[min_i];
+        }
+    }
+    return -1;
+}
+
+static void admit_remove_victim(sc_cache_t *c, uint32_t p, uint32_t vi) {
+    vq_remove_ent(&c->vq[p], vi);
+    res_del(c, p, vi);
+    ghost_put(&c->s3[p], c->ents[vi].key);
+}
+
 static int32_t s3_evict_policy(sc_cache_t *c, uint32_t p) {
+    if (c->policy == SC_CACHE_POLICY_ADMIT_VICTIM) {
+        int32_t v = vq_pick_victim(c, p, NULL);
+        if (v >= 0) admit_remove_victim(c, p, (uint32_t)v);
+        return v;
+    }
     if (c->policy == SC_CACHE_POLICY_S3FIFO || c->in_prefill) {
         int32_t v = s3_evict_prot(c, &c->s3[p], c->ents, &c->st.promotions, true);
         if (v < 0) v = s3_evict_prot(c, &c->s3[p], c->ents, &c->st.promotions, false);
@@ -812,10 +1024,11 @@ bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_sl
     if (e->freq < 3) e->freq++;
     e->ref = 1;
     e->last_step = ++c->access_step;
+    if (c->admit_meta) admit_meta_touch(c, layer, expert, true);
     sess_bump(c, layer, expert);
     if (!c->in_prefill) {
         c->layer_hits[layer]++;
-        if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 0ULL)) {
+        if (c->policy != SC_CACHE_POLICY_S3FIFO && ((++c->floor_rebalance_ops & 2047ULL) == 0ULL)) {
             rebalance_layer_floors(c, sc_cache_pool_for_layer(layer));
         }
     }
@@ -847,14 +1060,48 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     if (!c->sz.pool_slots[p]) return -1;
     if (!c->in_prefill) {
         c->layer_misses[layer]++;
-        if (c->policy == SC_CACHE_POLICY_LEAST_STALE && ((++c->floor_rebalance_ops & 2047ULL) == 1ULL)) {
+        if (c->policy != SC_CACHE_POLICY_S3FIFO && ((++c->floor_rebalance_ops & 2047ULL) == 1ULL)) {
             rebalance_layer_floors(c, p);
         }
     }
+    bool gh = ghost_take(&c->s3[p], key);
+    const bool is_admit = (c->policy == SC_CACHE_POLICY_ADMIT_VICTIM);
     int evicted_tier = -1;
     if (!c->ent_free_n[p]) {
-        int32_t v = s3_evict_policy(c, p);
-        if (v < 0) return -2;
+        int32_t v = -1;
+        if (is_admit) {
+            float victim_score = 0.0f;
+            v = vq_pick_victim(c, p, &victim_score);
+            if (v < 0) {
+                if (gh) ghost_put(&c->s3[p], key);
+                return -2;
+            }
+            if (!c->in_prefill) {
+                float new_score = admit_candidate_score(c, layer, expert, gh);
+                const ent_t *ve = &c->ents[v];
+                const admit_meta_t *vm = &c->admit_meta[(ve->key >> 8) * SC_N_EXPERTS + (ve->key & 0xFFU)];
+                uint32_t vdt = (vm->last_step > 0U && c->token_step >= vm->last_step) ? (c->token_step - vm->last_step) : 0U;
+                bool victim_hot_h8 = (vdt <= SC_ADMIT_REUSE_HORIZON) &&
+                                     (vm->hit_streak >= 2U || is_prot_key(c, ve->key));
+                if (victim_hot_h8 && new_score < victim_score + SC_ADMIT_MARGIN) {
+                    admit_meta_touch(c, layer, expert, false);
+                    if (gh) {
+                        admit_meta_t *am = &c->admit_meta[layer * SC_N_EXPERTS + expert];
+                        if (am->ghost_hits < 65535U) am->ghost_hits++;
+                    }
+                    ghost_put(&c->s3[p], key);
+                    c->st.nvme_misses++;
+                    c->st.bytes_read_nvme += c->sz.pool_slot_bytes[p];
+                    c->st.admit_bypasses++;
+                    pl->was_ghost_hit = gh;
+                    return 1;
+                }
+            }
+            admit_remove_victim(c, p, (uint32_t)v);
+        } else {
+            v = s3_evict_policy(c, p);
+            if (v < 0) return -2;
+        }
         ent_t *e = &c->ents[v];
         evicted_tier = (int)e->tier;
         tp_t  *x = &c->tp[e->tier][p];
@@ -869,7 +1116,6 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
         pl->evicted_layer = (uint8_t)ev_layer;
         pl->evicted_expert = (uint8_t)(e->key & 0xFFU);
     }
-    bool gh = ghost_take(&c->s3[p], key);
     int t0 = next_tier(c, p, -1);
     if (c->prefer_free_slot_on_evict) {
         if (evicted_tier >= 0) {
@@ -898,10 +1144,25 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     e->slot = (uint32_t)s;
     e->last_step = ++c->access_step;
     sess_bump(c, layer, expert);
-    s3_admit(&c->s3[p], c->ents, ei, gh);
     c->tp[t0][p].owner[s] = (int32_t)ei;
     c->lookup[layer][expert] = (int32_t)ei;
     c->layer_res[layer]++;
+    if (is_admit) {
+        e->freq = gh ? 1U : 0U;
+        e->in_main = gh ? 1U : 0U;
+        admit_meta_touch(c, layer, expert, false);
+        if (gh) {
+            admit_meta_t *am = &c->admit_meta[layer * SC_N_EXPERTS + expert];
+            if (am->ghost_hits < 65535U) am->ghost_hits++;
+        }
+        res_add(c, p, ei);
+        if (!gh) {
+            float sc = 0.0f;
+            if (admit_resident_score(c, ei, false, &sc)) vq_offer(&c->vq[p], ei, sc);
+        }
+    } else {
+        s3_admit(&c->s3[p], c->ents, ei, gh);
+    }
     c->st.nvme_misses++;
     c->st.bytes_read_nvme += c->sz.pool_slot_bytes[p];
     c->st.ghost_hits += gh;
@@ -944,10 +1205,17 @@ int sc_cache_prewarm_slot(
     e->in_main = 1U;
     e->ref     = 1U;
     e->last_step = ++c->access_step;
-    q_push(&c->s3[p].main, ei);
     x->owner[s] = (int32_t)ei;
     c->lookup[layer][expert] = (int32_t)ei;
     c->layer_res[layer]++;
+    if (c->policy == SC_CACHE_POLICY_ADMIT_VICTIM) {
+        admit_meta_touch(c, layer, expert, false);
+        res_add(c, p, ei);
+        float sc = 0.0f;
+        if (admit_resident_score(c, ei, false, &sc)) vq_offer(&c->vq[p], ei, sc);
+    } else {
+        q_push(&c->s3[p].main, ei);
+    }
     if (out_slot) *out_slot = slot_desc(c, (uint32_t)t, p, s, e);
     return 0;
 }
@@ -1051,6 +1319,16 @@ void sc_cache_reset_stats(sc_cache_t *c) { if (c) memset(&c->st, 0, sizeof(c->st
 void sc_cache_tick(sc_cache_t *c) {
     if (!c) return;
     c->access_step++;
+    c->token_step++;
+    if (c->token_step == 0U) {
+        c->token_step = 1U;
+        if (c->admit_meta) {
+            for (uint32_t i = 0U; i < N_KEYS; ++i) {
+                c->admit_meta[i].last_step = 0U;
+                c->admit_meta[i].markov_step = 0U;
+            }
+        }
+    }
     if (c->session_affinity && ((++c->sess_tick & 63U) == 0U)) {
         for (uint32_t l = 0U; l < SC_N_LAYERS; ++l) {
             for (uint32_t e = 0U; e < SC_N_EXPERTS; ++e) {
@@ -1099,6 +1377,14 @@ void sc_cache_record_weight(sc_cache_t *c, uint32_t layer, uint32_t expert, floa
     if (ei < 0) return;
     ent_t *e = &c->ents[ei];
     e->rw_ema = (e->rw_ema > 0.0f) ? (0.7f * e->rw_ema + 0.3f * router_weight) : router_weight;
+}
+void sc_cache_set_keep_prob(sc_cache_t *c, uint32_t layer, uint32_t expert, uint8_t prob_u8) {
+    if (!c || !c->admit_meta || !key_ok(layer, expert)) return;
+    admit_meta_t *m = &c->admit_meta[layer * SC_N_EXPERTS + expert];
+    if (m->markov_step != c->token_step || prob_u8 > m->predicted_keep_prob) {
+        m->predicted_keep_prob = prob_u8;
+        m->markov_step = c->token_step;
+    }
 }
 sc_embd_cache_t *sc_cache_embd(sc_cache_t *c) { return c ? c->embd : NULL; }
 
