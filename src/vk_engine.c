@@ -753,6 +753,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
     sc_vk_pipeline_t   p_hc_up_mix[3];                           /* MAX_M = 1, 2, 4 */
+    sc_vk_pipeline_t   p_hc_up_mix_q4k[3];                       /* MAX_M = 1, 2, 4, W_Q4K=1 */
     sc_vk_pipeline_t   p_hc_up_mix_pf;                           /* M = 5..64 fused HC up + mix */
     sc_vk_pipeline_t   p_hc_combine_norm;
     sc_vk_pipeline_t   p_ple;
@@ -2697,24 +2698,28 @@ static void cmd_hc_mix_ex(
     sc_vk_cmd_barrier_compute(cmd);
 
     /* 3. Fused SiLU(lo) + inject + W_up(Q8_0 SOA, 0 dead lanes) + Pre-gated mean + Q8_1 in ONE dispatch! */
-    if (w_up->type == SC_TYPE_Q8_0 && w_up->is_q8_soa && hc_lr == 256U && (D & 31U) == 0U && hc <= 4U && M <= SC_PF_SUB) {
-        pc_hc_up_mix_t pum = {
-            .lo_bda     = lo,
-            .w_up_bda   = w_up->bda,
-            .xn_bda     = xn,
-            .out_bda    = out_mixed,
-            .out_q8_bda = out_mixed_q8,
-            .inject_bda = out_inject,
-            .D          = D,
-            .hc         = hc,
-            .M          = M,
-            .lo_stride  = down_rows
-        };
-        const sc_vk_pipeline_t *pup = (M <= SC_MAX_BATCH_GPU)
-            ? &eng->p_hc_up_mix[m_spec_idx(M)]
-            : &eng->p_hc_up_mix_pf;
-        sc_vk_cmd_dispatch(cmd, pup, &pum, D >> 5U, 1U, 1U);
-        return;
+    if (hc_lr == 256U && (D & 31U) == 0U && hc <= 4U && M <= SC_PF_SUB) {
+        bool up_q8  = (w_up->type == SC_TYPE_Q8_0 && w_up->is_q8_soa);
+        bool up_q4k = (w_up->type == SC_TYPE_Q4_K && w_up->is_q4k_soa && M <= SC_MAX_BATCH_GPU);
+        if (up_q8 || up_q4k) {
+            pc_hc_up_mix_t pum = {
+                .lo_bda     = lo,
+                .w_up_bda   = w_up->bda,
+                .xn_bda     = xn,
+                .out_bda    = out_mixed,
+                .out_q8_bda = out_mixed_q8,
+                .inject_bda = out_inject,
+                .D          = D,
+                .hc         = hc,
+                .M          = M,
+                .lo_stride  = down_rows
+            };
+            const sc_vk_pipeline_t *pup = up_q4k
+                ? &eng->p_hc_up_mix_q4k[m_spec_idx(M)]
+                : ((M <= SC_MAX_BATCH_GPU) ? &eng->p_hc_up_mix[m_spec_idx(M)] : &eng->p_hc_up_mix_pf);
+            sc_vk_cmd_dispatch(cmd, pup, &pum, D >> 5U, 1U, 1U);
+            return;
+        }
     }
 
     /* Fallback for non-Q8_0 w_up or non-256 hc_low_rank */
@@ -3649,11 +3654,21 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         } else if (st == SC_TYPE_BF16) {
             dt = SC_TYPE_F16;
             db = n_el * 2ULL;
-        } else if ((eng->cfg.backbone_hybrid_q4 || (eng->cfg.lm_q4k && strcmp(t->name, "output.weight") == 0)) &&
+        } else if ((eng->cfg.backbone_hybrid_q4 ||
+                    (eng->cfg.lm_q4k && strcmp(t->name, "output.weight") == 0) ||
+                    (eng->cfg.hc_q4k && (strstr(t->name, "hc_attn_up.weight") ||
+                                         strstr(t->name, "hc_ffn_up.weight") ||
+                                         strcmp(t->name, "output_hc_up.weight") == 0))) &&
                    st == SC_TYPE_Q8_0) {
 #ifdef SCORIA_HAS_REQUANT
-            dt = (uint32_t)sc_requant_target_type_ex(t->name, st, eng->cfg.backbone_hybrid_q4,
-                                                     eng->cfg.ssm_q5k_fallback, eng->cfg.lm_q4k);
+            if (eng->cfg.hc_q4k && (strstr(t->name, "hc_attn_up.weight") ||
+                                    strstr(t->name, "hc_ffn_up.weight") ||
+                                    strcmp(t->name, "output_hc_up.weight") == 0)) {
+                dt = SC_TYPE_Q4_K;
+            } else {
+                dt = (uint32_t)sc_requant_target_type_ex(t->name, st, eng->cfg.backbone_hybrid_q4,
+                                                         eng->cfg.ssm_q5k_fallback, eng->cfg.lm_q4k);
+            }
             if (dt != st) {
                 uint64_t row_elems = t->dims[0];
                 uint64_t n_rows    = (t->n_dims >= 2U) ? t->dims[1] : 1ULL;
@@ -4145,6 +4160,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         }
         LOAD_PIPE(eng->p_mv_q4_k_multi3[ms], "matvec_q4_k_multi3.spv", sizeof(pc_mv_q4k_multi3_t), 32U, &sim);
         LOAD_PIPE(eng->p_hc_up_mix[ms],      "hc_up_mix.spv",          sizeof(pc_hc_up_mix_t),     32U, &sim);
+        LOAD_PIPE(eng->p_hc_up_mix_q4k[ms],  "hc_up_mix.spv",          sizeof(pc_hc_up_mix_t),     32U, &sim_soa);
     }
     LOAD_PIPE(eng->p_mv_f16_dual,  "matvec_f16_dual.spv",   sizeof(pc_mv_f16_dual_t),   32U, NULL);
     LOAD_PIPE(eng->p_iq4xs_repack, "iq4xs_repack_soa.spv",  sizeof(pc_iq4xs_repack_t), 32U, NULL);
@@ -6520,6 +6536,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_topk_q5k_w64[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix[ms]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix_q4k[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_multi3[ms]);
         sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_q4_k_multi3_w64[ms]);
     }
@@ -8121,7 +8138,9 @@ static int run_gpu_layer(
 
         /* Fast coalesced Wave32 router matvec (65 GB/s!) -> Softmax + Top-K + shexp_gate (optional L+1 Lookahead) */
         const sc_gpu_layer_t *LN = use_sync_la ? &eng->layers[il + 1U] : NULL;
-        const bool fast_la_hc = use_sync_la && (LN->hc_ffn_up.type == SC_TYPE_Q8_0) && LN->hc_ffn_up.is_q8_soa &&
+        const bool fast_la_hc = use_sync_la &&
+                                ((LN->hc_ffn_up.type == SC_TYPE_Q8_0 && LN->hc_ffn_up.is_q8_soa) ||
+                                 (LN->hc_ffn_up.type == SC_TYPE_Q4_K && LN->hc_ffn_up.is_q4k_soa && M <= SC_MAX_BATCH_GPU)) &&
                                 (hp->hc_low_rank == 256U) && ((D & 31U) == 0U) && (hc <= 4U) && (M <= SC_PF_SUB);
         cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, eng->bda_cur_q8,
                    use_sync_la ? eng->bda_b5 : eng->bda_b0, M, 0U, 1.0f);
@@ -8174,8 +8193,9 @@ static int run_gpu_layer(
                     .out_bda = eng->bda_b4, .out_q8_bda = 0ULL, .inject_bda = 0ULL,
                     .D = D, .hc = hc, .M = M, .lo_stride = hp->hc_low_rank
                 };
-                const sc_vk_pipeline_t *pup = (M <= SC_MAX_BATCH_GPU)
-                    ? &eng->p_hc_up_mix[m_spec_idx(M)] : &eng->p_hc_up_mix_pf;
+                const sc_vk_pipeline_t *pup = (LN->hc_ffn_up.type == SC_TYPE_Q4_K)
+                    ? &eng->p_hc_up_mix_q4k[m_spec_idx(M)]
+                    : ((M <= SC_MAX_BATCH_GPU) ? &eng->p_hc_up_mix[m_spec_idx(M)] : &eng->p_hc_up_mix_pf);
                 sc_vk_cmd_dispatch(cmd, pup, &pum, D >> 5U, 1U, 1U);
             } else {
                 cmd_hc_mix(eng, cmd, eng->bda_res_hc, LN->hc_ffn_norm, &LN->hc_ffn_down_inj, NULL, &LN->hc_ffn_up,

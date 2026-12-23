@@ -10,6 +10,7 @@
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 2) const uint MAX_M = 4u;
+layout(constant_id = 3) const uint W_Q4K = 0u;
 
 layout(push_constant) uniform Push {
     uint64_t lo_bda;      /* F32 [M, lo_stride] (0..255 = hc_down, 256..259 = inject) */
@@ -64,21 +65,37 @@ void main() {
     uint col0 = gl_WorkGroupID.x * 32u;
     uint col  = col0 + elem;
 
-    U32Vec4Buf WQS = U32Vec4Buf(pc.w_up_bda);
-    F16Buf     WD  = F16Buf(pc.w_up_bda + uint64_t(pc.hc * pc.D) * 256ul);
-    F32Buf     XN  = F32Buf(pc.xn_bda);
+    U32Vec4Buf      WQS = U32Vec4Buf(pc.w_up_bda);
+    F16Buf          WD  = F16Buf(pc.w_up_bda + uint64_t(pc.hc * pc.D) * 256ul);
+    BlockQ4_KHdrBuf WH  = BlockQ4_KHdrBuf(pc.w_up_bda + uint64_t(pc.hc * pc.D) * 128ul);
+    F32Buf          XN  = F32Buf(pc.xn_bda);
 
     for (uint s = 0u; s < pc.hc; ++s) {
         uint  row = s * pc.D + col;
-        uvec4 q0  = WQS.d[row * 16u + sb * 2u];
-        uvec4 q1  = WQS.d[row * 16u + sb * 2u + 1u];
-        float dw  = float(WD.d[row * 8u + sb]);
+        uvec4 q0, q1;
+        float dw = 0.0, ds = 0.0, ms = 0.0;
+        if (W_Q4K != 0u) {
+            BlockQ4_KHdr h = WH.b[row];
+            uint sc, mn;
+            sc_get_scale_min_k4(sb, h.scales, sc, mn);
+            ds = float(h.d) * float(sc);
+            ms = float(h.dmin) * float(mn);
+            uint nsh = (sb & 1u) * 4u;
+            uint qi4 = row * 8u + (sb & 6u);
+            q0 = (WQS.d[qi4]      >> nsh) & uvec4(0x0F0F0F0Fu);
+            q1 = (WQS.d[qi4 + 1u] >> nsh) & uvec4(0x0F0F0F0Fu);
+        } else {
+            q0 = WQS.d[row * 16u + sb * 2u];
+            q1 = WQS.d[row * 16u + sb * 2u + 1u];
+            dw = float(WD.d[row * 8u + sb]);
+        }
 
         int i0 = dotPacked4x8EXT(int(q0.x), int(s_lo[0][sb].qs[0])) + dotPacked4x8EXT(int(q0.y), int(s_lo[0][sb].qs[1]))
                + dotPacked4x8EXT(int(q0.z), int(s_lo[0][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[0][sb].qs[3]))
                + dotPacked4x8EXT(int(q1.x), int(s_lo[0][sb].qs[4])) + dotPacked4x8EXT(int(q1.y), int(s_lo[0][sb].qs[5]))
                + dotPacked4x8EXT(int(q1.z), int(s_lo[0][sb].qs[6])) + dotPacked4x8EXT(int(q1.w), int(s_lo[0][sb].qs[7]));
-        float g0 = dw * float(s_lo[0][sb].d) * float(i0);
+        float g0 = (W_Q4K != 0u) ? (ds * float(s_lo[0][sb].d) * float(i0) - ms * float(s_lo[0][sb].s))
+                                 : (dw * float(s_lo[0][sb].d) * float(i0));
         g0 += subgroupShuffleXor(g0, 1u);
         g0 += subgroupShuffleXor(g0, 2u);
         g0 += subgroupShuffleXor(g0, 4u);
@@ -89,7 +106,8 @@ void main() {
                    + dotPacked4x8EXT(int(q0.z), int(s_lo[1][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[1][sb].qs[3]))
                    + dotPacked4x8EXT(int(q1.x), int(s_lo[1][sb].qs[4])) + dotPacked4x8EXT(int(q1.y), int(s_lo[1][sb].qs[5]))
                    + dotPacked4x8EXT(int(q1.z), int(s_lo[1][sb].qs[6])) + dotPacked4x8EXT(int(q1.w), int(s_lo[1][sb].qs[7]));
-            g1 = dw * float(s_lo[1][sb].d) * float(i1);
+            g1 = (W_Q4K != 0u) ? (ds * float(s_lo[1][sb].d) * float(i1) - ms * float(s_lo[1][sb].s))
+                               : (dw * float(s_lo[1][sb].d) * float(i1));
             g1 += subgroupShuffleXor(g1, 1u);
             g1 += subgroupShuffleXor(g1, 2u);
             g1 += subgroupShuffleXor(g1, 4u);
@@ -99,7 +117,8 @@ void main() {
                    + dotPacked4x8EXT(int(q0.z), int(s_lo[2][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[2][sb].qs[3]))
                    + dotPacked4x8EXT(int(q1.x), int(s_lo[2][sb].qs[4])) + dotPacked4x8EXT(int(q1.y), int(s_lo[2][sb].qs[5]))
                    + dotPacked4x8EXT(int(q1.z), int(s_lo[2][sb].qs[6])) + dotPacked4x8EXT(int(q1.w), int(s_lo[2][sb].qs[7]));
-            g2 = dw * float(s_lo[2][sb].d) * float(i2);
+            g2 = (W_Q4K != 0u) ? (ds * float(s_lo[2][sb].d) * float(i2) - ms * float(s_lo[2][sb].s))
+                               : (dw * float(s_lo[2][sb].d) * float(i2));
             g2 += subgroupShuffleXor(g2, 1u);
             g2 += subgroupShuffleXor(g2, 2u);
             g2 += subgroupShuffleXor(g2, 4u);
@@ -109,7 +128,8 @@ void main() {
                    + dotPacked4x8EXT(int(q0.z), int(s_lo[3][sb].qs[2])) + dotPacked4x8EXT(int(q0.w), int(s_lo[3][sb].qs[3]))
                    + dotPacked4x8EXT(int(q1.x), int(s_lo[3][sb].qs[4])) + dotPacked4x8EXT(int(q1.y), int(s_lo[3][sb].qs[5]))
                    + dotPacked4x8EXT(int(q1.z), int(s_lo[3][sb].qs[6])) + dotPacked4x8EXT(int(q1.w), int(s_lo[3][sb].qs[7]));
-            g3 = dw * float(s_lo[3][sb].d) * float(i3);
+            g3 = (W_Q4K != 0u) ? (ds * float(s_lo[3][sb].d) * float(i3) - ms * float(s_lo[3][sb].s))
+                               : (dw * float(s_lo[3][sb].d) * float(i3));
             g3 += subgroupShuffleXor(g3, 1u);
             g3 += subgroupShuffleXor(g3, 2u);
             g3 += subgroupShuffleXor(g3, 4u);
