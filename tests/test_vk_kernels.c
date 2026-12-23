@@ -1736,7 +1736,8 @@ static void test_p6_fast_kernels(harness_t *h) {
             pc_moe_swiglu_t pc1  = { g_bda, u_bda, d_bda, inter_q_bda, out_bda, HID, FF, M, 0u, { rw[0], rw[1], rw[2], rw[3] } };
             uint32_t rpw0 = 64u / (p0.subgroup_size ? p0.subgroup_size : 32u);
             uint32_t sg1  = p1.subgroup_size ? p1.subgroup_size : 32u;
-            uint32_t rpw1 = ((FF >> 5u) <= 16u && sg1 == 32u) ? (128u / sg1) : (64u / sg1);
+            uint32_t rpw1 = ((FF >> 5u) == 16u && sg1 == 32u && (ecs[ci] == 0u || ecs[ci] == 1u || ecs[ci] == 3u))
+                          ? 8u : (((FF >> 5u) <= 16u && sg1 == 32u) ? (128u / sg1) : (64u / sg1));
             bool ok = dispatch_one(h, &p_q81, &qpc0, HID / 32u, M, 1u)
                    && dispatch_one(h, &p0,    &pc0,  (FF + rpw0 - 1u) / rpw0, 1u, 1u)
                    && dispatch_one(h, &p_q81, &qpc1, FF / 32u,  M, 1u)

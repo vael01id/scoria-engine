@@ -111,6 +111,7 @@ typedef struct {
     /* Pipelines (reuses Scoria's gemm_q4_k / gemm_q8_0 / quantize_q8_1 / matvec_f16) */
     sc_vk_pipeline_t  p_quant_q8_1;
     sc_vk_pipeline_t  p_gemm_q4_k;
+    sc_vk_pipeline_t  p_gemm_q4_k_lds;
     sc_vk_pipeline_t  p_gemm_q8_0;
     sc_vk_pipeline_t  p_mv_f16;
     sc_vk_pipeline_t  p_df2_conv;

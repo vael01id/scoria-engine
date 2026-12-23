@@ -3381,6 +3381,10 @@ int main(int argc, char **argv) {
             ecfg.dflash2_turbo = true;
         } else if (strcmp(argv[i], "--dflash2-tree") == 0 && i + 1 < argc) {
             ecfg.dflash2_tree = (strtoul(argv[++i], NULL, 10) != 0UL);
+        } else if (strcmp(argv[i], "--df2-vtrim") == 0 && i + 1 < argc) {
+            ecfg.dflash2_vtrim_path = argv[++i];
+        } else if (strcmp(argv[i], "--df2-adapt-k") == 0 && i + 1 < argc) {
+            ecfg.dflash2_adapt_k = (strtoul(argv[++i], NULL, 10) != 0UL);
         } else if (strcmp(argv[i], "--moe-spec-budget") == 0 && i + 1 < argc) {
             ecfg.moe_spec_budget = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--adaptive-k") == 0) {

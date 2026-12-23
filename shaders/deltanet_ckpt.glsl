@@ -30,7 +30,8 @@ layout(push_constant) uniform Push {
     uint     out_q8;       /* mode 1/2: 1 = emit BlockQ8_1 directly to qkv_out_bda */
     uint64_t conv_alt_bda; /* mode 2: Q/K ping-pong conv buffer [3, 4096] F32 */
     int      conv_rel_off; /* mode 2: byte delta (conv_off - ssm_off) inside state_slab & ckpt_slab */
-    uint     conv_parity;  /* mode 2: 0 = read state/write alt, 1 = read alt/write state */
+    uint     conv_parity;  /* mode 2: bit0=parity, bit1=tree, bit31=save_replay (skip CKS4[1..]) */
+    uint64_t replay_bda;   /* mode 2 save / mode 3 replay: [M<=8, 8256] F32 (q,k,v,beta,decay) */
 } pc;
 
 #ifndef DN_MAX_M
@@ -138,9 +139,49 @@ void main() {
     float norm_w  = NORM.d[local_t];
     uint  h_base  = h * 128u * 32u;
 
+    /* mode == 3: Exact bit-identical SSM Reject-Replay from ckpt[0] -> state_bda for tokens [n_save .. n_save+M-1] */
+    if (pc.mode == 3u) {
+        const uint RP_STRIDE = 8256u;
+        uint h  = gl_WorkGroupID.x;
+        uint kh = h % pc.n_k_heads;
+        uint h_base = h * 128u * 32u;
+        F32Vec4Buf CKS0 = F32Vec4Buf(pc.ckpt_bda);
+        F32Vec4Buf SDST = F32Vec4Buf(pc.state_bda);
+        F32Buf     RP   = F32Buf(pc.replay_bda);
+        F32Vec4Buf RP4  = F32Vec4Buf(pc.replay_bda);
+        for (uint m = 0u; m < pc.M; ++m) {
+            uint base = (pc.n_save + m) * RP_STRIDE;
+            if (sg_id == 0u) s_k[m][lane] = RP4.d[((base + 2048u + kh * 128u) >> 2u) + lane];
+            else if (sg_id >= 2u && sg_id < 6u) {
+                uint j = (sg_id - 2u) * 32u + lane;
+                s_v[m][j] = RP.d[base + 4096u + h * 128u + j];
+            } else if (sg_id == 6u && lane == 0u) {
+                s_beta[m]  = RP.d[base + 8192u + h];
+                s_decay[m] = RP.d[base + 8224u + h];
+            }
+        }
+        barrier();
+        for (uint j = sg_id; j < 128u; j += 8u) {
+            uint s_idx = h_base + j * 32u + lane;
+            vec4 sv = CKS0.d[s_idx];
+            for (uint m = 0u; m < pc.M; ++m) {
+                sv *= s_decay[m];
+                vec4 kv = s_k[m][lane];
+                float kv_mem  = subgroupAdd(dot(sv, kv));
+                float delta_j = (s_v[m][j] - kv_mem) * s_beta[m];
+                sv += delta_j * kv;
+            }
+            SDST.d[s_idx] = sv;
+        }
+        return;
+    }
+
+    uint parity_raw  = pc.conv_parity & 0x7FFFFFFFu;
+    bool save_replay = (pc.mode == 2u) && ((pc.conv_parity & 0x80000000u) != 0u) && (pc.replay_bda != 0ul);
+
     if (pc.mode == 2u) {
 #if DN_MAX_M >= 8
-        bool is_tree_2 = ((pc.conv_parity & 2u) != 0u);
+        bool is_tree_2 = ((parity_raw & 2u) != 0u);
 #else
         const bool is_tree_2 = false;
 #endif
@@ -152,10 +193,10 @@ void main() {
                 ? (pc.ckpt_bda + uint64_t(pc.conv_rel_off))
                 : (pc.ckpt_bda - uint64_t(-pc.conv_rel_off)))
             : 0ul;
-        uint64_t qk_in_bda   = (is_tree_2 || pc.conv_parity == 0u) ? conv_bda        : pc.conv_alt_bda;
-        uint64_t qk_out_bda  = (is_tree_2 || pc.conv_parity == 0u) ? pc.conv_alt_bda : conv_bda;
-        uint     qk_in_str   = (is_tree_2 || pc.conv_parity == 0u) ? CONV_CH         : 4096u;
-        uint     qk_out_str  = (is_tree_2 || pc.conv_parity == 0u) ? 4096u           : CONV_CH;
+        uint64_t qk_in_bda   = (is_tree_2 || parity_raw == 0u) ? conv_bda        : pc.conv_alt_bda;
+        uint64_t qk_out_bda  = (is_tree_2 || parity_raw == 0u) ? pc.conv_alt_bda : conv_bda;
+        uint     qk_in_str   = (is_tree_2 || parity_raw == 0u) ? CONV_CH         : 4096u;
+        uint     qk_out_str  = (is_tree_2 || parity_raw == 0u) ? 4096u           : CONV_CH;
 
         F32Buf     QKV_IN = F32Buf(pc.qkv_in_bda);
         F32Vec4Buf CW4    = F32Vec4Buf(pc.w_conv_or_z);
@@ -284,17 +325,35 @@ void main() {
     barrier();
 
 #if DN_MAX_M >= 8
-    bool is_tree = (pc.mode == 1u || pc.mode == 2u) && ((pc.conv_parity & 2u) != 0u);
+    bool is_tree = (pc.mode == 1u || pc.mode == 2u) && ((parity_raw & 2u) != 0u);
 #else
-    bool is_tree = (pc.mode == 1u) && ((pc.conv_parity & 2u) != 0u);
+    bool is_tree = (pc.mode == 1u) && ((parity_raw & 2u) != 0u);
 #endif
+    if (save_replay) {
+        const uint RP_STRIDE = 8256u;
+        F32Buf     RP  = F32Buf(pc.replay_bda);
+        F32Vec4Buf RP4 = F32Vec4Buf(pc.replay_bda);
+        for (uint m = 0u; m < pc.M; ++m) {
+            uint base = m * RP_STRIDE;
+            if (h < pc.n_k_heads && sg_id == 0u) {
+                RP4.d[((base + 2048u + kh * 128u) >> 2u) + lane] = s_k[m][lane];
+            }
+            if (sg_id >= 2u && sg_id < 6u) {
+                uint j = (sg_id - 2u) * 32u + lane;
+                RP.d[base + 4096u + h * 128u + j] = s_v[m][j];
+            } else if (sg_id == 6u && lane == 0u) {
+                RP.d[base + 8192u + h] = s_beta[m];
+                RP.d[base + 8224u + h] = s_decay[m];
+            }
+        }
+    }
     for (uint j = sg_id; j < 128u; j += 8u) {
         uint s_idx = h_base + j * 32u + lane;
         vec4 sv_init = S4.d[s_idx];
         vec4 sv = sv_init;
         for (uint m = 0u; m < pc.M; ++m) {
             if (is_tree) {
-                uint par = (pc.conv_parity >> (2u + 3u * m)) & 7u;
+                uint par = (parity_raw >> (2u + 3u * m)) & 7u;
                 if (par == 7u) sv = sv_init;
                 else if (par + 1u != m) sv = F32Vec4Buf(pc.ckpt_bda + uint64_t(par) * pc.ckpt_stride).d[s_idx];
             }
@@ -303,7 +362,7 @@ void main() {
             float kv_mem  = subgroupAdd(dot(sv, kv));
             float delta_j = (s_v[m][j] - kv_mem) * s_beta[m];
             sv += delta_j * kv;
-            if (m < pc.n_save) {
+            if (m < pc.n_save && (!save_replay || m == 0u)) {
                 F32Vec4Buf CKS4 = F32Vec4Buf(pc.ckpt_bda + uint64_t(m) * pc.ckpt_stride);
                 CKS4.d[s_idx] = sv;
             }

@@ -67,6 +67,8 @@ typedef struct {
     uint32_t    toll_max_subs;           /* TollRoute max replaced ranks per token (default 2) */
     uint32_t    toll_min_rank;           /* TollRoute protected top ranks (default 3) */
     bool        split_proj_io;           /* Split-projection async NVMe IO (gate+up -> Stage 0, down -> Stage 1) */
+    const char *dflash2_vtrim_path;      /* DF-3/4 draft-only VocabTrim table (.bin; "0"=OFF, NULL=auto) */
+    bool        dflash2_adapt_k;         /* DF-4 adaptive k_max=4 when al_ema<2.2 (single-pass LM + shorter block) */
 } sc_engine_config_t;
 
 typedef struct {

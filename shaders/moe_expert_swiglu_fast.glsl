@@ -57,6 +57,83 @@ layout(push_constant) uniform Push {
     float    rw3;
 } pc;
 
+int sc_dot_u4_q8(uvec4 r0, uvec4 r1, BlockQ8_1 x) {
+    return dotPacked4x8EXT(int(r0.x), int(x.qs[0])) + dotPacked4x8EXT(int(r0.y), int(x.qs[1]))
+         + dotPacked4x8EXT(int(r0.z), int(x.qs[2])) + dotPacked4x8EXT(int(r0.w), int(x.qs[3]))
+         + dotPacked4x8EXT(int(r1.x), int(x.qs[4])) + dotPacked4x8EXT(int(r1.y), int(x.qs[5]))
+         + dotPacked4x8EXT(int(r1.z), int(x.qs[6])) + dotPacked4x8EXT(int(r1.w), int(x.qs[7]));
+}
+
+void dot_q4k_q5k_pair_m4(
+    uint64_t w_bda, uint row, uint pair, uint n_blk, uint n_sb, uint M, BlockQ8_1Buf X,
+    out float a0, out float a1, out float a2, out float a3
+) {
+    a0 = 0.0; a1 = 0.0; a2 = 0.0; a3 = 0.0;
+    uint blk = row * n_blk + (pair >> 2u);
+    uint is0 = (pair & 3u) << 1u;
+    uint is1 = is0 | 1u;
+    uint sb0 = pair << 1u;
+    uint sb1 = sb0 | 1u;
+    U32Vec4Buf W4 = U32Vec4Buf(w_bda);
+    float dw, dmin;
+    uint sc0, mn0, sc1, mn1;
+    uvec4 lo0, lo1, hi0, hi1;
+    if (EXP_CLASS == 1u) {
+        BlockQ5_KBuf W5 = BlockQ5_KBuf(w_bda);
+        dw   = float(W5.b[blk].d);
+        dmin = float(W5.b[blk].dmin);
+        sc_get_scale_min_k4(is0, W5.b[blk].scales, sc0, mn0);
+        sc_get_scale_min_k4(is1, W5.b[blk].scales, sc1, mn1);
+        uint h4_idx = blk * 11u + 1u;
+        uint q4_idx = blk * 11u + 3u + is0;
+        uvec4 qh0 = W4.d[h4_idx];
+        uvec4 qh1 = W4.d[h4_idx + 1u];
+        uvec4 qs0 = W4.d[q4_idx];
+        uvec4 qs1 = W4.d[q4_idx + 1u];
+        lo0 = (qs0 & uvec4(0x0F0F0F0Fu)) | (((qh0 >> is0) & uvec4(0x01010101u)) << 4u);
+        lo1 = (qs1 & uvec4(0x0F0F0F0Fu)) | (((qh1 >> is0) & uvec4(0x01010101u)) << 4u);
+        hi0 = ((qs0 >> 4u) & uvec4(0x0F0F0F0Fu)) | (((qh0 >> is1) & uvec4(0x01010101u)) << 4u);
+        hi1 = ((qs1 >> 4u) & uvec4(0x0F0F0F0Fu)) | (((qh1 >> is1) & uvec4(0x01010101u)) << 4u);
+    } else {
+        BlockQ4_KBuf W = BlockQ4_KBuf(w_bda);
+        dw   = float(W.b[blk].d);
+        dmin = float(W.b[blk].dmin);
+        sc_get_scale_min_k4(is0, W.b[blk].scales, sc0, mn0);
+        sc_get_scale_min_k4(is1, W.b[blk].scales, sc1, mn1);
+        uint q4_idx = blk * 9u + 1u + is0;
+        uvec4 raw0 = W4.d[q4_idx];
+        uvec4 raw1 = W4.d[q4_idx + 1u];
+        lo0 = raw0 & uvec4(0x0F0F0F0Fu);
+        lo1 = raw1 & uvec4(0x0F0F0F0Fu);
+        hi0 = (raw0 >> 4u) & uvec4(0x0F0F0F0Fu);
+        hi1 = (raw1 >> 4u) & uvec4(0x0F0F0F0Fu);
+    }
+    float ds0 = dw * float(sc0), ms0 = dmin * float(mn0);
+    float ds1 = dw * float(sc1), ms1 = dmin * float(mn1);
+    BlockQ8_1 xl0 = X.b[sb0];
+    BlockQ8_1 xh0 = X.b[sb1];
+    a0 = (ds0 * float(xl0.d) * float(sc_dot_u4_q8(lo0, lo1, xl0)) - ms0 * float(xl0.s))
+       + (ds1 * float(xh0.d) * float(sc_dot_u4_q8(hi0, hi1, xh0)) - ms1 * float(xh0.s));
+    if (MAX_M > 1u && M > 1u) {
+        BlockQ8_1 xl1 = X.b[n_sb + sb0];
+        BlockQ8_1 xh1 = X.b[n_sb + sb1];
+        a1 = (ds0 * float(xl1.d) * float(sc_dot_u4_q8(lo0, lo1, xl1)) - ms0 * float(xl1.s))
+           + (ds1 * float(xh1.d) * float(sc_dot_u4_q8(hi0, hi1, xh1)) - ms1 * float(xh1.s));
+    }
+    if (MAX_M > 2u && M > 2u) {
+        BlockQ8_1 xl2 = X.b[2u * n_sb + sb0];
+        BlockQ8_1 xh2 = X.b[2u * n_sb + sb1];
+        a2 = (ds0 * float(xl2.d) * float(sc_dot_u4_q8(lo0, lo1, xl2)) - ms0 * float(xl2.s))
+           + (ds1 * float(xh2.d) * float(sc_dot_u4_q8(hi0, hi1, xh2)) - ms1 * float(xh2.s));
+    }
+    if (MAX_M > 3u && M > 3u) {
+        BlockQ8_1 xl3 = X.b[3u * n_sb + sb0];
+        BlockQ8_1 xh3 = X.b[3u * n_sb + sb1];
+        a3 = (ds0 * float(xl3.d) * float(sc_dot_u4_q8(lo0, lo1, xl3)) - ms0 * float(xl3.s))
+           + (ds1 * float(xh3.d) * float(sc_dot_u4_q8(hi0, hi1, xh3)) - ms1 * float(xh3.s));
+    }
+}
+
 void dot_q4k_m4(
     uint64_t w_bda, uint row, uint sb, uint n_blk, uint M,
     BlockQ8_1 x0, BlockQ8_1 x1, BlockQ8_1 x2, BlockQ8_1 x3,
@@ -483,6 +560,49 @@ void main() {
     F32Buf       O = F32Buf(out_bda);
     uint n_sb  = pc.ff_dim >> 5u;
     uint n_blk = pc.ff_dim >> 8u;
+
+    /* Pair-based Q4_K / Q5_K fast path: 8 lanes/row (4 rows/subgroup, 8 rows/WG), 0 duplicate loads! */
+    if ((EXP_CLASS == 0u || EXP_CLASS == 1u || EXP_CLASS == 3u) && n_sb == 16u && sg_sz == 32u) {
+        uint row_in_sg = lane >> 3u; /* 0..3 */
+        uint pair      = lane & 7u;  /* 0..7 */
+        uint row       = gl_WorkGroupID.x * (num_sg * 4u) + sg_id * 4u + row_in_sg;
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        if (row < pc.hidden) {
+            dot_q4k_q5k_pair_m4(down_bda, row, pair, n_blk, n_sb, M, X, d0, d1, d2, d3);
+        }
+        d0 += subgroupShuffleXor(d0, 4u);
+        d0 += subgroupShuffleXor(d0, 2u);
+        d0 += subgroupShuffleXor(d0, 1u);
+        if (MAX_M > 1u && M > 1u) {
+            d1 += subgroupShuffleXor(d1, 4u);
+            d1 += subgroupShuffleXor(d1, 2u);
+            d1 += subgroupShuffleXor(d1, 1u);
+        }
+        if (MAX_M > 2u && M > 2u) {
+            d2 += subgroupShuffleXor(d2, 4u);
+            d2 += subgroupShuffleXor(d2, 2u);
+            d2 += subgroupShuffleXor(d2, 1u);
+        }
+        if (MAX_M > 3u && M > 3u) {
+            d3 += subgroupShuffleXor(d3, 4u);
+            d3 += subgroupShuffleXor(d3, 2u);
+            d3 += subgroupShuffleXor(d3, 1u);
+        }
+        if (pair == 0u && row < pc.hidden) {
+            if (accum != 0u) {
+                O.d[row] += d0 * rw0;
+                if (MAX_M > 1u && M > 1u) O.d[pc.hidden + row]      += d1 * rw1;
+                if (MAX_M > 2u && M > 2u) O.d[2u * pc.hidden + row] += d2 * rw2;
+                if (MAX_M > 3u && M > 3u) O.d[3u * pc.hidden + row] += d3 * rw3;
+            } else {
+                O.d[row] = d0 * rw0;
+                if (MAX_M > 1u && M > 1u) O.d[pc.hidden + row]      = d1 * rw1;
+                if (MAX_M > 2u && M > 2u) O.d[2u * pc.hidden + row] = d2 * rw2;
+                if (MAX_M > 3u && M > 3u) O.d[3u * pc.hidden + row] = d3 * rw3;
+            }
+        }
+        return;
+    }
 
     if (n_sb <= 16u && sg_sz == 32u) {
         uint half_id = lane >> 4u;

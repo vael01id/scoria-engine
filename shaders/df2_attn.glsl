@@ -45,6 +45,9 @@ layout(push_constant) uniform Push {
 
 shared float s_sg[8];
 shared float s_head[128];
+shared float s_m[4];
+shared float s_l[4];
+shared vec4  s_o[4][32];
 
 float wg_sum_128(float v) {
     float sg = subgroupAdd(v);
@@ -122,18 +125,79 @@ void main() {
         return;
     }
 
-    /* mode == 2: Causal sliding-window GQA attention */
+    /* mode == 2: Causal sliding-window GQA attention (4-subgroup Split-K, 1 barrier total!) */
     if (h >= pc.n_q) return;
+    F32Vec4Buf Q4  = F32Vec4Buf(pc.in_bda);
+    F32Vec4Buf KB4 = F32Vec4Buf(pc.aux0_bda);
+    F32Vec4Buf VB4 = F32Vec4Buf(pc.aux1_bda);
+    U32Vec2Buf KC4 = U32Vec2Buf(pc.kv_cache_bda);
+    U32Vec2Buf VC4 = U32Vec2Buf(pc.vc_cache_bda);
+    F32Vec4Buf O4  = F32Vec4Buf(pc.out_bda);
+
+    uint sg_id = gl_SubgroupID;
+    uint lane  = gl_SubgroupInvocationID;
+    uint num_sg = gl_NumSubgroups;
+    uint kv_h  = h / (pc.n_q / pc.n_kv);
+    uint q_pos = pc.pos0 + m;
+    uint k_beg = (q_pos + 1u > pc.window) ? (q_pos + 1u - pc.window) : 0u;
+
+    if (gl_SubgroupSize == 32u && D_h == 128u && num_sg == 4u) {
+        vec4 q_val = Q4.d[((m * pc.n_q + h) * 32u) + lane];
+        float m_run = -3.402823466e+38;
+        float l_run = 0.0;
+        vec4  o_acc = vec4(0.0);
+
+        for (uint kp = k_beg + sg_id; kp <= q_pos; kp += 4u) {
+            vec4 k_val, v_val;
+            if (kp < pc.pos0) {
+                uint slot = kp % pc.window;
+                uint c_idx = (slot * pc.n_kv + kv_h) * 32u + lane;
+                uvec2 kh = KC4.d[c_idx];
+                uvec2 vh = VC4.d[c_idx];
+                k_val = vec4(unpackHalf2x16(kh.x), unpackHalf2x16(kh.y));
+                v_val = vec4(unpackHalf2x16(vh.x), unpackHalf2x16(vh.y));
+            } else {
+                uint bm = kp - pc.pos0;
+                uint b_idx = (bm * pc.n_kv + kv_h) * 32u + lane;
+                k_val = KB4.d[b_idx];
+                v_val = VB4.d[b_idx];
+            }
+            float score = subgroupAdd(dot(q_val, k_val)) * pc.scale;
+            float m_new = max(m_run, score);
+            float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;
+            float p     = exp(score - m_new);
+            o_acc = o_acc * alpha + p * v_val;
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+        }
+        if (lane == 0u) { s_m[sg_id] = m_run; s_l[sg_id] = l_run; }
+        s_o[sg_id][lane] = o_acc;
+        barrier();
+        if (sg_id == 0u) {
+            float gm = -3.402823466e+38;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (s_l[s] > 0.0 && s_m[s] > gm) gm = s_m[s];
+            }
+            float gl = 0.0;
+            vec4  go = vec4(0.0);
+            for (uint s = 0u; s < 4u; ++s) {
+                if (s_l[s] > 0.0) {
+                    float w = exp(s_m[s] - gm);
+                    gl += s_l[s] * w;
+                    go += s_o[s][lane] * w;
+                }
+            }
+            O4.d[((m * pc.n_q + h) * 32u) + lane] = (gl > 0.0) ? (go / gl) : vec4(0.0);
+        }
+        return;
+    }
+
     F32Buf Q  = F32Buf(pc.in_bda);
     F32Buf KB = F32Buf(pc.aux0_bda);
     F32Buf VB = F32Buf(pc.aux1_bda);
     F16Buf KC = F16Buf(pc.kv_cache_bda);
     F16Buf VC = F16Buf(pc.vc_cache_bda);
     F32Buf O  = F32Buf(pc.out_bda);
-
-    uint kv_h  = h / (pc.n_q / pc.n_kv);
-    uint q_pos = pc.pos0 + m;
-    uint k_beg = (q_pos + 1u > pc.window) ? (q_pos + 1u - pc.window) : 0u;
 
     float q_val = Q.d[(m * pc.n_q + h) * D_h + tid];
     float m_run = -3.402823466e+38;

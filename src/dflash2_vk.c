@@ -111,6 +111,12 @@ static void cmd_gemm_quant(sc_df2_vk_t *df2, VkCommandBuffer cmd,
         .scale = 1.0f,
         .pad   = 0U
     };
+    if (w->ggml_type == SC_TYPE_Q4_K && w->K == 2048U && M >= 2U &&
+        df2->p_gemm_q4_k_lds.pipeline != VK_NULL_HANDLE) {
+        const uint32_t gx_lds = (w->N + 15U) / 16U;
+        sc_vk_cmd_dispatch(cmd, &df2->p_gemm_q4_k_lds, &pc, gx_lds, 1U, 1U);
+        return;
+    }
     const sc_vk_pipeline_t *pipe = (w->ggml_type == SC_TYPE_Q4_K)
                                  ? &df2->p_gemm_q4_k
                                  : &df2->p_gemm_q8_0;
@@ -393,6 +399,7 @@ int sc_df2_vk_init(
     bool ok = true;
     ok &= load_spv(vk, dir, "quantize_q8_1.spv",    sizeof(df2_pc_quant_t),  32U, &out->p_quant_q8_1);
     ok &= load_spv(vk, dir, "gemm_q4_k.spv",        sizeof(df2_pc_matvec_t), 32U, &out->p_gemm_q4_k);
+    ok &= load_spv(vk, dir, "gemm_q4_k_lds.spv",    sizeof(df2_pc_matvec_t), 32U, &out->p_gemm_q4_k_lds);
     ok &= load_spv(vk, dir, "gemm_q8_0.spv",        sizeof(df2_pc_matvec_t), 32U, &out->p_gemm_q8_0);
     ok &= load_spv(vk, dir, "matvec_f16.spv",       sizeof(df2_pc_matvec_t), 32U, &out->p_mv_f16);
     ok &= load_spv(vk, dir, "df2_grouped_conv.spv", sizeof(df2_pc_conv_t),   32U, &out->p_df2_conv);
@@ -558,6 +565,7 @@ void sc_df2_vk_destroy(sc_df2_vk_t *df2) {
     if (df2->vk) {
         sc_vk_pipeline_destroy(df2->vk, &df2->p_quant_q8_1);
         sc_vk_pipeline_destroy(df2->vk, &df2->p_gemm_q4_k);
+        sc_vk_pipeline_destroy(df2->vk, &df2->p_gemm_q4_k_lds);
         sc_vk_pipeline_destroy(df2->vk, &df2->p_gemm_q8_0);
         sc_vk_pipeline_destroy(df2->vk, &df2->p_mv_f16);
         sc_vk_pipeline_destroy(df2->vk, &df2->p_df2_conv);
