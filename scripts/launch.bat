@@ -96,12 +96,12 @@ if /I "%SCORIA_USE_DFLASH2%"=="id" if exist "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2
     set "DFLASH2_PACK=ID-v2-Q4_K"
     goto :df2_done
 )
-if not /I "%SCORIA_USE_DFLASH2%"=="base" if exist "%MODEL_DIR%\dflash2_bb_q4k.scdf2" (
+if /I not "%SCORIA_USE_DFLASH2%"=="base" if exist "%MODEL_DIR%\dflash2_bb_q4k.scdf2" (
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_bb_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
     set "DFLASH2_PACK=BE-Q4_K"
     goto :df2_done
 )
-if not /I "%SCORIA_USE_DFLASH2%"=="base" if exist "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" (
+if /I not "%SCORIA_USE_DFLASH2%"=="base" if exist "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" (
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
     set "DFLASH2_PACK=ID-v2-Q4_K"
     goto :df2_done
