@@ -99,7 +99,7 @@ class Q8FrozenLMHead:
                     t_logit[mask] = lg[mask, idx]
             return m_all + torch.log(s_all.clamp_min(1e-30)), t_logit
 
-        # Exact memory-saving custom autograd for full-vocab CE wrt pred_h!
+        # Exact memory-saving custom autograd for full-vocab CE wrt pred_h (FP32 accum)
         return _ChunkedQ8CE.apply(pred_h, targets, weights, self, vocab_chunk), None, None
 
 
@@ -337,6 +337,8 @@ class DFlash2Trainable(nn.Module):
             sw = F.silu(ly.gate_proj(hm)) * ly.up_proj(hm)
             sub_m = ly.down_proj(sw)
             x = ly.mlp_conv.apply(sub_m, md, side=1)
+            if not torch.isfinite(x).all():
+                raise RuntimeError(f"Non-finite activation at DF2 layer {l_idx} (max_res={res.abs().max().item():.2f})")
 
         out = rms_norm(res + x, self.norm)
         return out[:, 1:, :]  # [B, 7, H] predicted hidden states for masked slots 1..7
@@ -409,14 +411,18 @@ def main():
     ap.add_argument("--lora-alpha", type=float, default=64.0)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--vocab-chunk", type=int, default=16384)
+    ap.add_argument("--amp-fp16", action="store_true", help="Enable FP16 autocast (off by default to prevent DF2 overflow)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.float16 if device.type == "cuda" else torch.float32
-    print(f"Device={device} amp_dtype={amp_dtype} lora_r={args.lora_r} ctx_len={args.ctx_len}")
+    use_amp = bool(args.amp_fp16 and device.type == "cuda")
+    amp_dtype = torch.float16 if use_amp else torch.float32
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+    print(f"Device={device} amp_dtype={amp_dtype} use_amp={use_amp} lora_r={args.lora_r} ctx_len={args.ctx_len}")
 
     base_st = find_file(args.data_dir, "model.safetensors")
     tgt_st = find_file(args.data_dir, "target_q8_embed_lm.safetensors")
@@ -489,13 +495,25 @@ def main():
             blk_emb = mask_emb.view(1, 1, HIDDEN).expand(B, BLOCK_SIZE, HIDDEN).clone()
             blk_emb[:, 0, :] = a_emb
 
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 pred_h = model.forward_blocks(t_ctx, t_cpos, blk_emb, t_bpos, t_cmask)  # [B, 7, H]
+
+            if ep == 0 and step == 0 and micro == 0:
+                print(
+                    f"[diag] ctx_ok={bool(torch.isfinite(t_ctx).all())} "
+                    f"emb_ok={bool(torch.isfinite(a_emb).all())} "
+                    f"pred_ok={bool(torch.isfinite(pred_h).all())} "
+                    f"pred_max={pred_h.detach().abs().max().item():.3f} "
+                    f"pred_rms={pred_h.detach().float().pow(2).mean().sqrt().item():.3f}",
+                    flush=True,
+                )
 
             w_flat = slot_w.unsqueeze(0).expand(B, BLOCK_SIZE - 1).reshape(-1)
             loss = lm_head.chunked_ce_loss(
-                pred_h.reshape(-1, HIDDEN), t_tgt.reshape(-1), w_flat, vocab_chunk=args.vocab_chunk
+                pred_h.reshape(-1, HIDDEN).float(), t_tgt.reshape(-1), w_flat, vocab_chunk=args.vocab_chunk
             )[0]
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite loss at ep={ep+1} step={step} micro={micro} (pred_max={pred_h.detach().abs().max().item():.3f})")
             (loss / args.grad_accum).backward()
             running += float(loss.item())
             micro += 1
