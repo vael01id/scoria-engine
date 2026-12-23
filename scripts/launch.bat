@@ -88,20 +88,34 @@ if "%SHADOW_PACK%"=="none" (
     )
 )
 
-if not defined SCORIA_DF2_CONF set "SCORIA_DF2_CONF=0.25"
+if not defined SCORIA_DF2_CONF set "SCORIA_DF2_CONF=0.35"
 set "DFLASH2_PACK=none"
-if not "%SCORIA_USE_DFLASH2%"=="0" (
-    if not "%SCORIA_USE_DFLASH2%"=="base" if exist "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" (
-        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
-        set "DFLASH2_PACK=ID-v2-Q4_K"
-    ) else if exist "%MODEL_DIR%\dflash2_q4k.scdf2" (
-        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
-        set "DFLASH2_PACK=Q4_K"
-    ) else if exist "%MODEL_DIR%\dflash2_q8.scdf2" (
-        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_q8.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
-        set "DFLASH2_PACK=Q8_0"
-    )
+if "%SCORIA_USE_DFLASH2%"=="0" goto :df2_done
+if /I "%SCORIA_USE_DFLASH2%"=="id" if exist "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
+    set "DFLASH2_PACK=ID-v2-Q4_K"
+    goto :df2_done
 )
+if not /I "%SCORIA_USE_DFLASH2%"=="base" if exist "%MODEL_DIR%\dflash2_bb_q4k.scdf2" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_bb_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
+    set "DFLASH2_PACK=BE-Q4_K"
+    goto :df2_done
+)
+if not /I "%SCORIA_USE_DFLASH2%"=="base" if exist "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
+    set "DFLASH2_PACK=ID-v2-Q4_K"
+    goto :df2_done
+)
+if exist "%MODEL_DIR%\dflash2_q4k.scdf2" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_q4k.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
+    set "DFLASH2_PACK=Q4_K"
+    goto :df2_done
+)
+if exist "%MODEL_DIR%\dflash2_q8.scdf2" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --dflash2 "%MODEL_DIR%\dflash2_q8.scdf2" --dflash2-conf-thresh %SCORIA_DF2_CONF%"
+    set "DFLASH2_PACK=Q8_0"
+)
+:df2_done
 
 echo [Scoria] %SCORIA_BANNER%
 echo [Scoria] Model: "%SHARD1%" (%PREFIX%, stripe=%STRIPE_PACK%, shadow=%SHADOW_PACK%, dflash2=%DFLASH2_PACK%, cache="%CACHE_DIR%")
