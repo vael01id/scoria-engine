@@ -2653,6 +2653,8 @@ static void print_usage(void) {
         "  --ssm-q5k-fallback       Keep DeltaNet attn_qkv_gate/ssm_out in Q5_K under hybrid-q4\n"
         "  --lm-q4k                 P5-3 opt-in Q4_K SOA LM head (-18.2%% output.weight size)\n"
         "  --lm-lora <path.sclm>    Opt-in target lm_head LoRA (default OFF/lossless)\n"
+        "  --lora <path.sclora>     Opt-in attention q/k/v/o LoRA (default OFF/lossless)\n"
+        "  --lora-scale <f>         Multiplier for --lora adapter scale (default 1.0)\n"
         "  --hc-q4k                 Opt-in Q4_K SOA hc_*_up weights (-80 MiB backbone/tok)\n"
         "  --mtp <k>                MTP speculative draft depth 0..5 (default 0)\n"
         "  --dflash2 <path.scdf2>   DF-3 DFlash2 block-diffusion speculative drafter\n"
@@ -3360,6 +3362,11 @@ int main(int argc, char **argv) {
             ecfg.lm_q4k = true;
         } else if (strcmp(argv[i], "--lm-lora") == 0 && i + 1 < argc) {
             ecfg.lm_lora_path = argv[++i];
+        } else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) {
+            ecfg.attn_lora_path = argv[++i];
+        } else if (strcmp(argv[i], "--lora-scale") == 0 && i + 1 < argc) {
+            ecfg.attn_lora_scale = (float)atof(argv[++i]);
+            ecfg.attn_lora_scale_set = true;
         } else if (strcmp(argv[i], "--hc-q4k") == 0) {
             ecfg.hc_q4k = true;
         } else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) {

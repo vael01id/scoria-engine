@@ -811,6 +811,49 @@ int main(void) {
         (void)turn3_prompt_len;
     }
 
+    /* Test chat_template_kwargs.reasoning_effort & enable_thinking (Track 2) */
+    {
+        http_resp_t r;
+        mock.create_snap = false;
+        const char *req_default =
+            "{\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", req_default, &r), "effort default failed");
+        CHECK(r.status_code == 200, "effort default status %d", r.status_code);
+        http_resp_free(&r);
+        CHECK(strstr(mock.last_prompt_text, "Reasoning effort is set to") == NULL,
+              "default omitted must stay byte-identical (got: %s)", mock.last_prompt_text);
+
+        const char *req_low =
+            "{\"stream\":false,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"},"
+            "\"messages\":[{\"role\":\"system\",\"content\":\"Be brief\"},{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", req_low, &r), "effort low failed");
+        CHECK(r.status_code == 200, "effort low status %d", r.status_code);
+        http_resp_free(&r);
+        CHECK(strstr(mock.last_prompt_text, "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief<|im_end|>\n") != NULL,
+              "effort low prompt mismatch: %s", mock.last_prompt_text);
+        CHECK(strstr(mock.last_prompt_text, "<|im_start|>assistant\n<think>") != NULL &&
+              strstr(mock.last_prompt_text, "<think></think>") == NULL,
+              "effort low should keep <think> open");
+
+        const char *req_off =
+            "{\"stream\":false,\"chat_template_kwargs\":{\"enable_thinking\":false},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", req_off, &r), "effort off failed");
+        CHECK(r.status_code == 200, "effort off status %d", r.status_code);
+        http_resp_free(&r);
+        CHECK(strstr(mock.last_prompt_text, "Reasoning effort is set to off.<|im_end|>\n") != NULL,
+              "effort off system mismatch: %s", mock.last_prompt_text);
+        CHECK(strstr(mock.last_prompt_text, "<think></think>") != NULL,
+              "effort off should close <think></think>");
+
+        const char *req_bad =
+            "{\"stream\":false,\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"xhigh\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", req_bad, &r), "effort conflict req failed");
+        CHECK(r.status_code == 400, "effort conflict expected 400, got %d", r.status_code);
+        http_resp_free(&r);
+    }
+
     /* Clean shutdown & verify 0 leaked snapshots */
     sc_http_server_stop(srv);
     DWORD wr = WaitForSingleObject(th, 5000);

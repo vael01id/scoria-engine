@@ -524,6 +524,7 @@ typedef struct {
     size_t           n_tools;
     sc_chat_params_t params;
     char            *stop_storage[SC_HTTP_MAX_STOP_SEQS];
+    char             reasoning_effort[16];
 } chat_req_t;
 
 static void chat_req_free(chat_req_t *r) {
@@ -808,6 +809,7 @@ static bool parse_chat_request(const char *body, size_t body_len,
     sb_init(&key);
     sb_init(&val);
     bool ok = false;
+    int  enable_thinking = -1;
 
     j_ws(&c);
     if (c.p < c.end && *c.p == '}') { c.p++; goto done; }
@@ -968,6 +970,57 @@ static bool parse_chat_request(const char *body, size_t body_len,
             } else {
                 goto done;
             }
+        } else if (key.data && strcmp(key.data, "chat_template_kwargs") == 0) {
+            if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
+                c.p += 4;
+            } else if (c.p < c.end && *c.p == '{') {
+                c.p++;
+                j_ws(&c);
+                if (c.p < c.end && *c.p == '}') {
+                    c.p++;
+                } else {
+                    for (;;) {
+                        if (!j_parse_string(&c, &val)) goto done;
+                        j_ws(&c);
+                        if (c.p >= c.end || *c.p != ':') goto done;
+                        c.p++;
+                        j_ws(&c);
+                        if (val.data && strcmp(val.data, "reasoning_effort") == 0) {
+                            if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
+                                c.p += 4;
+                            } else if (j_parse_string(&c, &val)) {
+                                const char *ev = val.data ? val.data : "";
+                                if (strcmp(ev, "xhigh") != 0 && strcmp(ev, "high") != 0 &&
+                                    strcmp(ev, "low") != 0 && strcmp(ev, "off") != 0) goto done;
+                                snprintf(r->reasoning_effort, sizeof(r->reasoning_effort), "%s", ev);
+                            } else {
+                                goto done;
+                            }
+                        } else if (val.data && strcmp(val.data, "enable_thinking") == 0) {
+                            if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
+                                c.p += 4;
+                            } else if (c.end - c.p >= 4 && memcmp(c.p, "true", 4) == 0) {
+                                c.p += 4;
+                                enable_thinking = 1;
+                            } else if (c.end - c.p >= 5 && memcmp(c.p, "false", 5) == 0) {
+                                c.p += 5;
+                                enable_thinking = 0;
+                            } else {
+                                goto done;
+                            }
+                        } else {
+                            if (!j_skip_value(&c, 0, NULL, NULL)) goto done;
+                        }
+                        j_ws(&c);
+                        if (c.p >= c.end) goto done;
+                        if (*c.p == ',') { c.p++; continue; }
+                        if (*c.p == '}') { c.p++; break; }
+                        goto done;
+                    }
+                }
+            } else {
+                goto done;
+            }
         } else {
             if (!j_skip_value(&c, 0, NULL, NULL)) goto done;
         }
@@ -983,6 +1036,21 @@ static bool parse_chat_request(const char *body, size_t body_len,
         j_ws(&c);
         if (c.p != c.end || r->n_msgs == 0) ok = false;
     }
+    if (ok) {
+        if (enable_thinking == 0) {
+            if (r->reasoning_effort[0] != '\0' && strcmp(r->reasoning_effort, "off") != 0) {
+                ok = false;
+            } else {
+                snprintf(r->reasoning_effort, sizeof(r->reasoning_effort), "off");
+            }
+        } else if (enable_thinking == 1) {
+            if (strcmp(r->reasoning_effort, "off") == 0) {
+                ok = false;
+            } else if (r->reasoning_effort[0] == '\0') {
+                snprintf(r->reasoning_effort, sizeof(r->reasoning_effort), "high");
+            }
+        }
+    }
 
 done:
     sb_free(&key);
@@ -997,17 +1065,26 @@ static bool render_qwen4_chatml(const chat_req_t *r, bool no_think, sb_t *out) {
     sb_clear(out);
     size_t i = 0;
     bool has_sys = (r->n_msgs > 0 && strcmp(r->msgs[0].role, "system") == 0);
+    bool has_effort = (r->reasoning_effort[0] != '\0');
+    bool gen_no_think = has_effort ? (strcmp(r->reasoning_effort, "off") == 0) : no_think;
 
-    if (has_sys || r->n_tools > 0) {
+    if (has_effort || has_sys || r->n_tools > 0) {
         sb_append_str(out, "<|im_start|>system\n");
-        if (has_sys) {
-            if (r->msgs[0].content) sb_append_str(out, r->msgs[0].content);
+        bool sys_written = false;
+        if (has_effort) {
+            sb_append_str(out, "Reasoning effort is set to ");
+            sb_append_str(out, r->reasoning_effort);
+            sb_append_ch(out, '.');
+            sys_written = true;
+        } else if (has_sys) {
+            if (r->msgs[0].content && r->msgs[0].content[0] != '\0') {
+                sb_append_str(out, r->msgs[0].content);
+                sys_written = true;
+            }
             i = 1;
         }
         if (r->n_tools > 0) {
-            if (has_sys && r->msgs[0].content && r->msgs[0].content[0] != '\0') {
-                sb_append_str(out, "\n\n");
-            }
+            if (sys_written) sb_append_str(out, "\n\n");
             sb_append_str(out,
                 "# Tools\n\n"
                 "You may call one or more functions to assist with the user query.\n\n"
@@ -1081,8 +1158,8 @@ static bool render_qwen4_chatml(const chat_req_t *r, bool no_think, sb_t *out) {
         }
     }
 
-    sb_append_str(out, no_think ? "<|im_start|>assistant\n<think></think>"
-                                : "<|im_start|>assistant\n<think>");
+    sb_append_str(out, gen_no_think ? "<|im_start|>assistant\n<think></think>"
+                                    : "<|im_start|>assistant\n<think>");
     return !out->oom;
 }
 

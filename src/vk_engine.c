@@ -399,6 +399,20 @@ typedef struct {
 
 #define SC_LM_LORA_MAGIC 0x4D4C4353U
 #define SC_LM_LORA_MAX_M 64U
+#define SC_ATTN_LORA_MAGIC 0x524C4353U
+
+typedef struct {
+    VkDeviceAddress a_bda;
+    VkDeviceAddress b_bda;
+    uint32_t        N;
+    uint32_t        K;
+    uint32_t        R;
+    uint32_t        pad;
+} sc_attn_lora_proj_t;
+
+typedef struct {
+    sc_attn_lora_proj_t p[4]; /* 0=q, 1=k, 2=v, 3=o */
+} sc_attn_lora_layer_t;
 
 typedef struct {
     uint64_t src_bda[3];
@@ -808,6 +822,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_lm_topk_q4k_soa[3], p_lm_topk_q4k_soa_w64[3];
     sc_vk_pipeline_t   p_lm_topk_q5k[3], p_lm_topk_q5k_w64[3];
     sc_vk_pipeline_t   p_lm_lora_add;
+    sc_vk_pipeline_t   p_lora_add_f16;
     sc_vk_pipeline_t   p_lm_argmax_q4k_lora[3], p_lm_argmax_q4k_w64_lora[3];
     sc_vk_pipeline_t   p_lm_argmax_q4k_soa_lora[3], p_lm_argmax_q4k_soa_w64_lora[3];
     sc_vk_pipeline_t   p_lm_argmax_q5k_lora[3], p_lm_argmax_q5k_w64_lora[3];
@@ -1009,6 +1024,12 @@ struct sc_engine {
     uint32_t           lm_lora_rank;
     float              lm_lora_scale;
     bool               lm_lora_loaded;
+    /* Track 2 opt-in attention q/k/v/o LoRA (.sclora, zero alloc when NULL) */
+    sc_vk_slab_t       attn_lora_slab;
+    VkDeviceAddress    attn_lora_z_bda[3];
+    sc_attn_lora_layer_t attn_lora[SC_N_LAYERS];
+    float              attn_lora_scale;
+    bool               attn_lora_loaded;
     bool               df2_governor;
     bool               df2_turbo;
     float              df2_al_ema;
@@ -2440,6 +2461,71 @@ static void cmd_lm_lora_add_y(
         .scale = eng->lm_lora_scale
     };
     sc_vk_cmd_dispatch(cmd, &eng->p_lm_lora_add, &pc, (eng->lm_lora_vocab + 255U) >> 8U, M, 1U);
+}
+
+static void cmd_attn_lora_qkv(
+    const sc_engine_t *eng,
+    VkCommandBuffer    cmd,
+    uint32_t           il,
+    VkDeviceAddress    x_f32,
+    VkDeviceAddress    q_out,
+    VkDeviceAddress    k_out,
+    VkDeviceAddress    v_out,
+    uint32_t           M
+) {
+    if (!eng->attn_lora_loaded || il >= SC_N_LAYERS || M == 0U || M > SC_PF_SUB) return;
+    const sc_attn_lora_layer_t *al = &eng->attn_lora[il];
+    const VkDeviceAddress ys[3] = { q_out, k_out, v_out };
+    bool any = false;
+    for (uint32_t p = 0U; p < 3U; ++p) {
+        const sc_attn_lora_proj_t *pr = &al->p[p];
+        if (!pr->a_bda) continue;
+        pc_lm_lora_t pc = {
+            .a_bda = pr->a_bda, .b_bda = pr->b_bda,
+            .x_bda = x_f32, .z_bda = eng->attn_lora_z_bda[p], .y_bda = ys[p],
+            .N = pr->N, .K = pr->K, .R = pr->R, .M = M, .mode = 0U,
+            .scale = eng->attn_lora_scale
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_lora_add_f16, &pc, pr->R, M, 1U);
+        any = true;
+    }
+    if (!any) return;
+    sc_vk_cmd_barrier_compute(cmd);
+    for (uint32_t p = 0U; p < 3U; ++p) {
+        const sc_attn_lora_proj_t *pr = &al->p[p];
+        if (!pr->a_bda) continue;
+        pc_lm_lora_t pc = {
+            .a_bda = pr->a_bda, .b_bda = pr->b_bda,
+            .x_bda = x_f32, .z_bda = eng->attn_lora_z_bda[p], .y_bda = ys[p],
+            .N = pr->N, .K = pr->K, .R = pr->R, .M = M, .mode = 1U,
+            .scale = eng->attn_lora_scale
+        };
+        sc_vk_cmd_dispatch(cmd, &eng->p_lora_add_f16, &pc, (pr->N + 255U) >> 8U, (M + 7U) >> 3U, 1U);
+    }
+    sc_vk_cmd_barrier_compute(cmd);
+}
+
+static void cmd_attn_lora_o(
+    const sc_engine_t *eng,
+    VkCommandBuffer    cmd,
+    uint32_t           il,
+    VkDeviceAddress    x_f32,
+    VkDeviceAddress    y_out,
+    uint32_t           M
+) {
+    if (!eng->attn_lora_loaded || il >= SC_N_LAYERS || M == 0U || M > SC_PF_SUB) return;
+    const sc_attn_lora_proj_t *pr = &eng->attn_lora[il].p[3];
+    if (!pr->a_bda) return;
+    pc_lm_lora_t pc = {
+        .a_bda = pr->a_bda, .b_bda = pr->b_bda,
+        .x_bda = x_f32, .z_bda = eng->attn_lora_z_bda[0], .y_bda = y_out,
+        .N = pr->N, .K = pr->K, .R = pr->R, .M = M, .mode = 0U,
+        .scale = eng->attn_lora_scale
+    };
+    sc_vk_cmd_dispatch(cmd, &eng->p_lora_add_f16, &pc, pr->R, M, 1U);
+    sc_vk_cmd_barrier_compute(cmd);
+    pc.mode = 1U;
+    sc_vk_cmd_dispatch(cmd, &eng->p_lora_add_f16, &pc, (pr->N + 255U) >> 8U, (M + 7U) >> 3U, 1U);
 }
 
 static void cmd_lm_head_argmax_q4k_ex(
@@ -4423,6 +4509,127 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         fprintf(stderr, "[scoria] lm-lora loaded: %s (vocab=%u hidden=%u r=%u scale=%.4f, %.2f MiB)\n",
                 lp, l_vocab, l_hidden, l_rank, (double)l_scale, (double)tot_sz / 1048576.0);
     }
+
+    if (eng->cfg.attn_lora_path && eng->cfg.attn_lora_path[0] != '\0') {
+        const char *lp = eng->cfg.attn_lora_path;
+        HANDLE hf = CreateFileA(lp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) {
+            set_err(err_buf, err_cap, "lora open failed: %s", lp);
+            return -20;
+        }
+        LARGE_INTEGER fsz = {0};
+        uint32_t hdr[8] = {0};
+        DWORD got = 0;
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 32 ||
+            !ReadFile(hf, hdr, sizeof(hdr), &got, NULL) || got != sizeof(hdr) ||
+            hdr[0] != SC_ATTN_LORA_MAGIC || hdr[1] != 1U) {
+            CloseHandle(hf);
+            set_err(err_buf, err_cap, "lora invalid header: %s", lp);
+            return -20;
+        }
+        const uint32_t n_ent    = hdr[2];
+        const uint32_t max_rank = hdr[3];
+        float f_scale = 0.0f;
+        memcpy(&f_scale, &hdr[4], sizeof(float));
+        const float eff_scale = eng->cfg.attn_lora_scale_set ? (f_scale * eng->cfg.attn_lora_scale) : f_scale;
+        if (n_ent == 0U || n_ent > SC_N_LAYERS * 4U || max_rank == 0U || max_rank > 256U || !isfinite(eff_scale)) {
+            CloseHandle(hf);
+            set_err(err_buf, err_cap, "lora bad meta (n=%u r=%u s=%.3f)", n_ent, max_rank, (double)eff_scale);
+            return -20;
+        }
+        const uint64_t tbl_bytes = (uint64_t)n_ent * 32ULL;
+        if ((uint64_t)fsz.QuadPart <= 32ULL + tbl_bytes) {
+            CloseHandle(hf);
+            set_err(err_buf, err_cap, "lora truncated table: %s", lp);
+            return -20;
+        }
+        const uint64_t payload_bytes = (uint64_t)fsz.QuadPart - 32ULL - tbl_bytes;
+        uint32_t *tbl = (uint32_t *)malloc((size_t)tbl_bytes);
+        if (!tbl || !ReadFile(hf, tbl, (DWORD)tbl_bytes, &got, NULL) || got != (DWORD)tbl_bytes) {
+            free(tbl);
+            CloseHandle(hf);
+            set_err(err_buf, err_cap, "lora read table failed: %s", lp);
+            return -20;
+        }
+        memset(eng->attn_lora, 0, sizeof(eng->attn_lora));
+        uint64_t z_stride = ((uint64_t)SC_PF_SUB * max_rank * 4ULL + 15ULL) & ~15ULL;
+        uint64_t z_off    = (payload_bytes + 15ULL) & ~15ULL;
+        uint64_t tot_sz   = (z_off + 3ULL * z_stride + 4095ULL) & ~4095ULL;
+        for (uint32_t ei = 0U; ei < n_ent; ++ei) {
+            const uint32_t *e = tbl + (size_t)ei * 8U;
+            const uint32_t il = e[0], pj = e[1], N = e[2], K = e[3], R = e[4], a_off = e[6], b_off = e[7];
+            if (il >= eng->hp.n_layers || il >= SC_N_LAYERS || eng->hp.recurrent_layers[il] ||
+                pj >= 4U || R == 0U || R > max_rank || (a_off & 15U) || (b_off & 15U) ||
+                eng->attn_lora[il].p[pj].a_bda != 0ULL) {
+                free(tbl); CloseHandle(hf);
+                set_err(err_buf, err_cap, "lora invalid entry %u (L%u p%u r=%u)", ei, il, pj, R);
+                return -20;
+            }
+            const sc_gpu_layer_t *L = &eng->layers[il];
+            const sc_gpu_mat_t *m = (pj == 0U) ? &L->attn_q : (pj == 1U) ? &L->attn_k
+                                  : (pj == 2U) ? &L->attn_v : &L->attn_output;
+            const uint64_t a_bytes = (uint64_t)R * K * 2ULL;
+            const uint64_t b_bytes = (uint64_t)N * R * 2ULL;
+            if (N != m->ne1 || K != m->ne0 ||
+                (uint64_t)a_off + a_bytes > payload_bytes ||
+                (uint64_t)b_off + b_bytes > payload_bytes) {
+                free(tbl); CloseHandle(hf);
+                set_err(err_buf, err_cap, "lora shape/bounds mismatch L%u p%u (%ux%u vs %ux%u)",
+                        il, pj, N, K, m->ne1, m->ne0);
+                return -20;
+            }
+        }
+        if (!sc_vk_slab_alloc(&eng->vk, tot_sz, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->attn_lora_slab)) {
+            free(tbl); CloseHandle(hf);
+            set_err(err_buf, err_cap, "lora DEVICE_LOCAL alloc (%llu B) failed", (unsigned long long)tot_sz);
+            return -20;
+        }
+        const uint64_t chunk_cap = (eng->staging_slab.size < (16ULL << 20)) ? eng->staging_slab.size : (16ULL << 20);
+        uint64_t f_done = 0ULL;
+        bool ok_io = true;
+        while (f_done < payload_bytes) {
+            uint64_t want = payload_bytes - f_done;
+            if (want > chunk_cap) want = chunk_cap;
+            uint64_t off_in_chunk = 0ULL;
+            while (off_in_chunk < want) {
+                DWORD nread = 0;
+                DWORD req = (DWORD)(want - off_in_chunk);
+                if (!ReadFile(hf, (uint8_t *)eng->staging_slab.mapped + off_in_chunk, req, &nread, NULL) || nread == 0) {
+                    ok_io = false; break;
+                }
+                off_in_chunk += nread;
+            }
+            if (!ok_io || !sc_vk_copy_buffer_sync(&eng->vk, eng->staging_slab.buffer, 0,
+                                                  eng->attn_lora_slab.buffer, f_done, want)) {
+                ok_io = false; break;
+            }
+            f_done += want;
+        }
+        CloseHandle(hf);
+        if (!ok_io) {
+            free(tbl);
+            sc_vk_slab_free(&eng->vk, &eng->attn_lora_slab);
+            set_err(err_buf, err_cap, "lora read/upload failed: %s", lp);
+            return -20;
+        }
+        for (uint32_t ei = 0U; ei < n_ent; ++ei) {
+            const uint32_t *e = tbl + (size_t)ei * 8U;
+            eng->attn_lora[e[0]].p[e[1]] = (sc_attn_lora_proj_t){
+                .a_bda = eng->attn_lora_slab.bda + (uint64_t)e[6],
+                .b_bda = eng->attn_lora_slab.bda + (uint64_t)e[7],
+                .N = e[2], .K = e[3], .R = e[4], .pad = 0U
+            };
+        }
+        free(tbl);
+        for (uint32_t p = 0U; p < 3U; ++p) {
+            eng->attn_lora_z_bda[p] = eng->attn_lora_slab.bda + z_off + (uint64_t)p * z_stride;
+        }
+        eng->attn_lora_scale  = eff_scale;
+        eng->attn_lora_loaded = true;
+        fprintf(stderr, "[scoria] lora loaded: %s (entries=%u max_r=%u scale=%.4f, %.2f MiB)\n",
+                lp, n_ent, max_rank, (double)eff_scale, (double)tot_sz / 1048576.0);
+    }
     return 0;
 }
 
@@ -4528,6 +4735,9 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_mv_f16_dual,  "matvec_f16_dual.spv",   sizeof(pc_mv_f16_dual_t),   32U, NULL);
     if (eng->cfg.lm_lora_path && eng->cfg.lm_lora_path[0] != '\0') {
         LOAD_PIPE(eng->p_lm_lora_add, "lm_lora_add.spv", sizeof(pc_lm_lora_t), 32U, NULL);
+    }
+    if (eng->cfg.attn_lora_path && eng->cfg.attn_lora_path[0] != '\0') {
+        LOAD_PIPE(eng->p_lora_add_f16, "lora_add_f16.spv", sizeof(pc_lm_lora_t), 32U, NULL);
     }
     LOAD_PIPE(eng->p_iq4xs_repack, "iq4xs_repack_soa.spv",  sizeof(pc_iq4xs_repack_t), 32U, NULL);
     LOAD_PIPE(eng->p_hc_up_mix_pf, "hc_up_mix_prefill.spv", sizeof(pc_hc_up_mix_t),     32U, NULL);
@@ -5546,6 +5756,7 @@ static bool eng_expert_is_soa_stripe(const sc_engine_t *eng, uint32_t il, uint32
 static void cmd_qsa_qkv_proj(
     const sc_engine_t    *eng,
     VkCommandBuffer       cmd,
+    uint32_t              il,
     const sc_gpu_layer_t *L,
     VkDeviceAddress       x_f32,
     VkDeviceAddress       x_q8,
@@ -5575,11 +5786,13 @@ static void cmd_qsa_qkv_proj(
             .K = L->attn_q.ne0, .M = M, .pad = 0U
         };
         sc_vk_cmd_dispatch(cmd, p, &pm, (n_tot + rpw - 1U) / rpw, 1U, 1U);
+        cmd_attn_lora_qkv(eng, cmd, il, x_f32, q_out, k_out, v_out, M);
         return;
     }
     cmd_matvec(eng, cmd, &L->attn_q, x_f32, x_q8, q_out, M, 0U, 1.0f);
     cmd_matvec(eng, cmd, &L->attn_k, x_f32, x_q8, k_out, M, 0U, 1.0f);
     cmd_matvec(eng, cmd, &L->attn_v, x_f32, x_q8, v_out, M, 0U, 1.0f);
+    cmd_attn_lora_qkv(eng, cmd, il, x_f32, q_out, k_out, v_out, M);
 }
 
 static bool flush_conv_alt_to_state(sc_engine_t *eng) {
@@ -6451,7 +6664,7 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
                 cmd_matvec(eng, c0, &L->ssm_beta_alpha, eng->bda_cur, eng->bda_cur_q8, eng->bda_b2, M, 0U, 1.0f);
                 sc_vk_cmd_barrier_compute(c0);
             } else {
-                cmd_qsa_qkv_proj(eng, c0, L, eng->bda_cur, eng->bda_cur_q8,
+                cmd_qsa_qkv_proj(eng, c0, il, L, eng->bda_cur, eng->bda_cur_q8,
                                  eng->bda_b0, eng->rb_k_cur_bda, eng->rb_v_cur_bda, M);
             }
             if (vkEndCommandBuffer(c0) != VK_SUCCESS) { all_ok = false; break; }
@@ -6464,6 +6677,7 @@ static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
                 cmd_matvec(eng, c1, &L->ssm_out, eng->bda_b4, ssm_q8 ? eng->bda_tmp_q8 : 0ULL, eng->bda_out, M, 0U, 1.0f);
             } else {
                 cmd_matvec(eng, c1, &L->attn_output, eng->bda_b2, 0ULL, eng->bda_out, M, 0U, 1.0f);
+                cmd_attn_lora_o(eng, c1, il, eng->bda_b2, eng->bda_out, M);
             }
             sc_vk_cmd_barrier_compute(c1);
             cmd_ts_mark(eng, c1, 5U);
@@ -6866,6 +7080,8 @@ void sc_engine_destroy(sc_engine_t *eng) {
     if (eng->df2_vtrim_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->df2_vtrim_slab);
     if (eng->lm_lora_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->lm_lora_slab);
     eng->lm_lora_loaded = false;
+    if (eng->attn_lora_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->attn_lora_slab);
+    eng->attn_lora_loaded = false;
     free(eng->df2_vtrim_ids);
     eng->df2_vtrim_ids = NULL;
     eng->df2_vtrim_n   = 0U;
@@ -6942,6 +7158,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     }
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_f16_dual);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_lm_lora_add);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_lora_add_f16);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_iq4xs_repack);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_hc_up_mix_pf);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_mv_iq4_xs);
@@ -8329,7 +8546,7 @@ static int run_gpu_layer(
         const VkDeviceAddress cur_q8 = eng->bda_cur_q8;
 
         if (!use_cbs) {
-            cmd_qsa_qkv_proj(eng, cmd, L, eng->bda_cur, cur_q8,
+            cmd_qsa_qkv_proj(eng, cmd, il, L, eng->bda_cur, cur_q8,
                              eng->bda_b0, eng->rb_k_cur_bda, eng->rb_v_cur_bda, M);
         }
 
@@ -8518,6 +8735,7 @@ static int run_gpu_layer(
         /* attn_output: b2 -> out (deferred into cb_post_attn when use_post_cb) */
         if (!use_post_cb) {
             cmd_matvec(eng, cmd, &L->attn_output, eng->bda_b2, 0, eng->bda_out, M, 0U, 1.0f);
+            cmd_attn_lora_o(eng, cmd, il, eng->bda_b2, eng->bda_out, M);
             sc_vk_cmd_barrier_compute(cmd);
             cmd_ts_mark(eng, cmd, 5U);
         }
@@ -10865,6 +11083,7 @@ static int forward_prefill_chunk_gpu(
                 cmd_matvec(eng, cmd, &L->attn_q, eng->bda_cur, eng->bda_cur_q8, eng->bda_b0, sm, 0U, 1.0f);
                 cmd_matvec(eng, cmd, &L->attn_k, eng->bda_cur, eng->bda_cur_q8, eng->rb_k_cur_bda, sm, 0U, 1.0f);
                 cmd_matvec(eng, cmd, &L->attn_v, eng->bda_cur, eng->bda_cur_q8, eng->rb_v_cur_bda, sm, 0U, 1.0f);
+                cmd_attn_lora_qkv(eng, cmd, il, eng->bda_cur, eng->bda_b0, eng->rb_k_cur_bda, eng->rb_v_cur_bda, sm);
 
                 uint32_t n_pool_total = (kpool > 0U) ? ((pos + sm) / kpool) : 0U;
                 uint32_t top_k_pools  = (kpool > 0U) ? (hp->idx_top_k / kpool) : 0U;
@@ -11052,6 +11271,7 @@ static int forward_prefill_chunk_gpu(
                 }
                 sc_vk_cmd_barrier_compute(cmd);
                 cmd_matvec(eng, cmd, &L->attn_output, eng->bda_b2, 0ULL, eng->bda_out, sm, 0U, 1.0f);
+                cmd_attn_lora_o(eng, cmd, il, eng->bda_b2, eng->bda_out, sm);
                 sc_vk_cmd_barrier_compute(cmd);
             }
 

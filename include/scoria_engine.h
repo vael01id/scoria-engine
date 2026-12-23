@@ -70,6 +70,9 @@ typedef struct {
     const char *dflash2_vtrim_path;      /* DF-3/4 draft-only VocabTrim table (.bin; "0"=OFF, NULL=auto) */
     bool        dflash2_adapt_k;         /* DF-4 adaptive k_max=4 when al_ema<2.2 (single-pass LM + shorter block) */
     const char *lm_lora_path;            /* Track 1 opt-in target lm_head LoRA (.sclm, NULL = OFF/lossless) */
+    const char *attn_lora_path;          /* Track 2 opt-in attention q/k/v/o LoRA (.sclora, NULL = OFF/lossless) */
+    float       attn_lora_scale;         /* Optional multiplier when attn_lora_scale_set is true */
+    bool        attn_lora_scale_set;
 } sc_engine_config_t;
 
 typedef struct {
