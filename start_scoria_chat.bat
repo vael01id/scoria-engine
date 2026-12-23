@@ -22,13 +22,13 @@ goto :parse_args
 
 set "FAST_ARGS="
 if /I "%CHAT_MODE%"=="fast" (
-    set "FAST_ARGS=--asd-regret 0.15 --ace-thresh 0.15 --ace-min-k 6"
+    set "FAST_ARGS=--asd-regret 0.15 --toll-margin 0.10"
 ) else (
     set "FAST_ARGS=--asd-regret 0.0"
 )
 
 set "SCORIA_BANNER=Interactive Chat TUI (mode=%CHAT_MODE%, ctx=%CTX%, max_tok=%MAX_TOK%, think_budget=%THINK_BUDGET%, cache=%MAX_CACHE_MIB%MiB)"
-set "SCORIA_ARGS=-i --ctx %CTX% --max-cache-mib %MAX_CACHE_MIB% -n %MAX_TOK% --backbone-hybrid-q4 --lm-q4k --mtp 1 --mtp-ace-thresh 0.50 --mtp-min-k 5 --suffix-tree --pld-max-k 16 %FAST_ARGS% --prefetch-markov --cache-policy least-stale --session-affinity --temp 0.6 --top-k 20 --top-p 0.95 --repeat-penalty 1.08 --presence-penalty 0.4 --think-budget %THINK_BUDGET%"
+set "SCORIA_ARGS=-i --ctx %CTX% --max-cache-mib %MAX_CACHE_MIB% -n %MAX_TOK% --backbone-hybrid-q4 --lm-q4k --no-mtp-load --dflash2-governor 0 --suffix-tree --pld-max-k 16 %FAST_ARGS% --prefetch-markov --cache-policy least-stale --session-affinity --temp 0.6 --top-k 20 --top-p 0.95 --repeat-penalty 1.08 --presence-penalty 0.4 --think-budget %THINK_BUDGET%"
 
 call "%~dp0scripts\launch.bat" %PASSTHRU_ARGS%
 if errorlevel 1 pause
