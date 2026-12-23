@@ -73,6 +73,8 @@ typedef struct {
     const char *attn_lora_path;          /* Track 2 opt-in attention q/k/v/o LoRA (.sclora, NULL = OFF/lossless) */
     float       attn_lora_scale;         /* Optional multiplier when attn_lora_scale_set is true */
     bool        attn_lora_scale_set;
+    const char *q4la_path;               /* Track 3b opt-in Qwen4-Lookahead 4-stream HC router (.scq4la, NULL = OFF) */
+    float       q4la_tau;                /* Track 3b Platt margin threshold (<= 0 -> default 0.70) */
 } sc_engine_config_t;
 
 typedef struct {

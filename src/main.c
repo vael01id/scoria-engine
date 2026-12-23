@@ -2673,6 +2673,8 @@ static void print_usage(void) {
         "  --self-draft-k <n>       P7-2 cache-only self-assisted greedy draft depth (0 = OFF)\n"
         "  --prefetch-markov        Phase 6 cross-layer Markov predictive prefetch (lossless)\n"
         "  --lookahead-router       P7-4 opt-in async L+1 Residual-Lookahead GPU prefetch (default OFF)\n"
+        "  --q4la <path.scq4la>     Track 3b opt-in lossless qwen4-lookahead 4-stream HC router (default OFF)\n"
+        "  --q4la-tau <f>           Track 3b Platt margin threshold tau (default 0.70)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
         "  --toll-margin <f>        Opt-in TollRoute miss->resident logit margin (0.0 = OFF)\n"
         "  --toll-max-subs <n>      TollRoute max substituted ranks/token (default 2)\n"
@@ -3418,6 +3420,10 @@ int main(int argc, char **argv) {
             ecfg.prefetch_markov = true;
         } else if (strcmp(argv[i], "--lookahead-router") == 0) {
             ecfg.lookahead_router = true;
+        } else if (strcmp(argv[i], "--q4la") == 0 && i + 1 < argc) {
+            ecfg.q4la_path = argv[++i];
+        } else if (strcmp(argv[i], "--q4la-tau") == 0 && i + 1 < argc) {
+            ecfg.q4la_tau = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--prune-miss-thresh") == 0 && i + 1 < argc) {
             ecfg.prune_miss_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--toll-margin") == 0 && i + 1 < argc) {

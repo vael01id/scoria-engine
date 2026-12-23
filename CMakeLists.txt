@@ -497,3 +497,25 @@ if(DEFINED SCORIA_VK_LIB
         add_dependencies(test_dflash2_gpu scoria_shaders)
     endif()
 endif()
+
+# Track 3b: Qwen4-Lookahead 4-stream HC router GPU parity & circuit breaker test
+if(DEFINED SCORIA_VK_LIB
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_q4la_gpu.c")
+    add_executable(test_q4la_gpu
+        src/vk_core.c
+        tests/test_q4la_gpu.c
+    )
+    target_include_directories(test_q4la_gpu PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${SCORIA_VK_INCLUDE}"
+    )
+    target_link_libraries(test_q4la_gpu PRIVATE "${SCORIA_VK_LIB}")
+    if(WIN32)
+        target_link_libraries(test_q4la_gpu PRIVATE kernel32)
+    else()
+        target_link_libraries(test_q4la_gpu PRIVATE m)
+    endif()
+    if(TARGET scoria_shaders)
+        add_dependencies(test_q4la_gpu scoria_shaders)
+    endif()
+endif()
