@@ -878,19 +878,31 @@ static void decode_sel_row(uint32_t sel_type, const uint8_t *table, uint64_t row
     }
 }
 
-int sc_df2_vk_selector_walk(
-    sc_df2_vk_t   *df2,
-    const float   *pred_hidden,
-    uint32_t       n_pred,
-    int32_t        anchor_token_id,
-    const int32_t *cand_ids,
-    const float   *unary_logits,
-    float         *out_sel_h,
-    float         *out_lattice,
-    int32_t       *out_draft_ids,
-    float         *out_p_sel,
-    char          *err_buf,
-    size_t         err_cap
+static inline double df2_rng_u01(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
+
+int sc_df2_vk_selector_walk_ex(
+    sc_df2_vk_t                *df2,
+    const float                *pred_hidden,
+    uint32_t                    n_pred,
+    int32_t                     anchor_token_id,
+    const int32_t              *cand_ids,
+    const float                *unary_logits,
+    float                      *out_sel_h,
+    float                      *out_lattice,
+    const sc_df2_sample_opts_t *sample_opts,
+    int32_t                    *out_draft_ids,
+    float                      *out_p_sel,
+    int32_t                    *out_q_ids,
+    float                      *out_q_probs,
+    uint32_t                   *out_q_n,
+    char                       *err_buf,
+    size_t                      err_cap
 ) {
     if (!df2 || !pred_hidden || !cand_ids || !unary_logits ||
         !out_draft_ids || !out_p_sel || n_pred == 0U || n_pred > df2->max_batch) {
@@ -984,25 +996,139 @@ int sc_df2_vk_selector_walk(
 
         uint32_t best = 0U;
         float max_s = -3.402823466e+38f;
+        const bool stoch = (sample_opts != NULL && sample_opts->temperature > 0.0f && sample_opts->rng_state != NULL);
+        const float rp = (stoch && sample_opts->repeat_penalty > 1.0f) ? sample_opts->repeat_penalty : 1.0f;
+        const float pp = (stoch && sample_opts->presence_penalty > 0.0f) ? sample_opts->presence_penalty : 0.0f;
+        const float inv_t = stoch ? (1.0f / sample_opts->temperature) : 1.0f;
         for (uint32_t c = 0U; c < K; ++c) {
             float dot = 0.0f;
             const float *bc = B_rows[c];
             for (uint32_t r = 0U; r < rank; ++r) dot += mod_row[r] * bc[r];
             float s = u_e[c] + dot;
+            if (stoch && (rp > 1.0f || pp > 0.0f)) {
+                int32_t tid = c_e[c];
+                bool seen = false;
+                if (sample_opts->pen_bits && tid >= 0 && (uint32_t)tid < sample_opts->pen_vocab) {
+                    seen = ((sample_opts->pen_bits[(uint32_t)tid >> 5U] >> ((uint32_t)tid & 31U)) & 1U) != 0U;
+                }
+                if (!seen) {
+                    for (uint32_t pe = 0U; pe < e; ++pe) {
+                        if (out_draft_ids[pe] == tid) { seen = true; break; }
+                    }
+                }
+                if (seen) {
+                    if (rp > 1.0f) s = (s > 0.0f) ? (s / rp) : (s * rp);
+                    if (pp > 0.0f) s -= pp;
+                }
+            }
+            s *= inv_t;
             row_scores[c] = s;
             if (c == 0U || s > max_s) {
                 max_s = s;
                 best  = c;
             }
         }
-        float sum_e = 0.0f;
-        for (uint32_t c = 0U; c < K; ++c) sum_e += expf(row_scores[c] - max_s);
-        out_draft_ids[e] = c_e[best];
-        out_p_sel[e]     = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-        prev_idx = best;
+        if (stoch) {
+            float probs[32];
+            uint32_t ord[32];
+            float sum_e = 0.0f;
+            uint32_t n_valid = 0U;
+            for (uint32_t c = 0U; c < K; ++c) {
+                bool dup = false;
+                for (uint32_t q = 0U; q < c; ++q) {
+                    if (c_e[q] == c_e[c]) { dup = true; break; }
+                }
+                if (dup || !isfinite(row_scores[c])) { probs[c] = 0.0f; continue; }
+                probs[c] = expf(row_scores[c] - max_s);
+                sum_e += probs[c];
+                ord[n_valid++] = c;
+            }
+            if (n_valid == 0U || sum_e <= 0.0f) {
+                out_draft_ids[e] = c_e[best];
+                out_p_sel[e]     = 1.0f;
+                if (out_q_n) out_q_n[e] = 1U;
+                if (out_q_ids) out_q_ids[(size_t)e * 32U] = c_e[best];
+                if (out_q_probs) out_q_probs[(size_t)e * 32U] = 1.0f;
+                prev_idx = best;
+            } else {
+                const float inv_sum = 1.0f / sum_e;
+                for (uint32_t j = 0U; j < n_valid; ++j) probs[ord[j]] *= inv_sum;
+                for (uint32_t a = 0U; a < n_valid; ++a) {
+                    for (uint32_t b = a + 1U; b < n_valid; ++b) {
+                        if (probs[ord[b]] > probs[ord[a]]) {
+                            uint32_t tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
+                        }
+                    }
+                }
+                uint32_t n_kept = n_valid;
+                if (sample_opts->top_k > 0 && (uint32_t)sample_opts->top_k < n_kept) {
+                    n_kept = (uint32_t)sample_opts->top_k;
+                }
+                if (sample_opts->top_p > 0.0f && sample_opts->top_p < 1.0f) {
+                    float cum = 0.0f;
+                    uint32_t kp = 0U;
+                    for (uint32_t j = 0U; j < n_kept; ++j) {
+                        cum += probs[ord[j]];
+                        kp++;
+                        if (cum >= sample_opts->top_p) break;
+                    }
+                    n_kept = kp ? kp : 1U;
+                }
+                float ksum = 0.0f;
+                for (uint32_t j = 0U; j < n_kept; ++j) ksum += probs[ord[j]];
+                float q_p[32];
+                const float inv_k = (ksum > 0.0f) ? (1.0f / ksum) : 1.0f;
+                for (uint32_t j = 0U; j < n_kept; ++j) q_p[j] = probs[ord[j]] * inv_k;
+                double u = df2_rng_u01(sample_opts->rng_state);
+                double acc = 0.0;
+                uint32_t pick = n_kept - 1U;
+                for (uint32_t j = 0U; j < n_kept; ++j) {
+                    acc += (double)q_p[j];
+                    if (u < acc) { pick = j; break; }
+                }
+                best = ord[pick];
+                out_draft_ids[e] = c_e[best];
+                out_p_sel[e]     = q_p[pick];
+                if (out_q_n) out_q_n[e] = n_kept;
+                if (out_q_ids && out_q_probs) {
+                    for (uint32_t j = 0U; j < n_kept; ++j) {
+                        out_q_ids[(size_t)e * 32U + j]   = c_e[ord[j]];
+                        out_q_probs[(size_t)e * 32U + j] = q_p[j];
+                    }
+                }
+                prev_idx = best;
+            }
+        } else {
+            float sum_e = 0.0f;
+            for (uint32_t c = 0U; c < K; ++c) sum_e += expf(row_scores[c] - max_s);
+            out_draft_ids[e] = c_e[best];
+            out_p_sel[e]     = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+            if (out_q_n) out_q_n[e] = 0U;
+            prev_idx = best;
+        }
     }
 
     return 0;
+}
+
+int sc_df2_vk_selector_walk(
+    sc_df2_vk_t   *df2,
+    const float   *pred_hidden,
+    uint32_t       n_pred,
+    int32_t        anchor_token_id,
+    const int32_t *cand_ids,
+    const float   *unary_logits,
+    float         *out_sel_h,
+    float         *out_lattice,
+    int32_t       *out_draft_ids,
+    float         *out_p_sel,
+    char          *err_buf,
+    size_t         err_cap
+) {
+    return sc_df2_vk_selector_walk_ex(df2, pred_hidden, n_pred, anchor_token_id,
+                                      cand_ids, unary_logits, out_sel_h, out_lattice,
+                                      NULL, out_draft_ids, out_p_sel, NULL, NULL, NULL,
+                                      err_buf, err_cap);
 }
 
 int sc_df2_build_ddtree(

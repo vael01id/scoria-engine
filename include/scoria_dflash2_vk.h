@@ -204,6 +204,36 @@ int sc_df2_vk_forward_block(
  * out_lattice (optional): [n_pred, top_k, top_k] F32
  * out_sel_h   (optional): [n_pred, rank] F32
  */
+typedef struct {
+    float           temperature;
+    int32_t         top_k;
+    float           top_p;
+    float           repeat_penalty;
+    float           presence_penalty;
+    const uint32_t *pen_bits;
+    uint32_t        pen_vocab;
+    uint64_t       *rng_state;
+} sc_df2_sample_opts_t;
+
+int sc_df2_vk_selector_walk_ex(
+    sc_df2_vk_t                *df2,
+    const float                *pred_hidden,
+    uint32_t                    n_pred,
+    int32_t                     anchor_token_id,
+    const int32_t              *cand_ids,      /* [n_pred, top_k] */
+    const float                *unary_logits,  /* [n_pred, top_k] */
+    float                      *out_sel_h,
+    float                      *out_lattice,
+    const sc_df2_sample_opts_t *sample_opts,   /* NULL or temp<=0 = greedy */
+    int32_t                    *out_draft_ids, /* [n_pred] */
+    float                      *out_p_sel,     /* [n_pred] Q(sampled/best) */
+    int32_t                    *out_q_ids,     /* optional [n_pred, 32] */
+    float                      *out_q_probs,   /* optional [n_pred, 32] */
+    uint32_t                   *out_q_n,       /* optional [n_pred] */
+    char                       *err_buf,
+    size_t                      err_cap
+);
+
 int sc_df2_vk_selector_walk(
     sc_df2_vk_t   *df2,
     const float   *pred_hidden,

@@ -2633,6 +2633,133 @@ static void test_df2_fb_adaptive_k(void) {
     printf("PASS: DF-4 adaptive blk.40 fallback (base_k=0/1, ramp 1->3->1, lossless diff=0.0e+00)\n");
 }
 
+static const float g_df2_5a_q[8] = { 0.30f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f, 0.04f, 0.03f };
+static int mock_df2_draft_sp_5a(
+    void *ctx, int32_t anchor_tok, uint32_t max_k, uint32_t h_slot,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits, uint64_t *rng_state,
+    int32_t *out_ids, float *out_confs, int32_t *out_q_ids, float *out_q_probs,
+    uint32_t *out_q_n, uint32_t *out_k
+) {
+    (void)ctx; (void)anchor_tok; (void)h_slot; (void)sp; (void)pen_bits;
+    if (max_k == 0U) { *out_k = 0U; return -1; }
+    uint64_t z = (*rng_state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    double u = (double)((z ^ (z >> 31)) >> 11) * (1.0 / 9007199254740992.0);
+    double acc = 0.0;
+    uint32_t pick = 7U;
+    for (uint32_t c = 0U; c < 8U; ++c) {
+        out_q_ids[c]   = (int32_t)c;
+        out_q_probs[c] = g_df2_5a_q[c];
+        acc += (double)g_df2_5a_q[c];
+        if (pick == 7U && u < acc) pick = c;
+    }
+    out_q_n[0]   = 8U;
+    out_ids[0]   = (int32_t)pick;
+    out_confs[0] = g_df2_5a_q[pick];
+    *out_k       = 1U;
+    return 0;
+}
+
+static uint32_t mock_df2_select_k_1(void *ctx, const float *p, uint32_t k, float t) {
+    (void)ctx; (void)p; (void)t;
+    return k ? 1U : 0U;
+}
+
+static float g_5a_logits[MOCK_VOCAB];
+static int mock_fb_5a(void *ctx, const int32_t *tokens, uint32_t n_tokens, float *out_logits, float *out_h) {
+    (void)ctx; (void)tokens; (void)out_h;
+    for (uint32_t i = 0U; i < n_tokens; ++i) {
+        memcpy(out_logits + (size_t)i * MOCK_VOCAB, g_5a_logits, sizeof(g_5a_logits));
+    }
+    return 0;
+}
+static int mock_noop_snap(void *ctx, void *snap) { (void)ctx; (void)snap; return 0; }
+static int mock_noop_trunc(void *ctx, uint32_t pos) { (void)ctx; (void)pos; return 0; }
+
+static void test_df2_5a_stochastic_dist(void) {
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) g_5a_logits[v] = -10.0f;
+    g_5a_logits[0] = 1.8f; g_5a_logits[1] = 1.4f; g_5a_logits[2] = 0.9f; g_5a_logits[3] = 0.5f;
+    g_5a_logits[4] = 0.2f; g_5a_logits[5] = -0.3f; g_5a_logits[8] = 1.1f; g_5a_logits[9] = 0.6f;
+
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.vocab_size = MOCK_VOCAB;
+    be.forward_batch = mock_fb_5a;
+    be.state_capture = mock_noop_snap;
+    be.state_restore = mock_noop_snap;
+    be.state_truncate = mock_noop_trunc;
+    be.dflash2_draft_block = mock_df2_draft_unused;
+    be.dflash2_draft_block_sp = mock_df2_draft_sp_5a;
+    be.dflash2_select_k = mock_df2_select_k_1;
+
+    sc_spec_config_t cfg = sc_spec_default_config();
+    cfg.max_draft_k = 0U;
+    cfg.adaptive_k = false;
+    cfg.enable_prompt_lookup = false;
+    cfg.dflash2_max_k = 1U;
+    cfg.rng_seed = 0xD5A02026ULL;
+    sc_spec_ctx_t *spec = NULL;
+    CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "df2-5a create");
+
+    sc_spec_sample_params_t sp = { 0.6f, 20, 0.95f, 1.0f, 0.0f };
+    double p_exact[MOCK_VOCAB];
+    memset(p_exact, 0, sizeof(p_exact));
+    float scaled[MOCK_VOCAB], mx = -1e30f;
+    uint32_t ord[MOCK_VOCAB];
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) {
+        scaled[v] = g_5a_logits[v] / sp.temperature;
+        if (scaled[v] > mx) mx = scaled[v];
+        ord[v] = v;
+    }
+    double sum = 0.0;
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) { p_exact[v] = exp((double)(scaled[v] - mx)); sum += p_exact[v]; }
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) p_exact[v] /= sum;
+    for (uint32_t a = 0U; a < MOCK_VOCAB; ++a) {
+        for (uint32_t b = a + 1U; b < MOCK_VOCAB; ++b) {
+            if (p_exact[ord[b]] > p_exact[ord[a]]) { uint32_t t = ord[a]; ord[a] = ord[b]; ord[b] = t; }
+        }
+    }
+    double cum = 0.0; uint32_t keep = 0U;
+    for (uint32_t i = 0U; i < 20U && i < MOCK_VOCAB; ++i) {
+        cum += p_exact[ord[i]]; keep++;
+        if (cum >= (double)sp.top_p) break;
+    }
+    double mask_p[MOCK_VOCAB]; memset(mask_p, 0, sizeof(mask_p));
+    double ksum = 0.0;
+    for (uint32_t i = 0U; i < keep; ++i) { mask_p[ord[i]] = p_exact[ord[i]]; ksum += mask_p[ord[i]]; }
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) mask_p[v] /= ksum;
+
+    const int N = 200000;
+    uint32_t counts[MOCK_VOCAB];
+    memset(counts, 0, sizeof(counts));
+    int32_t out[1U + SC_SPEC_MAX_K];
+    sc_spec_step_info_t info;
+    for (int i = 0; i < N; ++i) {
+        sc_spec_reset(spec, NULL, 0U, 0U, NULL);
+        int ne = sc_spec_step(spec, 0, &sp, out, &info);
+        CHECK(ne >= 1 && info.draft_source == SC_DRAFT_DFLASH2, "df2-5a step fail");
+        counts[out[0]]++;
+    }
+    double tvd = 0.0, chi2 = 0.0; int df = 0;
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) {
+        double emp = (double)counts[v] / (double)N;
+        tvd += fabs(emp - mask_p[v]);
+        double exp_c = mask_p[v] * (double)N;
+        if (exp_c >= 5.0) {
+            double d = (double)counts[v] - exp_c;
+            chi2 += (d * d) / exp_c;
+            df++;
+        }
+    }
+    tvd *= 0.5;
+    double chi2_red = (df > 1) ? (chi2 / (double)(df - 1)) : chi2;
+    CHECK(tvd < 0.004 && chi2_red < 3.0, "df2-5a TVD=%.5f chi2_red=%.2f", tvd, chi2_red);
+    sc_spec_free(spec);
+    printf("PASS: DF-5A stochastic DFlash2 sparse-Q rejection (N=%d, temp=0.6, top_k=20, top_p=0.95): TVD=%.5f, chi2/df=%.2f\n",
+           N, tvd, chi2_red);
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -2649,6 +2776,7 @@ int main(void) {
     test_p8_3_stoch_mtp_evict_self_draft_pld();
     test_p9_1_sam_and_m17();
     test_df2_fb_adaptive_k();
+    test_df2_5a_stochastic_dist();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

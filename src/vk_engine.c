@@ -13419,14 +13419,20 @@ static void df2_merge_specials_topk(
     }
 }
 
-int sc_engine_df2_draft_block(
-    sc_engine_t *eng,
-    int32_t      anchor_tok,
-    uint32_t     max_draft_k,
-    uint32_t     h_select_idx,
-    int32_t     *out_draft_ids,
-    float       *out_draft_confs,
-    uint32_t    *out_k_drafted
+int sc_engine_df2_draft_block_sp(
+    sc_engine_t                   *eng,
+    int32_t                        anchor_tok,
+    uint32_t                       max_draft_k,
+    uint32_t                       h_select_idx,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    uint64_t                      *rng_state,
+    int32_t                       *out_draft_ids,
+    float                         *out_draft_confs,
+    int32_t                       *out_q_ids,
+    float                         *out_q_probs,
+    uint32_t                      *out_q_n,
+    uint32_t                      *out_k_drafted
 ) {
     (void)h_select_idx;
     if (!eng || !out_draft_ids || !out_draft_confs || !out_k_drafted) return -1;
@@ -13530,11 +13536,26 @@ int sc_engine_df2_draft_block(
         }
     }
 
-    rc = sc_df2_vk_selector_walk(&eng->df2, pred_hidden, k_max, anchor_tok,
-                                 cand_ids, unary_logits, NULL, NULL,
-                                 out_draft_ids, out_draft_confs, err, sizeof(err));
+    sc_df2_sample_opts_t sopts;
+    const sc_df2_sample_opts_t *sopts_ptr = NULL;
+    if (sp && sp->temperature > 0.0f && rng_state) {
+        memset(&sopts, 0, sizeof(sopts));
+        sopts.temperature      = sp->temperature;
+        sopts.top_k            = sp->top_k;
+        sopts.top_p            = sp->top_p;
+        sopts.repeat_penalty   = sp->repeat_penalty;
+        sopts.presence_penalty = sp->presence_penalty;
+        sopts.pen_bits         = pen_bits;
+        sopts.pen_vocab        = eng->hp.vocab_size;
+        sopts.rng_state        = rng_state;
+        sopts_ptr              = &sopts;
+    }
+    rc = sc_df2_vk_selector_walk_ex(&eng->df2, pred_hidden, k_max, anchor_tok,
+                                    cand_ids, unary_logits, NULL, NULL,
+                                    sopts_ptr, out_draft_ids, out_draft_confs,
+                                    out_q_ids, out_q_probs, out_q_n, err, sizeof(err));
     if (rc != 0) {
-        fprintf(stderr, "[scoria] sc_df2_vk_selector_walk failed: %s\n", err);
+        fprintf(stderr, "[scoria] sc_df2_vk_selector_walk_ex failed: %s\n", err);
         return rc;
     }
 
@@ -13546,6 +13567,20 @@ int sc_engine_df2_draft_block(
     eng->prof_df2_ms += elapsed;
     eng->decode_ms   += elapsed;
     return 0;
+}
+
+int sc_engine_df2_draft_block(
+    sc_engine_t *eng,
+    int32_t      anchor_tok,
+    uint32_t     max_draft_k,
+    uint32_t     h_select_idx,
+    int32_t     *out_draft_ids,
+    float       *out_draft_confs,
+    uint32_t    *out_k_drafted
+) {
+    return sc_engine_df2_draft_block_sp(eng, anchor_tok, max_draft_k, h_select_idx,
+                                        NULL, NULL, NULL, out_draft_ids, out_draft_confs,
+                                        NULL, NULL, NULL, out_k_drafted);
 }
 
 int sc_engine_df2_draft_tree(

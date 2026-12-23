@@ -145,6 +145,21 @@ int      sc_engine_df2_draft_block(
     float       *out_draft_confs,
     uint32_t    *out_k_drafted
 );
+int      sc_engine_df2_draft_block_sp(
+    sc_engine_t                   *eng,
+    int32_t                        anchor_tok,
+    uint32_t                       max_draft_k,
+    uint32_t                       h_select_idx,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    uint64_t                      *rng_state,
+    int32_t                       *out_draft_ids,
+    float                         *out_draft_confs,
+    int32_t                       *out_q_ids,
+    float                         *out_q_probs,
+    uint32_t                      *out_q_n,
+    uint32_t                      *out_k_drafted
+);
 typedef struct {
     int32_t  tokens[8];
     int32_t  parents[8];

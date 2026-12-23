@@ -135,6 +135,27 @@ static int vk_df2_draft_block(
                                      h_select_idx, out_draft_ids, out_draft_confs, out_k_drafted);
 }
 
+static int vk_df2_draft_block_sp(
+    void                          *ctx,
+    int32_t                        anchor_tok,
+    uint32_t                       max_draft_k,
+    uint32_t                       h_select_idx,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    uint64_t                      *rng_state,
+    int32_t                       *out_draft_ids,
+    float                         *out_draft_confs,
+    int32_t                       *out_q_ids,
+    float                         *out_q_probs,
+    uint32_t                      *out_q_n,
+    uint32_t                      *out_k_drafted
+) {
+    return sc_engine_df2_draft_block_sp((sc_engine_t *)ctx, anchor_tok, max_draft_k,
+                                        h_select_idx, sp, pen_bits, rng_state,
+                                        out_draft_ids, out_draft_confs,
+                                        out_q_ids, out_q_probs, out_q_n, out_k_drafted);
+}
+
 static int vk_df2_commit(void *ctx, uint32_t pre_pos, uint32_t n_verified) {
     return sc_engine_df2_commit((sc_engine_t *)ctx, pre_pos, n_verified);
 }
@@ -3399,6 +3420,7 @@ int main(int argc, char **argv) {
         .self_draft_cache_only_topk  = vk_self_draft_cache_only_topk,
         .draft_miss_risk             = vk_draft_miss_risk,
         .dflash2_draft_block         = sc_engine_has_dflash2(app.eng) ? vk_df2_draft_block : NULL,
+        .dflash2_draft_block_sp      = sc_engine_has_dflash2(app.eng) ? vk_df2_draft_block_sp : NULL,
         .dflash2_commit              = sc_engine_has_dflash2(app.eng) ? vk_df2_commit : NULL,
         .dflash2_govern              = sc_engine_has_dflash2(app.eng) ? vk_df2_govern : NULL,
         .dflash2_outcome             = sc_engine_has_dflash2(app.eng) ? vk_df2_outcome : NULL,

@@ -138,6 +138,22 @@ typedef struct sc_spec_backend {
         float    *out_draft_confs,
         uint32_t *out_k_drafted
     );
+    /* DF-5A stochastic DFlash2 draft emitting exact sparse Q (stride 32 per slot). */
+    int (*dflash2_draft_block_sp)(
+        void                          *ctx,
+        int32_t                        anchor_tok,
+        uint32_t                       max_draft_k,
+        uint32_t                       h_select_idx,
+        const sc_spec_sample_params_t *sp,
+        const uint32_t                *pen_bits,
+        uint64_t                      *rng_state,
+        int32_t                       *out_draft_ids,
+        float                         *out_draft_confs,
+        int32_t                       *out_q_ids,
+        float                         *out_q_probs,
+        uint32_t                      *out_q_n,
+        uint32_t                      *out_k_drafted
+    );
     int (*dflash2_commit)(void *ctx, uint32_t pre_pos, uint32_t n_verified);
     /* DFlash2 DF-4 closed-loop miss-risk governor (returns 0; sets *out_fallback=1 for blk.40) */
     int (*dflash2_govern)(void *ctx, uint32_t req_k, uint32_t *out_k_cap, bool *out_fallback);

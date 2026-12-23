@@ -2036,11 +2036,22 @@ int sc_spec_step(
         }
         int32_t  df2_ids[SC_SPEC_MAX_K];
         float    df2_confs[SC_SPEC_MAX_K];
+        int32_t  df2_q_ids[7U * 32U];
+        float    df2_q_probs[7U * 32U];
+        uint32_t df2_q_n[7U];
+        memset(df2_q_n, 0, sizeof(df2_q_n));
         uint32_t df2_got = 0U;
-        int drc = (df2_k_cap > 0U)
-                ? ctx->be.dflash2_draft_block(ctx->be.ctx, cur_tok, df2_k_cap,
-                                              ctx->last_h_slot, df2_ids, df2_confs, &df2_got)
-                : -1;
+        const bool df2_stoch = (!greedy && ctx->be.dflash2_draft_block_sp != NULL);
+        int drc = -1;
+        if (df2_k_cap > 0U) {
+            drc = df2_stoch
+                ? ctx->be.dflash2_draft_block_sp(ctx->be.ctx, cur_tok, df2_k_cap,
+                                                 ctx->last_h_slot, sp, pen_bits_ptr, &ctx->rng,
+                                                 df2_ids, df2_confs, df2_q_ids, df2_q_probs,
+                                                 df2_q_n, &df2_got)
+                : ctx->be.dflash2_draft_block(ctx->be.ctx, cur_tok, df2_k_cap,
+                                              ctx->last_h_slot, df2_ids, df2_confs, &df2_got);
+        }
         if (drc == 0 && df2_got > 0U) {
             if (df2_got > df2_k_cap) df2_got = df2_k_cap;
             const float cthresh = ctx->cfg.dflash2_conf_thresh;
@@ -2061,7 +2072,15 @@ int sc_spec_step(
                 batch[1U + j] = df2_ids[j];
                 draft_kind[j] = 4U;
                 draft_conf[j] = df2_confs[j];
-                ctx->draft_sp[j].n = 0U;
+                if (df2_stoch && df2_q_n[j] > 0U && df2_q_n[j] <= 32U) {
+                    ctx->draft_sp[j].n = df2_q_n[j];
+                    for (uint32_t q = 0U; q < df2_q_n[j]; ++q) {
+                        ctx->draft_sp[j].id[q] = df2_q_ids[(size_t)j * 32U + q];
+                        ctx->draft_sp[j].p[q]  = df2_q_probs[(size_t)j * 32U + q];
+                    }
+                } else {
+                    ctx->draft_sp[j].n = 0U;
+                }
             }
             k_pld        = 0U;
             k_drafted    = keep;
@@ -2411,7 +2430,7 @@ int sc_spec_step(
             const double  p_d  = d_ok ? (double)(sp_t ? sparse_prob_of(&ctx->target_sp, d) : ctx->target_probs[d]) : 0.0;
             const double  u    = rng_uniform01(&ctx->rng);
 
-            if (draft_kind[i] != 0U && !(draft_kind[i] == 3U && ctx->draft_sp[i].n > 0U)) {
+            if (draft_kind[i] != 0U && !((draft_kind[i] == 3U || draft_kind[i] == 4U) && ctx->draft_sp[i].n > 0U)) {
                 /* Point-mass draft Q(d)=1: accept w.p. P(d); else ASD gate or residual P(x)/(1-P(d)) */
                 if (d_ok && u < p_d) {
                     out_tokens[accepted++] = d;
@@ -2464,9 +2483,10 @@ int sc_spec_step(
             } else {
                 /* General MTP draft Q: accept w.p. min(1, P(d)/Q(d)); else ASD gate or norm(max(0, P - Q)) */
                 const sc_sparse_prob_t *q_sp = &ctx->draft_sp[i];
-                const bool use_sp_both = sp_t && (q_sp->n > 0U);
+                const bool use_sp_q = (q_sp->n > 0U);
+                const bool use_sp_both = sp_t && use_sp_q;
                 const float *q_buf = ctx->draft_probs ? (ctx->draft_probs + (size_t)i * (size_t)V) : NULL;
-                const double q_d   = d_ok ? (double)(use_sp_both ? sparse_prob_of(q_sp, d) : q_buf[d]) : 0.0;
+                const double q_d   = d_ok ? (double)(use_sp_q ? sparse_prob_of(q_sp, d) : q_buf[d]) : 0.0;
                 if (q_d > 0.0 && (u * q_d < p_d)) {
                     out_tokens[accepted++] = d;
                 } else if (use_asd && (sp_t ? try_asd_stochastic_sparse(ctx, d, p_d, asd_thresh, &cum_regret, &ctx->target_sp)
@@ -2500,7 +2520,7 @@ int sc_spec_step(
                 } else {
                     double sum_r = 0.0;
                     for (uint32_t v = 0U; v < V; ++v) {
-                        float diff = ctx->target_probs[v] - q_buf[v];
+                        float diff = ctx->target_probs[v] - (use_sp_q ? sparse_prob_of(q_sp, (int32_t)v) : q_buf[v]);
                         float rv   = (diff > 0.0f) ? diff : 0.0f;
                         ctx->resid_probs[v] = rv;
                         sum_r += (double)rv;
