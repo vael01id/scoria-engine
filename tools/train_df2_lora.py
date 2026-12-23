@@ -7,6 +7,7 @@ Inputs (inside --data-dir or auto-discovered in /kaggle/input):
   - model.safetensors              (base RadixArk Qwen4-35B-A3B-Dflash2, 81 BF16 tensors)
   - target_q8_embed_lm.safetensors (lossless Q8_0 token_embd + output.weight from target GGUF)
   - df2_taps_150k.scdt             (SCDT v1 F16 5-tap hidden states from Scoria --dump-df2-taps)
+  - df2_topk_150k.sctk             (SCTK v1 exact target top-K logits aligned to .scdt, for v2 KL)
 
 Output:
   - Merged BF16 model_id.safetensors (exact 81 keys -> pack directly with scoria_pack_dflash2.py)
@@ -71,88 +72,99 @@ class Q8FrozenLMHead:
         w = dequant_q8_0_rows(blk).to(h.dtype)
         return F.linear(h, w)
 
-    def chunked_ce_loss(
+    def chunked_kl_loss(
         self,
         pred_h: torch.Tensor,      # [N, H]
-        targets: torch.Tensor,     # [N] long
+        tgt_ids: torch.Tensor,     # [N, K] long
+        tgt_probs: torch.Tensor,   # [N, K] float (sum=1 per row)
         weights: torch.Tensor,     # [N] float
-        vocab_chunk: int = 32768,
-        need_topk: int = 0,
-    ) -> Tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Exact full-vocab weighted CE loss without materializing [N, 248320] FP32 in VRAM."""
-        n = pred_h.shape[0]
-        # Compute per-token log-sum-exp via checkpointed chunk loop (low VRAM!)
-        def _lse_pass(h_in: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-            m_all = torch.full((n,), -1e30, device=h_in.device, dtype=torch.float32)
-            s_all = torch.zeros((n,), device=h_in.device, dtype=torch.float32)
-            t_logit = torch.zeros((n,), device=h_in.device, dtype=torch.float32)
-            for v0 in range(0, VOCAB_SIZE, vocab_chunk):
-                v1 = min(v0 + vocab_chunk, VOCAB_SIZE)
-                lg = self.logits_chunk(h_in, v0, v1).float()
-                cm = lg.max(dim=-1).values
-                nm = torch.maximum(m_all, cm)
-                s_all = s_all * torch.exp(m_all - nm) + torch.exp(lg - nm.unsqueeze(-1)).sum(dim=-1)
-                m_all = nm
-                mask = (targets >= v0) & (targets < v1)
-                if mask.any():
-                    idx = targets[mask] - v0
-                    t_logit[mask] = lg[mask, idx]
-            return m_all + torch.log(s_all.clamp_min(1e-30)), t_logit
+        temp: float = 0.6,
+        vocab_chunk: int = 16384,
+        unary_topk: int = 16,
+    ) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        """Exact full-vocab KL(P_topK || Q_full(T)) without materializing [N, V] FP32."""
+        return _ChunkedQ8KL.apply(pred_h, tgt_ids, tgt_probs, weights, self, float(temp), vocab_chunk, unary_topk)
 
-        # Exact memory-saving custom autograd for full-vocab CE wrt pred_h (FP32 accum)
-        return _ChunkedQ8CE.apply(pred_h, targets, weights, self, vocab_chunk), None, None
+    def rows_dequant(self, ids: torch.Tensor) -> torch.Tensor:
+        """ids: [N, C] long -> [N, C, H] float32 (sparse lookup for selector unary logits)."""
+        flat = ids.reshape(-1)
+        blk = self.blocks[flat.to(self.blocks.device)]
+        if not self.on_gpu:
+            blk = blk.to(self.device, non_blocking=True)
+        return dequant_q8_0_rows(blk).reshape(*ids.shape, HIDDEN)
 
 
-class _ChunkedQ8CE(torch.autograd.Function):
+class _ChunkedQ8KL(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, pred_h, targets, weights, lm_head, vocab_chunk):
+    def forward(ctx, pred_h, tgt_ids, tgt_probs, weights, lm_head, temp, vocab_chunk, unary_topk):
         n = pred_h.shape[0]
+        inv_t = 1.0 / temp
+        vocab = lm_head.blocks.shape[0]
         m_all = torch.full((n,), -1e30, device=pred_h.device, dtype=torch.float32)
         s_all = torch.zeros((n,), device=pred_h.device, dtype=torch.float32)
-        t_logit = torch.zeros((n,), device=pred_h.device, dtype=torch.float32)
+        t_dot = torch.zeros((n,), device=pred_h.device, dtype=torch.float32)
+        top_v = torch.full((n, unary_topk), -1e30, device=pred_h.device, dtype=torch.float32) if unary_topk > 0 else None
+        top_i = torch.zeros((n, unary_topk), device=pred_h.device, dtype=torch.long) if unary_topk > 0 else None
         with torch.no_grad():
-            for v0 in range(0, VOCAB_SIZE, vocab_chunk):
-                v1 = min(v0 + vocab_chunk, VOCAB_SIZE)
-                lg = lm_head.logits_chunk(pred_h, v0, v1).float()
+            for v0 in range(0, vocab, vocab_chunk):
+                v1 = min(v0 + vocab_chunk, vocab)
+                lg = lm_head.logits_chunk(pred_h, v0, v1).float() * inv_t
                 cm = lg.max(dim=-1).values
                 nm = torch.maximum(m_all, cm)
                 s_all = s_all * torch.exp(m_all - nm) + torch.exp(lg - nm.unsqueeze(-1)).sum(dim=-1)
                 m_all = nm
-                mask = (targets >= v0) & (targets < v1)
+                mask = (tgt_ids >= v0) & (tgt_ids < v1)
                 if mask.any():
-                    t_logit[mask] = lg[mask, targets[mask] - v0]
+                    ri, ki = torch.nonzero(mask, as_tuple=True)
+                    vals = lg[ri, tgt_ids[ri, ki] - v0] * tgt_probs[ri, ki]
+                    t_dot.index_add_(0, ri, vals)
+                if unary_topk > 0:
+                    kc = min(unary_topk, v1 - v0)
+                    cv, ci = torch.topk(lg, kc, dim=-1)
+                    ci = ci + v0
+                    mv = torch.cat([top_v, cv], dim=-1)
+                    mi = torch.cat([top_i, ci], dim=-1)
+                    top_v, idx = torch.topk(mv, unary_topk, dim=-1)
+                    top_i = torch.gather(mi, 1, idx)
             lse = m_all + torch.log(s_all.clamp_min(1e-30))
-            nll = lse - t_logit
+            ent = (tgt_probs * torch.log(tgt_probs.clamp_min(1e-12))).sum(dim=-1)
+            kl = (lse - t_dot + ent).clamp_min(0.0)
             wsum = weights.sum().clamp_min(1e-6)
-            loss = (nll * weights).sum() / wsum
-        ctx.save_for_backward(pred_h, targets, weights, lse)
+            loss = (kl * weights).sum() / wsum
+        ctx.save_for_backward(pred_h, tgt_ids, tgt_probs, weights, lse)
         ctx.lm_head = lm_head
         ctx.vocab_chunk = vocab_chunk
+        ctx.inv_t = inv_t
         ctx.wsum = float(wsum.item())
-        return loss
+        if top_i is not None:
+            ctx.mark_non_differentiable(top_i)
+        return loss, top_i
 
     @staticmethod
-    def backward(ctx, grad_out):
-        pred_h, targets, weights, lse = ctx.saved_tensors
+    def backward(ctx, grad_out, _grad_topi):
+        pred_h, tgt_ids, tgt_probs, weights, lse = ctx.saved_tensors
         lm_head = ctx.lm_head
         vc = ctx.vocab_chunk
-        scale = (grad_out.float() * weights.float()) / ctx.wsum  # [N]
+        inv_t = ctx.inv_t
+        vocab = lm_head.blocks.shape[0]
+        scale = (grad_out.float() * weights.float()) * (inv_t / ctx.wsum)
         grad_h = torch.zeros_like(pred_h, dtype=torch.float32)
         with torch.no_grad():
-            for v0 in range(0, VOCAB_SIZE, vc):
-                v1 = min(v0 + vc, VOCAB_SIZE)
+            for v0 in range(0, vocab, vc):
+                v1 = min(v0 + vc, vocab)
                 blk = lm_head.blocks[v0:v1]
                 if not lm_head.on_gpu:
                     blk = blk.to(pred_h.device, non_blocking=True)
                 w = dequant_q8_0_rows(blk).to(pred_h.dtype)
-                lg = F.linear(pred_h, w).float()
+                lg = F.linear(pred_h, w).float() * inv_t
                 probs = torch.exp(lg - lse.unsqueeze(-1))
-                mask = (targets >= v0) & (targets < v1)
+                mask = (tgt_ids >= v0) & (tgt_ids < v1)
                 if mask.any():
-                    probs[mask, targets[mask] - v0] -= 1.0
+                    ri, ki = torch.nonzero(mask, as_tuple=True)
+                    probs.index_put_((ri, tgt_ids[ri, ki] - v0), -tgt_probs[ri, ki], accumulate=True)
                 probs.mul_(scale.unsqueeze(-1))
                 grad_h.add_(probs @ w.float())
-        return grad_h.to(pred_h.dtype), None, None, None, None
+        return grad_h.to(pred_h.dtype), None, None, None, None, None, None, None
 
 
 class LoRALinear(nn.Module):
@@ -269,10 +281,11 @@ class DFlash2Trainable(nn.Module):
         self.hidden_norm = nn.Parameter(sd["hidden_norm.weight"].float().clone())
         self.norm = nn.Parameter(sd["norm.weight"].float().clone())
         self.layers = nn.ModuleList([DF2Layer(sd, i, r, alpha) for i in range(N_LAYERS)])
-        # Freeze selector tensors (prevent AdamW weight decay without selector aux loss)
-        self.register_buffer("sel_h_proj", sd["candidate_selector.hidden_projection.weight"].detach().clone())
-        self.register_buffer("sel_pred", sd["candidate_selector.predecessor_codebook"].detach().clone())
-        self.register_buffer("sel_succ", sd["candidate_selector.successor_codebook"].detach().clone())
+        # Unfreeze sel_h_proj (0.52M params) for end-to-end CandidateSelector alignment;
+        # keep large codebooks frozen in BF16 (254 MB) so rare vocab tokens don't overfit.
+        self.sel_h_proj = nn.Parameter(sd["candidate_selector.hidden_projection.weight"].float().clone())
+        self.register_buffer("sel_pred", sd["candidate_selector.predecessor_codebook"].detach().to(torch.bfloat16))
+        self.register_buffer("sel_succ", sd["candidate_selector.successor_codebook"].detach().to(torch.bfloat16))
         inv_freq = 1.0 / (ROPE_THETA ** (torch.arange(0, HEAD_DIM, 2, dtype=torch.float64) / HEAD_DIM))
         self.register_buffer("inv_freq", inv_freq.float())
 
@@ -343,6 +356,49 @@ class DFlash2Trainable(nn.Module):
         out = rms_norm(res + x, self.norm)
         return out[:, 1:, :]  # [B, 7, H] predicted hidden states for masked slots 1..7
 
+    def selector_kl_loss(
+        self,
+        pred_h_flat: torch.Tensor,  # [N, H] float32
+        prev_ids: torch.Tensor,     # [N] long
+        tgt_ids: torch.Tensor,      # [N, K] long
+        tgt_probs: torch.Tensor,    # [N, K] float (sum=1 per row)
+        unary_top16: torch.Tensor,  # [N, 16] long
+        lm_head: Q8FrozenLMHead,
+        weights: torch.Tensor,      # [N] float
+        temp: float = 0.6,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact CandidateSelector KL over deduped union(tgt_top16, unary_top16)."""
+        n = pred_h_flat.shape[0]
+        cand = torch.cat([tgt_ids[:, :16], unary_top16[:, :16]], dim=-1)  # [N, 32]
+        c_len = cand.shape[1]
+        tril = torch.tril(torch.ones((c_len, c_len), device=cand.device, dtype=torch.bool), diagonal=-1)
+        dup = ((cand.unsqueeze(2) == cand.unsqueeze(1)) & tril.unsqueeze(0)).any(dim=-1)
+        valid = ~dup
+
+        w_cand = lm_head.rows_dequant(cand)  # [N, 32, H]
+        u_cand = torch.einsum("nh,nch->nc", pred_h_flat, w_cand)
+        a_prev = self.sel_pred[prev_ids].float()
+        b_cand = self.sel_succ[cand].float()
+        sh = F.linear(pred_h_flat, self.sel_h_proj)
+        pair = torch.einsum("nr,ncr->nc", a_prev * sh, b_cand)
+        sel_lg = (u_cand + pair) / temp
+        sel_lg = sel_lg.masked_fill(~valid, -1e9)
+
+        # Gather target probs onto cand positions (re-normalized over matched valid entries)
+        match = (cand.unsqueeze(2) == tgt_ids.unsqueeze(1)) & valid.unsqueeze(2)  # [N, 32, K]
+        p_cand = (match.float() * tgt_probs.unsqueeze(1)).sum(dim=-1)
+        p_cand = p_cand / p_cand.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+        log_q = F.log_softmax(sel_lg, dim=-1)
+        q_cand = torch.exp(log_q)
+        ent = (p_cand * torch.log(p_cand.clamp_min(1e-12))).sum(dim=-1)
+        kl = (ent - (p_cand * log_q).sum(dim=-1)).clamp_min(0.0)
+        wsum = weights.sum().clamp_min(1e-6)
+        loss = (kl * weights).sum() / wsum
+        accept = torch.minimum(p_cand, q_cand).sum(dim=-1)
+        top1_ok = (sel_lg.argmax(dim=-1) == p_cand.argmax(dim=-1)).float()
+        return loss, (accept * weights).sum() / wsum, (top1_ok * weights).sum() / wsum
+
     def export_safetensors(self, out_path: str):
         sd = {
             "fc.weight": self.fc.merged_weight_bf16(),
@@ -360,8 +416,8 @@ class DFlash2Trainable(nn.Module):
         print(f"Saved merged BF16 checkpoint: {out_path} ({os.path.getsize(out_path)/1e6:.1f} MB, 81 tensors)")
 
 
-def load_scdt_docs(path: str) -> List[Tuple[np.ndarray, np.ndarray]]:
-    """Load SCDT v1 file into list of (toks [L] int32, taps [L, 10240] float16) grouped by doc_id."""
+def load_scdt_docs(path: str) -> List[Tuple[int, np.ndarray, np.ndarray]]:
+    """Load SCDT v1 file into list of (doc_id, toks [L] int32, taps [L, 10240] float16) grouped by doc_id."""
     docs: dict[int, Tuple[list, list]] = {}
     with open(path, "rb") as f:
         hdr = f.read(64)
@@ -384,9 +440,45 @@ def load_scdt_docs(path: str) -> List[Tuple[np.ndarray, np.ndarray]]:
         tl = np.concatenate(docs[did][0], axis=0)
         hl = np.concatenate(docs[did][1], axis=0)
         if tl.shape[0] >= 16:
-            out.append((tl, hl))
-    print(f"Loaded {len(out)} docs ({sum(x[0].shape[0] for x in out)} tokens) from {path}")
+            out.append((int(did), tl, hl))
+    print(f"Loaded {len(out)} docs ({sum(x[1].shape[0] for x in out)} tokens) from {path}")
     return out
+
+
+def load_sctk_docs(path: str) -> dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Load SCTK v1 exact target top-K logits keyed by doc_id."""
+    out: dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    with open(path, "rb") as f:
+        hdr = f.read(32)
+        magic, ver, k, vocab, tot_tok, tot_doc = struct.unpack("<4sIIIQQ", hdr)
+        assert magic == b"SCTK" and ver == 1 and vocab == VOCAB_SIZE, f"Bad SCTK header: {hdr[:16]}"
+        while True:
+            rh = f.read(8)
+            if not rh:
+                break
+            did, n = struct.unpack("<II", rh)
+            toks = np.frombuffer(f.read(n * 4), dtype=np.int32).copy()
+            tk_ids = np.frombuffer(f.read(n * k * 4), dtype=np.int32).reshape(n, k).copy()
+            tk_lg = np.frombuffer(f.read(n * k * 2), dtype=np.float16).reshape(n, k).copy()
+            out[int(did)] = (toks, tk_ids, tk_lg)
+    print(f"Loaded SCTK top-{k}: {len(out)} docs ({sum(v[0].shape[0] for v in out.values())} tokens) from {path}")
+    return out
+
+
+def build_mixed_targets(
+    tgt_ids: torch.Tensor,     # [N, K]
+    tgt_lg: torch.Tensor,      # [N, K] float
+    true_tok: torch.Tensor,    # [N]
+    temp: float,
+    ce_mix: float = 0.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return (ids [N, K+1 or K], probs [N, K+1 or K]) for single-pass KL + optional CE anchor."""
+    p = torch.softmax(tgt_lg / temp, dim=-1)
+    if ce_mix <= 0.0:
+        return tgt_ids, p
+    p = p * (1.0 - ce_mix)
+    p_extra = torch.full((tgt_ids.shape[0], 1), ce_mix, device=tgt_ids.device, dtype=p.dtype)
+    return torch.cat([tgt_ids, true_tok.unsqueeze(-1)], dim=-1), torch.cat([p, p_extra], dim=-1)
 
 
 def find_file(root: str, name: str) -> str:
@@ -402,14 +494,18 @@ def find_file(root: str, name: str) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default="/kaggle/input")
-    ap.add_argument("--out", default="/kaggle/working/model_id.safetensors")
-    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--out", default="/kaggle/working/model_id_v2.safetensors")
+    ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--ctx-len", type=int, default=128)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=float, default=64.0)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--sel-lr", type=float, default=1e-4)
+    ap.add_argument("--kl-temp", type=float, default=0.6)
+    ap.add_argument("--sel-weight", type=float, default=0.35)
+    ap.add_argument("--ce-mix", type=float, default=0.05)
     ap.add_argument("--vocab-chunk", type=int, default=16384)
     ap.add_argument("--amp-fp16", action="store_true", help="Enable FP16 autocast (off by default to prevent DF2 overflow)")
     ap.add_argument("--seed", type=int, default=42)
@@ -420,120 +516,176 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = bool(args.amp_fp16 and device.type == "cuda")
     amp_dtype = torch.float16 if use_amp else torch.float32
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-    print(f"Device={device} amp_dtype={amp_dtype} use_amp={use_amp} lora_r={args.lora_r} ctx_len={args.ctx_len}")
+    print(f"Device={device} amp_dtype={amp_dtype} lora_r={args.lora_r} ctx={args.ctx_len} kl_temp={args.kl_temp} sel_w={args.sel_weight} ce_mix={args.ce_mix}")
 
     base_st = find_file(args.data_dir, "model.safetensors")
     tgt_st = find_file(args.data_dir, "target_q8_embed_lm.safetensors")
     scdt_p = find_file(args.data_dir, "df2_taps_150k.scdt")
+    sctk_p = find_file(args.data_dir, "df2_topk_150k.sctk")
 
     with safe_open(tgt_st, framework="numpy") as f:
-        emb_q8 = f.get_tensor("token_embd_q8")  # [248320, 64, 34] uint8 (CPU host RAM)
-        lm_q8 = f.get_tensor("output_q8")       # [248320, 64, 34] uint8
+        emb_q8 = f.get_tensor("token_embd_q8")
+        lm_q8 = f.get_tensor("output_q8")
     lm_head = Q8FrozenLMHead(lm_q8, device=device, keep_on_gpu=(device.type == "cuda"))
     emb_q8_t = torch.from_numpy(emb_q8)
-    mask_emb = dequant_q8_0_rows(emb_q8_t[MASK_TOKEN_ID]).to(device, dtype=amp_dtype)  # [2048]
+    mask_emb = dequant_q8_0_rows(emb_q8_t[MASK_TOKEN_ID]).to(device, dtype=amp_dtype)
 
     docs = load_scdt_docs(scdt_p)
-    # Build anchor positions inside each doc (stride 4 gives dense coverage over 150K tokens)
-    anchors = []
-    for di, (tl, _) in enumerate(docs):
-        for p in range(1, tl.shape[0] - BLOCK_SIZE, 4):
-            anchors.append((di, p))
-    print(f"Total training anchors: {len(anchors)}")
+    topk_map = load_sctk_docs(sctk_p)
+    aligned = []
+    for did, tl, hl in docs:
+        if did not in topk_map:
+            continue
+        kt, ki, kl = topk_map[did]
+        assert np.array_equal(tl, kt), f"Doc {did} token mismatch between .scdt and .sctk!"
+        aligned.append((tl, hl, ki, kl))
+    print(f"Aligned docs: {len(aligned)} ({sum(x[0].shape[0] for x in aligned)} tokens, 100% token-exact)")
+
+    train_anchors, val_anchors = [], []
+    for di, (tl, _, _, _) in enumerate(aligned):
+        is_val = (di % 20 == 19)
+        stride = 16 if is_val else 4
+        dst = val_anchors if is_val else train_anchors
+        for p in range(1, tl.shape[0] - BLOCK_SIZE, stride):
+            dst.append((di, p))
+    val_anchors = val_anchors[:256]
+    print(f"Anchors: train={len(train_anchors)} val={len(val_anchors)}")
 
     model = DFlash2Trainable(base_st, r=args.lora_r, alpha=args.lora_alpha).to(device)
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    print(f"Trainable params: {sum(p.numel() for p in trainable)/1e6:.2f}M")
-    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
-
-    # Decay weights emphasizing near draft slots (slots 1..3 matter most for AL!)
+    sel_params = [model.sel_h_proj]
+    main_params = [p for n, p in model.named_parameters() if p.requires_grad and n != "sel_h_proj"]
+    print(f"Trainable params: main={sum(p.numel() for p in main_params)/1e6:.2f}M sel_h={model.sel_h_proj.numel()/1e6:.2f}M")
+    opt = torch.optim.AdamW(
+        [{"params": main_params, "lr": args.lr, "weight_decay": 0.01},
+         {"params": sel_params, "lr": args.sel_lr, "weight_decay": 0.01}],
+    )
     slot_w = torch.tensor([1.0, 0.85, 0.72, 0.60, 0.50, 0.42, 0.35], device=device, dtype=torch.float32)
 
-    total_steps = (len(anchors) * args.epochs) // (args.batch_size * args.grad_accum)
+    def make_batch(idxs):
+        B = len(idxs)
+        C = args.ctx_len
+        ctx_taps = np.zeros((B, C, TAPS * HIDDEN), dtype=np.float16)
+        ctx_pos = np.zeros((B, C), dtype=np.int64)
+        ctx_mask = np.zeros((B, C), dtype=bool)
+        anchor_ids = np.zeros((B,), dtype=np.int64)
+        prev_ids = np.zeros((B, BLOCK_SIZE - 1), dtype=np.int64)
+        blk_pos = np.zeros((B, BLOCK_SIZE), dtype=np.int64)
+        targets = np.zeros((B, BLOCK_SIZE - 1), dtype=np.int64)
+        K_tk = aligned[0][2].shape[1]
+        tk_ids = np.zeros((B, BLOCK_SIZE - 1, K_tk), dtype=np.int64)
+        tk_lgs = np.zeros((B, BLOCK_SIZE - 1, K_tk), dtype=np.float32)
+        for bi, ai in enumerate(idxs):
+            di, p = ai
+            tl, hl, ki, kl = aligned[di]
+            c0 = max(0, p - C)
+            cl = p - c0
+            ctx_taps[bi, C - cl :] = hl[c0:p]
+            ctx_pos[bi, C - cl :] = np.arange(c0, p, dtype=np.int64)
+            ctx_mask[bi, C - cl :] = True
+            anchor_ids[bi] = int(tl[p])
+            blk_pos[bi] = np.arange(p, p + BLOCK_SIZE, dtype=np.int64)
+            prev_ids[bi] = tl[p : p + BLOCK_SIZE - 1]
+            targets[bi] = tl[p + 1 : p + BLOCK_SIZE]
+            # Target distribution predicting tl[p+1+e] sits at position p+e
+            tk_ids[bi] = ki[p : p + BLOCK_SIZE - 1]
+            tk_lgs[bi] = kl[p : p + BLOCK_SIZE - 1].astype(np.float32)
+        a_emb = dequant_q8_0_rows(emb_q8_t[torch.from_numpy(anchor_ids)]).to(device=device, dtype=amp_dtype)
+        blk_emb = mask_emb.view(1, 1, HIDDEN).expand(B, BLOCK_SIZE, HIDDEN).clone()
+        blk_emb[:, 0, :] = a_emb
+        return (
+            torch.from_numpy(ctx_taps).to(device=device, dtype=amp_dtype),
+            torch.from_numpy(ctx_pos).to(device=device),
+            torch.from_numpy(ctx_mask).to(device=device),
+            blk_emb,
+            torch.from_numpy(blk_pos).to(device=device),
+            torch.from_numpy(prev_ids).to(device=device).reshape(-1),
+            torch.from_numpy(targets).to(device=device).reshape(-1),
+            torch.from_numpy(tk_ids).to(device=device).reshape(-1, K_tk),
+            torch.from_numpy(tk_lgs).to(device=device).reshape(-1, K_tk),
+            slot_w.unsqueeze(0).expand(B, BLOCK_SIZE - 1).reshape(-1),
+        )
+
+    @torch.no_grad()
+    def eval_val(tag: str) -> float:
+        model.eval()
+        kl_u_sum = kl_s_sum = acc_s_sum = t1_s_sum = 0.0
+        nb = 0
+        for v0 in range(0, len(val_anchors), args.batch_size):
+            batch = make_batch(val_anchors[v0 : v0 + args.batch_size])
+            t_ctx, t_cpos, t_cmask, blk_emb, t_bpos, prev_f, tgt_f, tk_i, tk_l, w_f = batch
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                pred_h = model.forward_blocks(t_ctx, t_cpos, blk_emb, t_bpos, t_cmask)
+            ph_f = pred_h.reshape(-1, HIDDEN).float()
+            p_ids, p_probs = build_mixed_targets(tk_i, tk_l, tgt_f, args.kl_temp, ce_mix=0.0)
+            kl_u, u_top16 = lm_head.chunked_kl_loss(ph_f, p_ids, p_probs, w_f, temp=args.kl_temp, vocab_chunk=args.vocab_chunk, unary_topk=16)
+            kl_s, acc_s, t1_s = model.selector_kl_loss(ph_f, prev_f, tk_i, p_probs, u_top16, lm_head, w_f, temp=args.kl_temp)
+            kl_u_sum += float(kl_u.item())
+            kl_s_sum += float(kl_s.item())
+            acc_s_sum += float(acc_s.item())
+            t1_s_sum += float(t1_s.item())
+            nb += 1
+        model.train()
+        acc_avg = acc_s_sum / max(nb, 1)
+        print(f"[val {tag}] kl_u={kl_u_sum/max(nb,1):.4f} kl_s={kl_s_sum/max(nb,1):.4f} accept_sel(T={args.kl_temp})={acc_avg:.4f} top1_sel={t1_s_sum/max(nb,1):.4f}", flush=True)
+        return acc_avg
+
+    total_steps = (len(train_anchors) * args.epochs) // (args.batch_size * args.grad_accum)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(total_steps, 1), eta_min=args.lr * 0.1)
 
+    best_acc = eval_val("ep0")
     t0 = time.time()
     step = 0
     for ep in range(args.epochs):
-        perm = np.random.permutation(len(anchors))
+        perm = np.random.permutation(len(train_anchors))
         opt.zero_grad(set_to_none=True)
-        running = 0.0
+        run_u = run_s = 0.0
         micro = 0
         for b0 in range(0, len(perm) - args.batch_size + 1, args.batch_size):
-            idxs = perm[b0 : b0 + args.batch_size]
-            B = len(idxs)
-            C = args.ctx_len
-            ctx_taps = np.zeros((B, C, TAPS * HIDDEN), dtype=np.float16)
-            ctx_pos = np.zeros((B, C), dtype=np.int64)
-            ctx_mask = np.zeros((B, C), dtype=bool)
-            anchor_ids = np.zeros((B,), dtype=np.int64)
-            blk_pos = np.zeros((B, BLOCK_SIZE), dtype=np.int64)
-            targets = np.zeros((B, BLOCK_SIZE - 1), dtype=np.int64)
-
-            for bi, ai in enumerate(idxs):
-                di, p = anchors[int(ai)]
-                tl, hl = docs[di]
-                c0 = max(0, p - C)
-                cl = p - c0
-                # Right-align context window so valid tokens end at C-1
-                ctx_taps[bi, C - cl :] = hl[c0:p]
-                ctx_pos[bi, C - cl :] = np.arange(c0, p, dtype=np.int64)
-                ctx_mask[bi, C - cl :] = True
-                anchor_ids[bi] = int(tl[p])
-                blk_pos[bi] = np.arange(p, p + BLOCK_SIZE, dtype=np.int64)
-                targets[bi] = tl[p + 1 : p + BLOCK_SIZE]
-
-            t_ctx = torch.from_numpy(ctx_taps).to(device=device, dtype=amp_dtype)
-            t_cpos = torch.from_numpy(ctx_pos).to(device=device)
-            t_cmask = torch.from_numpy(ctx_mask).to(device=device)
-            t_bpos = torch.from_numpy(blk_pos).to(device=device)
-            t_tgt = torch.from_numpy(targets).to(device=device)
-
-            a_emb = dequant_q8_0_rows(emb_q8_t[torch.from_numpy(anchor_ids)]).to(device=device, dtype=amp_dtype)
-            blk_emb = mask_emb.view(1, 1, HIDDEN).expand(B, BLOCK_SIZE, HIDDEN).clone()
-            blk_emb[:, 0, :] = a_emb
-
+            idxs = [train_anchors[int(ai)] for ai in perm[b0 : b0 + args.batch_size]]
+            t_ctx, t_cpos, t_cmask, blk_emb, t_bpos, prev_f, tgt_f, tk_i, tk_l, w_f = make_batch(idxs)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                pred_h = model.forward_blocks(t_ctx, t_cpos, blk_emb, t_bpos, t_cmask)  # [B, 7, H]
-
+                pred_h = model.forward_blocks(t_ctx, t_cpos, blk_emb, t_bpos, t_cmask)
             if ep == 0 and step == 0 and micro == 0:
                 print(
                     f"[diag] ctx_ok={bool(torch.isfinite(t_ctx).all())} "
-                    f"emb_ok={bool(torch.isfinite(a_emb).all())} "
                     f"pred_ok={bool(torch.isfinite(pred_h).all())} "
                     f"pred_max={pred_h.detach().abs().max().item():.3f} "
                     f"pred_rms={pred_h.detach().float().pow(2).mean().sqrt().item():.3f}",
                     flush=True,
                 )
-
-            w_flat = slot_w.unsqueeze(0).expand(B, BLOCK_SIZE - 1).reshape(-1)
-            loss = lm_head.chunked_ce_loss(
-                pred_h.reshape(-1, HIDDEN).float(), t_tgt.reshape(-1), w_flat, vocab_chunk=args.vocab_chunk
-            )[0]
+            ph_f = pred_h.reshape(-1, HIDDEN).float()
+            p_ids, p_probs = build_mixed_targets(tk_i, tk_l, tgt_f, args.kl_temp, ce_mix=args.ce_mix)
+            kl_u, u_top16 = lm_head.chunked_kl_loss(ph_f, p_ids, p_probs, w_f, temp=args.kl_temp, vocab_chunk=args.vocab_chunk, unary_topk=16)
+            _, pure_probs = build_mixed_targets(tk_i, tk_l, tgt_f, args.kl_temp, ce_mix=0.0)
+            kl_s, _, _ = model.selector_kl_loss(ph_f, prev_f, tk_i, pure_probs, u_top16, lm_head, w_f, temp=args.kl_temp)
+            loss = (1.0 - args.sel_weight) * kl_u + args.sel_weight * kl_s
             if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss at ep={ep+1} step={step} micro={micro} (pred_max={pred_h.detach().abs().max().item():.3f})")
+                raise RuntimeError(f"Non-finite loss at ep={ep+1} step={step} micro={micro} (kl_u={kl_u.item()} kl_s={kl_s.item()})")
             (loss / args.grad_accum).backward()
-            running += float(loss.item())
+            run_u += float(kl_u.item())
+            run_s += float(kl_s.item())
             micro += 1
 
             if micro >= args.grad_accum:
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                torch.nn.utils.clip_grad_norm_(main_params + sel_params, 1.0)
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 step += 1
                 if step == 1 or step % 50 == 0:
                     el = (time.time() - t0) / 60.0
-                    print(f"ep={ep+1}/{args.epochs} step={step}/{total_steps} loss={running/micro:.4f} lr={sched.get_last_lr()[0]:.2e} elapsed={el:.1f}m", flush=True)
-                running = 0.0
+                    print(f"ep={ep+1}/{args.epochs} step={step}/{total_steps} kl_u={run_u/micro:.4f} kl_s={run_s/micro:.4f} lr={sched.get_last_lr()[0]:.2e} elapsed={el:.1f}m", flush=True)
+                run_u = run_s = 0.0
                 micro = 0
 
-        # Save per-epoch safety checkpoint
-        model.export_safetensors(args.out)
+        acc_ep = eval_val(f"ep{ep+1}")
+        if acc_ep >= best_acc:
+            best_acc = acc_ep
+            model.export_safetensors(args.out)
+        else:
+            print(f"[ckpt] ep{ep+1} accept_sel={acc_ep:.4f} < best={best_acc:.4f}, keeping previous best {args.out}")
 
-    print(f"DONE in {(time.time() - t0)/60.0:.1f} min -> {args.out}")
+    print(f"DONE in {(time.time() - t0)/60.0:.1f} min | best_accept_sel={best_acc:.4f} -> {args.out}")
 
 
 if __name__ == "__main__":
