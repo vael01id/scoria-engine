@@ -176,10 +176,25 @@ int      sc_engine_df2_draft_tree(
     uint32_t       max_nodes,
     sc_df2_tree_t *out_tree
 );
+int      sc_engine_df2_draft_tree_sp(
+    sc_engine_t                   *eng,
+    int32_t                        anchor_tok,
+    uint32_t                       max_nodes,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    sc_df2_tree_t                 *out_tree
+);
 int      sc_engine_forward_tree_greedy_top3(
     sc_engine_t         *eng,
     const sc_df2_tree_t *tree,
     int32_t             *out_top3_ids
+);
+int      sc_engine_forward_tree_topk(
+    sc_engine_t                   *eng,
+    const sc_df2_tree_t           *tree,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    sc_gpu_topk_row_t             *out_rows
 );
 int      sc_engine_commit_tree_path(
     sc_engine_t         *eng,

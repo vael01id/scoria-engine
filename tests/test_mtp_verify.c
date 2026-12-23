@@ -2760,6 +2760,156 @@ static void test_df2_5a_stochastic_dist(void) {
            N, tvd, chi2_red);
 }
 
+static int mock_5b_draft_tree_sp(
+    void *ctx, int32_t anchor_tok, uint32_t max_nodes,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+    int32_t *out_tokens, int32_t *out_parents, uint32_t *out_depths,
+    uint8_t *out_anc_mask, float *out_node_prob, uint32_t *out_n_nodes
+) {
+    (void)ctx; (void)max_nodes; (void)sp; (void)pen_bits;
+    /* 4-node tree: root(anchor) -> {1, 8, 3}; node 1 has no extra child (1-step TVD check) */
+    out_tokens[0] = anchor_tok; out_parents[0] = -1; out_depths[0] = 0U; out_anc_mask[0] = 1U; out_node_prob[0] = 1.0f;
+    out_tokens[1] = 1;          out_parents[1] = 0;  out_depths[1] = 1U; out_anc_mask[1] = 3U; out_node_prob[1] = 0.30f;
+    out_tokens[2] = 8;          out_parents[2] = 0;  out_depths[2] = 1U; out_anc_mask[2] = 5U; out_node_prob[2] = 0.25f;
+    out_tokens[3] = 3;          out_parents[3] = 0;  out_depths[3] = 1U; out_anc_mask[3] = 9U; out_node_prob[3] = 0.15f;
+    *out_n_nodes = 4U;
+    return 0;
+}
+
+static int mock_5b_forward_tree_topk(
+    void *ctx, const int32_t *tokens, const int32_t *parents,
+    const uint32_t *depths, const uint8_t *anc_mask, uint32_t n_nodes,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+    sc_gpu_topk_row_t *out_rows
+) {
+    (void)ctx; (void)tokens; (void)parents; (void)depths; (void)anc_mask; (void)pen_bits;
+    const float inv_t = 1.0f / sp->temperature;
+    uint32_t ord[MOCK_VOCAB];
+    for (uint32_t i = 0U; i < MOCK_VOCAB; ++i) ord[i] = i;
+    for (uint32_t i = 1U; i < MOCK_VOCAB; ++i) {
+        uint32_t ki = ord[i]; float kv = g_5a_logits[ki]; uint32_t j = i;
+        while (j > 0U && g_5a_logits[ord[j - 1U]] < kv) { ord[j] = ord[j - 1U]; j--; }
+        ord[j] = ki;
+    }
+    uint32_t k = (MOCK_VOCAB < SC_GPU_TOPK_MAX) ? MOCK_VOCAB : SC_GPU_TOPK_MAX;
+    sc_gpu_topk_row_t row;
+    memset(&row, 0, sizeof(row));
+    row.k = k;
+    row.max_z = g_5a_logits[ord[0]] * inv_t;
+    double se = 0.0;
+    for (uint32_t i = 0U; i < k; ++i) {
+        row.ids[i] = (int32_t)ord[i];
+        row.vals[i] = g_5a_logits[ord[i]];
+        se += exp((double)(row.vals[i] * inv_t - row.max_z));
+    }
+    row.sum_exp = (float)se;
+    for (uint32_t n = 0U; n < n_nodes; ++n) out_rows[n] = row;
+    return 0;
+}
+
+static int mock_5b_commit_tree(
+    void *ctx, const int32_t *tokens, const int32_t *parents,
+    const uint32_t *depths, uint32_t n_nodes, uint32_t pre_pos,
+    const uint32_t *path_nodes, uint32_t n_path
+) {
+    (void)ctx; (void)tokens; (void)parents; (void)depths; (void)n_nodes;
+    (void)pre_pos; (void)path_nodes; (void)n_path;
+    return 0;
+}
+
+static int mock_5b_fb_topk_unused(
+    void *ctx, const int32_t *tokens, uint32_t n,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+    const int32_t *pen_extra, sc_gpu_topk_row_t *out_rows
+) {
+    (void)ctx; (void)tokens; (void)n; (void)sp; (void)pen_bits; (void)pen_extra; (void)out_rows;
+    return -99;
+}
+
+static void test_df2_5b_stoch_tree(void) {
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) g_5a_logits[v] = -10.0f;
+    g_5a_logits[0] = 1.8f; g_5a_logits[1] = 1.4f; g_5a_logits[2] = 0.9f; g_5a_logits[3] = 0.5f;
+    g_5a_logits[4] = 0.2f; g_5a_logits[5] = -0.3f; g_5a_logits[8] = 1.1f; g_5a_logits[9] = 0.6f;
+
+    sc_spec_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.vocab_size = MOCK_VOCAB;
+    be.forward_batch = mock_fb_5a;
+    be.forward_batch_topk = mock_5b_fb_topk_unused;
+    be.state_capture = mock_noop_snap;
+    be.state_restore = mock_noop_snap;
+    be.state_truncate = mock_noop_trunc;
+    be.dflash2_draft_block = mock_df2_draft_unused;
+    be.dflash2_draft_tree_sp = mock_5b_draft_tree_sp;
+    be.forward_tree_topk = mock_5b_forward_tree_topk;
+    be.commit_tree_path = mock_5b_commit_tree;
+
+    sc_spec_config_t cfg = sc_spec_default_config();
+    cfg.max_draft_k = 0U;
+    cfg.adaptive_k = false;
+    cfg.enable_prompt_lookup = false;
+    cfg.dflash2_max_k = 3U;
+    cfg.dflash2_tree = true;
+    cfg.rng_seed = 0xD5B02026ULL;
+    sc_spec_ctx_t *spec = NULL;
+    CHECK(sc_spec_create(&spec, &be, &cfg) == 0, "df2-5b create");
+
+    sc_spec_sample_params_t sp = { 0.6f, 20, 0.95f, 1.0f, 0.0f };
+    double p_exact[MOCK_VOCAB];
+    memset(p_exact, 0, sizeof(p_exact));
+    float scaled[MOCK_VOCAB], mx = -1e30f;
+    uint32_t ord[MOCK_VOCAB];
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) {
+        scaled[v] = g_5a_logits[v] / sp.temperature;
+        if (scaled[v] > mx) mx = scaled[v];
+        ord[v] = v;
+    }
+    double sum = 0.0;
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) sum += exp((double)(scaled[v] - mx));
+    for (uint32_t i = 1U; i < MOCK_VOCAB; ++i) {
+        uint32_t ki = ord[i]; float kv = scaled[ki]; uint32_t j = i;
+        while (j > 0U && scaled[ord[j - 1U]] < kv) { ord[j] = ord[j - 1U]; j--; }
+        ord[j] = ki;
+    }
+    double cum = 0.0, kept = 0.0;
+    for (int i = 0; i < sp.top_k && i < (int)MOCK_VOCAB; ++i) {
+        double p = exp((double)(scaled[ord[i]] - mx)) / sum;
+        if (p <= 1e-8) continue;
+        p_exact[ord[i]] = p;
+        kept += p;
+        cum += p;
+        if (cum >= (double)sp.top_p) break;
+    }
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) p_exact[v] /= kept;
+
+    int counts[MOCK_VOCAB];
+    memset(counts, 0, sizeof(counts));
+    const int N = 200000;
+    for (int i = 0; i < N; ++i) {
+        sc_spec_reset(spec, NULL, 0U, 0U, NULL);
+        int32_t out[16];
+        sc_spec_step_info_t info;
+        int n_em = sc_spec_step(spec, 2, &sp, out, &info);
+        CHECK(n_em >= 1 && info.draft_source == SC_DRAFT_DFLASH2, "df2-5b step");
+        CHECK(out[0] >= 0 && out[0] < (int32_t)MOCK_VOCAB, "df2-5b range");
+        counts[out[0]]++;
+    }
+    double tvd = 0.0, chi2 = 0.0;
+    int df = 0;
+    for (uint32_t v = 0U; v < MOCK_VOCAB; ++v) {
+        double e = p_exact[v] * (double)N;
+        double obs = (double)counts[v];
+        tvd += fabs(obs / (double)N - p_exact[v]);
+        if (e >= 5.0) { double d = obs - e; chi2 += (d * d) / e; df++; }
+    }
+    tvd *= 0.5;
+    double chi2_red = (df > 1) ? (chi2 / (double)(df - 1)) : chi2;
+    CHECK(tvd < 0.004 && chi2_red < 3.0, "df2-5b TVD=%.5f chi2_red=%.2f", tvd, chi2_red);
+    sc_spec_free(spec);
+    printf("PASS: DF-5B stochastic DDTree deterministic-set verify (N=%d, temp=0.6, top_k=20, top_p=0.95): TVD=%.5f, chi2/df=%.2f\n",
+           N, tvd, chi2_red);
+}
+
 int main(void) {
     printf("=== Scoria Phase 5-6 MTP + Prompt-Lookup Verification Suite ===\n");
     test_prompt_lookup_unit();
@@ -2777,6 +2927,7 @@ int main(void) {
     test_p9_1_sam_and_m17();
     test_df2_fb_adaptive_k();
     test_df2_5a_stochastic_dist();
+    test_df2_5b_stoch_tree();
 
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_fails);

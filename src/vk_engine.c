@@ -13759,11 +13759,13 @@ int sc_engine_df2_draft_block(
                                         NULL, NULL, NULL, out_k_drafted);
 }
 
-int sc_engine_df2_draft_tree(
-    sc_engine_t   *eng,
-    int32_t        anchor_tok,
-    uint32_t       max_nodes,
-    sc_df2_tree_t *out_tree
+int sc_engine_df2_draft_tree_sp(
+    sc_engine_t                   *eng,
+    int32_t                        anchor_tok,
+    uint32_t                       max_nodes,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    sc_df2_tree_t                 *out_tree
 ) {
     if (!eng || !eng->df2_loaded || !out_tree || max_nodes < 2U) return -1;
     if (max_nodes > 8U) max_nodes = 8U;
@@ -13848,6 +13850,27 @@ int sc_engine_df2_draft_tree(
                                  cand_ids, unary_logits, NULL, lattice,
                                  dummy_ids, dummy_p, err, sizeof(err));
     if (rc == 0) {
+        if (sp && sp->temperature > 0.0f) {
+            const float inv_t = 1.0f / sp->temperature;
+            const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+            const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+            const bool  hp_pen = (pen_bits != NULL) && (rp > 1.0f || pp > 0.0f);
+            for (uint32_t e = 0U; e < k_max; ++e) {
+                const int32_t *ce = cand_ids + (size_t)e * top_k;
+                for (uint32_t p = 0U; p < top_k; ++p) {
+                    float *row = lattice + ((size_t)e * top_k + p) * top_k;
+                    for (uint32_t c = 0U; c < top_k; ++c) {
+                        float v = row[c];
+                        if (hp_pen && ce[c] >= 0 && (uint32_t)ce[c] < eng->hp.vocab_size &&
+                            ((pen_bits[(uint32_t)ce[c] >> 5U] >> ((uint32_t)ce[c] & 31U)) & 1U) != 0U) {
+                            v = (v > 0.0f) ? (v / rp) : (v * rp);
+                            v -= pp;
+                        }
+                        row[c] = v * inv_t;
+                    }
+                }
+            }
+        }
         memset(out_tree, 0, sizeof(*out_tree));
         rc = sc_df2_build_ddtree(anchor_tok, k_max, top_k, cand_ids, lattice, k_max + 1U,
                                  out_tree->tokens, out_tree->parents, out_tree->depths,
@@ -13872,6 +13895,15 @@ int sc_engine_df2_draft_tree(
     return rc;
 }
 
+int sc_engine_df2_draft_tree(
+    sc_engine_t   *eng,
+    int32_t        anchor_tok,
+    uint32_t       max_nodes,
+    sc_df2_tree_t *out_tree
+) {
+    return sc_engine_df2_draft_tree_sp(eng, anchor_tok, max_nodes, NULL, NULL, out_tree);
+}
+
 int sc_engine_forward_tree_greedy_top3(
     sc_engine_t         *eng,
     const sc_df2_tree_t *tree,
@@ -13888,6 +13920,44 @@ int sc_engine_forward_tree_greedy_top3(
     eng->active_tree = tree;
     int rc = forward_prefill_chunk_gpu(eng, tree->tokens, P, true, false, NULL,
                                        out_top3_ids, true, NULL, NULL, NULL,
+                                       false, UINT32_MAX, true, false, 0U, P);
+    eng->active_tree = NULL;
+    if (rc == 0) {
+        eng->pos += P;
+        eng->decode_forwarded_tokens += P;
+    }
+    eng->decode_ms += now_ms(eng) - t0;
+    return rc;
+}
+
+int sc_engine_forward_tree_topk(
+    sc_engine_t                   *eng,
+    const sc_df2_tree_t           *tree,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    sc_gpu_topk_row_t             *out_rows
+) {
+    if (!eng || !tree || !sp || !out_rows || tree->n_nodes < 2U || tree->n_nodes > 8U) return -1;
+    if (eng->pos + tree->n_nodes > eng->hp.idx_top_k) return -3;
+    if (eng->ckpt_cap < tree->n_nodes) return -4;
+
+    double t0 = now_ms(eng);
+    const uint32_t P = tree->n_nodes;
+    sc_spec_sample_params_t sp_q = *sp;
+    if ((sp->repeat_penalty > 1.0f || sp->presence_penalty > 0.0f) && sp_q.top_k > 0 && sp_q.top_k < 32) {
+        sp_q.top_k = 32;
+    }
+    sc_topk_req_t req = {
+        .sp        = &sp_q,
+        .pen_bits  = pen_bits,
+        .pen_extra = NULL,
+        .out_rows  = out_rows
+    };
+    eng->ckpt_pre_pos = eng->pos;
+    eng->ckpt_had_mtp_draft = false;
+    eng->active_tree = tree;
+    int rc = forward_prefill_chunk_gpu(eng, tree->tokens, P, true, false, NULL,
+                                       NULL, false, NULL, &req, NULL,
                                        false, UINT32_MAX, true, false, 0U, P);
     eng->active_tree = NULL;
     if (rc == 0) {

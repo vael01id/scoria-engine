@@ -163,9 +163,17 @@ typedef struct sc_spec_backend {
     int (*dflash2_draft_tree)(void *ctx, int32_t anchor_tok, uint32_t max_nodes,
                               int32_t *out_tokens, int32_t *out_parents, uint32_t *out_depths,
                               uint8_t *out_anc_mask, float *out_node_prob, uint32_t *out_n_nodes);
+    int (*dflash2_draft_tree_sp)(void *ctx, int32_t anchor_tok, uint32_t max_nodes,
+                                 const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+                                 int32_t *out_tokens, int32_t *out_parents, uint32_t *out_depths,
+                                 uint8_t *out_anc_mask, float *out_node_prob, uint32_t *out_n_nodes);
     int (*forward_tree_greedy_top3)(void *ctx, const int32_t *tokens, const int32_t *parents,
                                     const uint32_t *depths, const uint8_t *anc_mask,
                                     uint32_t n_nodes, int32_t *out_top3_ids);
+    int (*forward_tree_topk)(void *ctx, const int32_t *tokens, const int32_t *parents,
+                             const uint32_t *depths, const uint8_t *anc_mask, uint32_t n_nodes,
+                             const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+                             sc_gpu_topk_row_t *out_rows);
     int (*commit_tree_path)(void *ctx, const int32_t *tokens, const int32_t *parents,
                             const uint32_t *depths, uint32_t n_nodes, uint32_t pre_pos,
                             const uint32_t *path_nodes, uint32_t n_path);

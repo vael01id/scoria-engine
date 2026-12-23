@@ -2018,6 +2018,172 @@ int sc_spec_step(
             return frc;
         }
     }
+    if (has_df2 && !df2_fallback_blk40 && k_pld < 6U && ctx->cfg.dflash2_tree && !greedy &&
+        use_gpu_topk && sp->top_k > 0 && sp->top_k <= 24 &&
+        ctx->be.dflash2_draft_tree_sp && ctx->be.forward_tree_topk && ctx->be.commit_tree_path &&
+        pre_pos + 8U <= 2048U) {
+        uint32_t df2_k_cap = ctx->cfg.dflash2_max_k;
+        if (df2_k_cap > 7U) df2_k_cap = 7U;
+        if (ctx->be.dflash2_govern) {
+            uint32_t gov_k = df2_k_cap;
+            bool fb = false;
+            if (ctx->be.dflash2_govern(ctx->be.ctx, df2_k_cap, &gov_k, &fb) == 0) {
+                if (fb) { df2_fallback_blk40 = true; df2_k_cap = 0U; }
+                else df2_k_cap = gov_k;
+            }
+        }
+        int32_t  t_toks[8], t_pars[8];
+        uint32_t t_deps[8], t_n = 0U;
+        uint8_t  t_mask[8];
+        float    t_prob[8];
+        sc_gpu_topk_row_t t_rows[8];
+        if (df2_k_cap > 0U &&
+            ctx->be.dflash2_draft_tree_sp(ctx->be.ctx, cur_tok, df2_k_cap + 1U, sp, pen_bits_ptr,
+                                          t_toks, t_pars, t_deps, t_mask, t_prob, &t_n) == 0 && t_n >= 2U) {
+            int frc = ctx->be.forward_tree_topk(ctx->be.ctx, t_toks, t_pars, t_deps, t_mask, t_n,
+                                                sp, pen_bits_ptr, t_rows);
+            if (frc == 0) {
+                const float rp = (sp->repeat_penalty > 1.0f) ? sp->repeat_penalty : 1.0f;
+                const float pp = (sp->presence_penalty > 0.0f) ? sp->presence_penalty : 0.0f;
+                const float inv_t = 1.0f / sp->temperature;
+                uint32_t path[8];
+                uint32_t cur = 0U, acc = 0U;
+                int32_t  ntok = 0;
+                path[0] = 0U;
+                for (;;) {
+                    sc_gpu_topk_row_t row = t_rows[cur];
+                    if (has_penalty && acc > 0U && row.k > 0U) {
+                        bool changed = false;
+                        for (uint32_t i = 0U; i < row.k; ++i) {
+                            int32_t tid = row.ids[i];
+                            if (tid < 0 || (uint32_t)tid >= V) continue;
+                            if (pen_bits_ptr && ((pen_bits_ptr[(uint32_t)tid >> 5U] >> ((uint32_t)tid & 31U)) & 1U) != 0U) continue;
+                            bool in_path = false;
+                            for (uint32_t pi = 1U; pi <= acc; ++pi) {
+                                if (t_toks[path[pi]] == tid) { in_path = true; break; }
+                            }
+                            if (in_path) {
+                                row.vals[i] = apply_one_penalty(row.vals[i], rp, pp);
+                                changed = true;
+                            }
+                        }
+                        if (changed) {
+                            for (uint32_t i = 1U; i < row.k; ++i) {
+                                float kv = row.vals[i];
+                                int32_t ki = row.ids[i];
+                                uint32_t j = i;
+                                while (j > 0U && row.vals[j - 1U] < kv) {
+                                    row.vals[j] = row.vals[j - 1U];
+                                    row.ids[j]  = row.ids[j - 1U];
+                                    j--;
+                                }
+                                row.vals[j] = kv;
+                                row.ids[j]  = ki;
+                            }
+                            float mx = row.vals[0] * inv_t;
+                            double se = 0.0;
+                            for (uint32_t i = 0U; i < row.k; ++i) se += exp((double)(row.vals[i] * inv_t - mx));
+                            row.max_z = mx;
+                            row.sum_exp = (float)se;
+                        }
+                    }
+                    sc_sparse_prob_t sp_cur;
+                    topk_row_to_sparse(&row, sp, &sp_cur);
+
+                    uint32_t ch_node[8], ch_n = 0U;
+                    double   ch_p[8], p_set = 0.0;
+                    for (uint32_t c = 1U; c < t_n && ch_n < 8U; ++c) {
+                        if (t_pars[c] != (int32_t)cur) continue;
+                        double pc = 0.0;
+                        for (uint32_t i = 0U; i < sp_cur.n; ++i) {
+                            if (sp_cur.id[i] == t_toks[c]) { pc = (double)sp_cur.p[i]; break; }
+                        }
+                        ch_node[ch_n] = c;
+                        ch_p[ch_n]    = pc;
+                        p_set        += pc;
+                        ch_n++;
+                    }
+                    if (p_set > 1.0) p_set = 1.0;
+
+                    const double u = rng_uniform01(&ctx->rng);
+                    if (acc < 7U && p_set > 0.0 && u < p_set) {
+                        double cum = 0.0;
+                        uint32_t pick_c = ch_node[0];
+                        for (uint32_t b = 0U; b < ch_n; ++b) {
+                            if (ch_p[b] <= 0.0) continue;
+                            pick_c = ch_node[b];
+                            cum += ch_p[b];
+                            if (u < cum) break;
+                        }
+                        out_tokens[acc++] = t_toks[pick_c];
+                        cur = pick_c;
+                        path[acc] = cur;
+                        continue;
+                    }
+                    /* Exact complement sample from P restricted to V \ S_cur (zero TVD!) */
+                    double rem = 1.0 - p_set;
+                    int32_t chosen = sp_cur.id[0];
+                    if (rem > 1e-12) {
+                        double target = u - p_set;
+                        double cum = 0.0;
+                        bool found_any = false;
+                        for (uint32_t i = 0U; i < sp_cur.n; ++i) {
+                            bool in_s = false;
+                            for (uint32_t b = 0U; b < ch_n; ++b) {
+                                if (t_toks[ch_node[b]] == sp_cur.id[i]) { in_s = true; break; }
+                            }
+                            if (in_s) continue;
+                            chosen = sp_cur.id[i];
+                            found_any = true;
+                            cum += (double)sp_cur.p[i];
+                            if (target < cum) break;
+                        }
+                        if (!found_any) {
+                            double u2 = rng_uniform01(&ctx->rng), c2 = 0.0;
+                            for (uint32_t i = 0U; i < sp_cur.n; ++i) {
+                                chosen = sp_cur.id[i];
+                                c2 += (double)sp_cur.p[i];
+                                if (u2 < c2) break;
+                            }
+                        }
+                    } else {
+                        double u2 = rng_uniform01(&ctx->rng), c2 = 0.0;
+                        for (uint32_t i = 0U; i < sp_cur.n; ++i) {
+                            chosen = sp_cur.id[i];
+                            c2 += (double)sp_cur.p[i];
+                            if (u2 < c2) break;
+                        }
+                    }
+                    ntok = chosen;
+                    break;
+                }
+                int crc = ctx->be.commit_tree_path(ctx->be.ctx, t_toks, t_pars, t_deps, t_n, pre_pos, path, acc + 1U);
+                if (crc != 0) return crc;
+                uint32_t n_em = acc + 1U;
+                ctx->pos = pre_pos + n_em;
+                for (uint32_t i = 0U; i < acc; ++i) {
+                    if (hist_push(ctx, out_tokens[i]) != 0) return -2;
+                }
+                out_tokens[acc] = ntok;
+                ctx->total_steps++;
+                ctx->total_emitted  += (uint64_t)n_em;
+                ctx->total_drafted  += (uint64_t)(t_n - 1U);
+                ctx->total_accepted += (uint64_t)acc;
+                ctx->df2_drafted    += (uint64_t)(t_n - 1U);
+                ctx->df2_accepted   += (uint64_t)acc;
+                if (ctx->be.dflash2_outcome) ctx->be.dflash2_outcome(ctx->be.ctx, t_n - 1U, acc);
+                if (out_info) {
+                    out_info->draft_source = SC_DRAFT_DFLASH2;
+                    out_info->k_drafted    = t_n - 1U;
+                    out_info->k_accepted   = acc;
+                    out_info->n_emitted    = n_em;
+                    out_info->new_pos      = pre_pos + n_em;
+                }
+                return (int)n_em;
+            }
+            return frc;
+        }
+    }
     if (has_df2 && !df2_fallback_blk40 && k_pld < 6U) {
         uint32_t df2_k_cap = ctx->cfg.dflash2_max_k;
         if (df2_k_cap > 7U) df2_k_cap = 7U;
