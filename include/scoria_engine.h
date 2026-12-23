@@ -65,6 +65,7 @@ typedef struct {
     float       toll_margin;             /* TollRoute opt-in: miss->resident logit margin (0.0 = OFF/lossless) */
     uint32_t    toll_max_subs;           /* TollRoute max replaced ranks per token (default 2) */
     uint32_t    toll_min_rank;           /* TollRoute protected top ranks (default 3) */
+    bool        split_proj_io;           /* Split-projection async NVMe IO (gate+up -> Stage 0, down -> Stage 1) */
 } sc_engine_config_t;
 
 typedef struct {

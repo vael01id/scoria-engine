@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <ioringapi.h>
+#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -400,6 +401,19 @@ int sc_io_poll_completions_ex(sc_io_t *io, uint64_t *out_tags, int32_t *out_stat
     if (!io || !out_tags || max_tags == 0) return SC_IO_EINVAL;
     if (wait_min > max_tags) wait_min = max_tags;
     if (wait_min && sc_io_flush(io) != SC_IO_OK) return SC_IO_ESYS;
+    if (wait_min && timeout_ms != 0U && io->backend == SC_IO_BACKEND_IORING) {
+        LARGE_INTEGER qpf, q0, qn;
+        QueryPerformanceFrequency(&qpf);
+        QueryPerformanceCounter(&q0);
+        int64_t spin_ticks = qpf.QuadPart * 150LL / 1000000LL;
+        for (;;) {
+            reap(io, 0);
+            if (io->done_n >= wait_min || io->active_ops == 0) break;
+            QueryPerformanceCounter(&qn);
+            if (qn.QuadPart - q0.QuadPart >= spin_ticks) break;
+            _mm_pause();
+        }
+    }
     ULONGLONG t0 = GetTickCount64();
     for (;;) {
         reap(io, 0);
@@ -628,7 +642,7 @@ int sc_io_open_shards(sc_io_t **out_io, const char *const *paths, uint32_t n_pat
     *out_io = NULL;
     sc_io_t *io = (sc_io_t *)calloc(1, sizeof(sc_io_t));
     if (!io) { set_err(err_buf, err_cap, "out of memory", 0); return SC_IO_ESYS; }
-    uint32_t bpio_active = 0U, bpio_vetoed = 0U;
+    uint32_t bpio_active = 0U, bpio_vetoed = 0U, prio_ok = 0U;
     wchar_t  bpio_veto_drv[64] = { 0 };
     for (uint32_t i = 0; i < n_paths && paths[i]; ++i) {
         HANDLE h = CreateFileA(paths[i], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
@@ -640,11 +654,18 @@ int sc_io_open_shards(sc_io_t **out_io, const char *const *paths, uint32_t n_pat
             sc_io_close(io);
             return SC_IO_EOPEN;
         }
-        (void)try_set_io_prio_high(h);
+        if (try_set_io_prio_high(h)) prio_ok++;
         try_enable_bypass_io(h, &bpio_active, &bpio_vetoed, bpio_veto_drv, 64U);
         io->files[i] = h;
         io->sizes[i] = (uint64_t)sz.QuadPart;
         io->n_shards = i + 1;
+    }
+    {
+        static bool prio_logged = false;
+        if (!prio_logged) {
+            prio_logged = true;
+            fprintf(stderr, "[io] IoPriorityHintHigh: %u/%u handles active\n", prio_ok, io->n_shards);
+        }
     }
     if (bpio_active > 0U || bpio_vetoed > 0U) {
         static bool bpio_logged = false;

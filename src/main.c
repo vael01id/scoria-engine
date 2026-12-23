@@ -2637,6 +2637,7 @@ static void print_usage(void) {
         "  --toll-margin <f>        Opt-in TollRoute miss->resident logit margin (0.0 = OFF)\n"
         "  --toll-max-subs <n>      TollRoute max substituted ranks/token (default 2)\n"
         "  --toll-min-rank <r>      TollRoute protected top ranks (default 3)\n"
+        "  --split-proj-io <0|1>    Split-projection async NVMe IO gate+up/down (default 1)\n"
         "  --temp <f> --top-k <k> --top-p <p> --seed <u> --repeat-penalty <f> --presence-penalty <f>\n"
         "  --think-budget <n>       Auto-close </think> after <n> thinking tokens (interactive & --serve; 0=unlimited)\n"
         "  --serve <port>           Start OpenAI-compatible HTTP/SSE server on 127.0.0.1:<port>\n"
@@ -3217,6 +3218,8 @@ int main(int argc, char **argv) {
             ecfg.toll_max_subs = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--toll-min-rank") == 0 && i + 1 < argc) {
             ecfg.toll_min_rank = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--split-proj-io") == 0 && i + 1 < argc) {
+            ecfg.split_proj_io = (atoi(argv[++i]) != 0);
         } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
             sp.temperature = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {

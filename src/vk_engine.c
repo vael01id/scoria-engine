@@ -2818,6 +2818,53 @@ static inline int eng_submit_expert_io(
                                staging_slot_ptr(eng, slot_idx), slot_idx, user_tag);
 }
 
+static inline int eng_submit_expert_io_split(
+    sc_engine_t    *eng,
+    uint32_t        layer,
+    uint32_t        eid,
+    sc_slice_loc_t  loc[SC_EXP_N_PROJS],
+    uint32_t        data_off[SC_EXP_N_PROJS],
+    uint32_t        slot_idx,
+    uint64_t        tag_gu,
+    uint64_t        tag_d,
+    bool            use_q2k,
+    bool           *out_split
+) {
+    if (out_split) *out_split = false;
+    if (eng->cfg.split_proj_io && layer < eng->n_trunk && eid < SC_N_EXPERTS) {
+        uint32_t parity = eid & 1U;
+        bool is_hob = use_q2k && eng->has_hobbit && eng->hobbit_off[parity][layer][eid] != UINT64_MAX;
+        bool is_str = !is_hob && eng->has_expert_stripe && eng->stripe_off[parity][layer][eid] != UINT64_MAX;
+        if (is_hob || is_str) {
+            uint64_t foff  = is_hob ? eng->hobbit_off[parity][layer][eid] : eng->stripe_off[parity][layer][eid];
+            uint32_t shard = (is_hob ? eng->hobbit_shard_base : eng->stripe_shard_base) + parity;
+            uint32_t g_len = is_hob ? shadow_proj_len(eng, &loc[SC_EXP_GATE]) : loc[SC_EXP_GATE].logical_len;
+            uint32_t u_len = is_hob ? shadow_proj_len(eng, &loc[SC_EXP_UP])   : loc[SC_EXP_UP].logical_len;
+            uint32_t d_len = is_hob ? shadow_proj_len(eng, &loc[SC_EXP_DOWN]) : loc[SC_EXP_DOWN].logical_len;
+            uint32_t gu_len = g_len + u_len;
+            if ((foff & 4095ULL) == 0ULL && (gu_len & 4095U) == 0U && (d_len & 4095U) == 0U &&
+                gu_len > 0U && d_len > 0U) {
+                if (is_hob) {
+                    loc[SC_EXP_GATE].logical_len = g_len;
+                    loc[SC_EXP_UP].logical_len   = u_len;
+                    loc[SC_EXP_DOWN].logical_len = d_len;
+                }
+                data_off[SC_EXP_GATE] = 0U;
+                data_off[SC_EXP_UP]   = g_len;
+                data_off[SC_EXP_DOWN] = gu_len;
+                uint8_t *slot_ptr = (uint8_t *)staging_slot_ptr(eng, slot_idx);
+                int rc = sc_io_submit_expert_contig(eng->io, shard, foff, gu_len, slot_ptr, slot_idx, tag_gu);
+                if (rc != SC_IO_OK) return rc;
+                rc = sc_io_submit_expert_contig(eng->io, shard, foff + gu_len, d_len, slot_ptr + gu_len, slot_idx, tag_d);
+                if (rc != SC_IO_OK) return rc;
+                if (out_split) *out_split = true;
+                return SC_IO_OK;
+            }
+        }
+    }
+    return eng_submit_expert_io(eng, layer, eid, loc, data_off, slot_idx, tag_gu, use_q2k);
+}
+
 static uint32_t alloc_staging_slot(sc_engine_t *eng, const bool *in_use_mask) {
     uint64_t done_xfer = 0;
     sc_vk_timeline_value(&eng->vk, eng->xfer_sem, &done_xfer);
@@ -5037,6 +5084,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.toll_margin            = 0.0f;
     c.toll_max_subs          = 2U;
     c.toll_min_rank          = 3U;
+    c.split_proj_io          = true;
     return c;
 }
 
@@ -6549,10 +6597,16 @@ typedef struct {
     bool            is_hit_t2;    /* Tier-2 memcpy'd to staging */
     bool            is_miss_io;   /* IoRing in-flight */
     bool            io_done;
+    bool            split_io;     /* gate+up (io_tag) & down (io_tag_d) split async reads */
+    bool            io_gu_done;
+    bool            io_d_done;
+    bool            stg0_done;
+    bool            stg1_done;
     bool            is_q2k;       /* P4-5b HOBBIT 2-bit Q2_K */
     bool            from_soa;     /* P9-5: staging payload is already IQ4_XS 16B-SoA */
     uint32_t        st_slot;
     uint64_t        io_tag;
+    uint64_t        io_tag_d;
     sc_cache_slot_t cslot;
     sc_slice_loc_t  loc[SC_EXP_N_PROJS];
     uint32_t        data_off[SC_EXP_N_PROJS];
@@ -6600,7 +6654,8 @@ static bool cmd_requant_mtp_batch_gpu(
 
 /* ---- Batched Zero-Inter-Expert-Barrier MoE Dispatch + Fused GPU Promotion Helper ---- */
 
-static void cmd_dispatch_expert_batch(
+/* stage_mask: 0 = full (Stage 0 + quant + Stage 1), 1 = Stage 0 + quant, 2 = Stage 1 only */
+static void cmd_dispatch_expert_batch_ex(
     const sc_engine_t     *eng,
     VkCommandBuffer        cmd,
     uint32_t               cl,
@@ -6613,8 +6668,12 @@ static void cmd_dispatch_expert_batch(
     bool                   skip_shexp_stage0,
     const sc_gpu_layer_t  *L,
     bool                   shexp_is_q8,
-    const float            shexp_g[SC_MAX_BATCH_GPU]
+    const float            shexp_g[SC_MAX_BATCH_GPU],
+    uint32_t               desc_base,
+    uint32_t               stage_mask
 ) {
+    const bool do_s0 = (stage_mask != 2U);
+    const bool do_s1 = (stage_mask != 1U);
     const uint32_t H = eng->hp.hidden_size;
     const uint32_t F = eng->hp.moe_ff_dim;
     const uint32_t Fsh = eng->hp.shared_ff_dim;
@@ -6644,7 +6703,8 @@ static void cmd_dispatch_expert_batch(
         else               norm_list[n_norm++] = u;
     }
 
-    const uint64_t desc_off = 4608ULL + (uint64_t)(eng->comp_cur & 7U) * 4096ULL;
+    const uint64_t desc_off = 4608ULL + (uint64_t)(eng->comp_cur & 7U) * 4096ULL +
+                              (uint64_t)desc_base * sizeof(sc_moe_desc_t);
     sc_moe_desc_t *descs = (sc_moe_desc_t *)(eng->bar_ctrl_ptr + desc_off);
     const VkDeviceAddress desc_bda = eng->bar_ctrl_bda + desc_off;
     for (uint32_t i = 0; i < n_list; ++i) {
@@ -6693,110 +6753,182 @@ static void cmd_dispatch_expert_batch(
     const int  sh_ec    = shexp_fused_ec(L);
     (void)shexp_is_q8;
 
-    /* Pass 1: Shared expert + batched Stage 0 dispatches for normal + Q2_K routed experts */
-    if (do_shexp && !skip_shexp_stage0) {
-        if (sh_ec >= 0) {
-            const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][ms];
-            uint32_t srpw0 = 64U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
-            pc_moe_swiglu_t pc = {
-                .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
-                .x_q8_bda = eng->bda_cur_q8, .out_bda = shexp_inter_bda,
-                .hidden = H, .ff_dim = Fsh, .M = M, .accum = 0U,
-                .rw = { shexp_g[0], shexp_g[1], shexp_g[2], shexp_g[3] }
-            };
-            sc_vk_cmd_dispatch(cmd, ps0, &pc, (Fsh + srpw0 - 1U) / srpw0, 1U, 1U);
-        } else {
-            cmd_matvec(eng, cmd, &L->ffn_gate_shexp, eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_g, M, 0U, 1.0f);
-            cmd_matvec(eng, cmd, &L->ffn_up_shexp,   eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_u, M, 0U, 1.0f);
-        }
-    }
-    if (n_norm > 0U) {
-        pc_moe_swiglu_t pc0 = {
-            .gate_bda = desc_bda, .up_bda = 0ULL, .down_bda = 0ULL,
-            .x_q8_bda = 0ULL, .out_bda = 0ULL,
-            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
-            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
-        };
-        sc_vk_cmd_dispatch(cmd, p0, &pc0, gx0, n_norm, 1U);
-    }
-    if (n_q2k > 0U) {
-        const uint32_t shadow_ec = shadow_exp_class(eng);
-        const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[shadow_ec][0][ms];
-        uint32_t qsg0  = pq0->subgroup_size ? pq0->subgroup_size : 32U;
-        uint32_t qrpw0 = 64U / qsg0;
-        pc_moe_swiglu_t pc0 = {
-            .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
-            .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
-            .x_q8_bda = 0ULL, .out_bda = 0ULL,
-            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
-            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
-        };
-        sc_vk_cmd_dispatch(cmd, pq0, &pc0, (F + qrpw0 - 1U) / qrpw0, n_q2k, 1U);
-    }
     if (!do_shexp && n_list == 0U) return;
-    sc_vk_cmd_barrier_compute(cmd);
 
-    /* Pass 2: Shared expert quant + ONE batched quant_q8_1 dispatch (mode 2) for ALL routed experts! */
-    if (do_shexp) {
-        if (sh_ec >= 0) {
-            cmd_quant_q8_1(eng, cmd, shexp_inter_bda, shexp_inter_q8_bda, Fsh, M);
-        } else {
-            pc_moe_reduce_t pm1 = {
-                .exp_bda = eng->bda_shexp_g, .shexp_bda = eng->bda_shexp_u,
-                .map_bda = eng->rb_shexp_gate_bda, .res_hc_bda = shexp_inter_q8_bda,
-                .inj_bda = 0ULL, .D = Fsh, .hc = eng->hp.hc_count, .M = M, .top_k = 0U, .mode = 1U
+    if (do_s0) {
+        /* Pass 1: Shared expert + batched Stage 0 dispatches for normal + Q2_K routed experts */
+        if (do_shexp && !skip_shexp_stage0) {
+            if (sh_ec >= 0) {
+                const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][ms];
+                uint32_t srpw0 = 64U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
+                pc_moe_swiglu_t pc = {
+                    .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
+                    .x_q8_bda = eng->bda_cur_q8, .out_bda = shexp_inter_bda,
+                    .hidden = H, .ff_dim = Fsh, .M = M, .accum = 0U,
+                    .rw = { shexp_g[0], shexp_g[1], shexp_g[2], shexp_g[3] }
+                };
+                sc_vk_cmd_dispatch(cmd, ps0, &pc, (Fsh + srpw0 - 1U) / srpw0, 1U, 1U);
+            } else {
+                cmd_matvec(eng, cmd, &L->ffn_gate_shexp, eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_g, M, 0U, 1.0f);
+                cmd_matvec(eng, cmd, &L->ffn_up_shexp,   eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_u, M, 0U, 1.0f);
+            }
+        }
+        if (n_norm > 0U) {
+            pc_moe_swiglu_t pc0 = {
+                .gate_bda = desc_bda, .up_bda = 0ULL, .down_bda = 0ULL,
+                .x_q8_bda = 0ULL, .out_bda = 0ULL,
+                .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+                .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
             };
-            sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm1, ((Fsh >> 5U) + 3U) / 4U, M, 1U);
+            sc_vk_cmd_dispatch(cmd, p0, &pc0, gx0, n_norm, 1U);
+        }
+        if (n_q2k > 0U) {
+            const uint32_t shadow_ec = shadow_exp_class(eng);
+            const sc_vk_pipeline_t *pq0 = &eng->p_moe_swiglu[shadow_ec][0][ms];
+            uint32_t qsg0  = pq0->subgroup_size ? pq0->subgroup_size : 32U;
+            uint32_t qrpw0 = 64U / qsg0;
+            pc_moe_swiglu_t pc0 = {
+                .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
+                .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
+                .x_q8_bda = 0ULL, .out_bda = 0ULL,
+                .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+                .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
+            };
+            sc_vk_cmd_dispatch(cmd, pq0, &pc0, (F + qrpw0 - 1U) / qrpw0, n_q2k, 1U);
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+
+        /* Pass 2: Shared expert quant + ONE batched quant_q8_1 dispatch (mode 2) for ALL routed experts! */
+        if (do_shexp) {
+            if (sh_ec >= 0) {
+                cmd_quant_q8_1(eng, cmd, shexp_inter_bda, shexp_inter_q8_bda, Fsh, M);
+            } else {
+                pc_moe_reduce_t pm1 = {
+                    .exp_bda = eng->bda_shexp_g, .shexp_bda = eng->bda_shexp_u,
+                    .map_bda = eng->rb_shexp_gate_bda, .res_hc_bda = shexp_inter_q8_bda,
+                    .inj_bda = 0ULL, .D = Fsh, .hc = eng->hp.hc_count, .M = M, .top_k = 0U, .mode = 1U
+                };
+                sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm1, ((Fsh >> 5U) + 3U) / 4U, M, 1U);
+            }
+        }
+        if (n_list > 0U) {
+            pc_moe_reduce_t pm2 = {
+                .exp_bda = desc_bda, .shexp_bda = 0ULL, .map_bda = 0ULL, .res_hc_bda = 0ULL, .inj_bda = 0ULL,
+                .D = F, .hc = eng->hp.hc_count, .M = M, .top_k = 0U, .mode = 2U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm2, ((F >> 5U) + 3U) / 4U, M, n_list);
+        }
+        if (do_s1) sc_vk_cmd_barrier_compute(cmd);
+    }
+
+    if (do_s1) {
+        /* Pass 3: Shared expert down + batched Stage 1 dispatches for normal + Q2_K routed experts */
+        if (do_shexp) {
+            if (sh_ec >= 0) {
+                const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[sh_ec][1][ms];
+                uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
+                uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (128U / ssg1) : (64U / ssg1);
+                pc_moe_swiglu_t pc = {
+                    .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
+                    .x_q8_bda = shexp_inter_q8_bda, .out_bda = eng->bda_moe_shexp,
+                    .hidden = H, .ff_dim = Fsh, .M = M, .accum = 0U,
+                    .rw = { shexp_g[0], shexp_g[1], shexp_g[2], shexp_g[3] }
+                };
+                sc_vk_cmd_dispatch(cmd, ps1, &pc, (H + srpw1 - 1U) / srpw1, 1U, 1U);
+            } else {
+                cmd_matvec(eng, cmd, &L->ffn_down_shexp, 0ULL, shexp_inter_q8_bda, eng->bda_moe_shexp, M, 0U, 1.0f);
+            }
+        }
+        if (n_norm > 0U) {
+            pc_moe_swiglu_t pc1 = {
+                .gate_bda = desc_bda, .up_bda = 0ULL, .down_bda = 0ULL,
+                .x_q8_bda = 0ULL, .out_bda = 0ULL,
+                .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+                .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
+            };
+            sc_vk_cmd_dispatch(cmd, p1, &pc1, gx1, n_norm, 1U);
+        }
+        if (n_q2k > 0U) {
+            const uint32_t shadow_ec = shadow_exp_class(eng);
+            const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[shadow_ec][1][ms];
+            uint32_t qsg1  = pq1->subgroup_size ? pq1->subgroup_size : 32U;
+            uint32_t qrpw1 = ((F >> 5U) <= 16U && qsg1 == 32U) ? (128U / qsg1) : (64U / qsg1);
+            pc_moe_swiglu_t pc1 = {
+                .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
+                .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
+                .x_q8_bda = 0ULL, .out_bda = 0ULL,
+                .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
+                .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
+            };
+            sc_vk_cmd_dispatch(cmd, pq1, &pc1, (H + qrpw1 - 1U) / qrpw1, n_q2k, 1U);
         }
     }
-    if (n_list > 0U) {
-        pc_moe_reduce_t pm2 = {
-            .exp_bda = desc_bda, .shexp_bda = 0ULL, .map_bda = 0ULL, .res_hc_bda = 0ULL, .inj_bda = 0ULL,
-            .D = F, .hc = eng->hp.hc_count, .M = M, .top_k = 0U, .mode = 2U
-        };
-        sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm2, ((F >> 5U) + 3U) / 4U, M, n_list);
-    }
-    sc_vk_cmd_barrier_compute(cmd);
+}
 
-    /* Pass 3: Shared expert down + batched Stage 1 dispatches for normal + Q2_K routed experts */
-    if (do_shexp) {
-        if (sh_ec >= 0) {
-            const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[sh_ec][1][ms];
-            uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
-            uint32_t srpw1 = ((Fsh >> 5U) <= 16U && ssg1 == 32U) ? (128U / ssg1) : (64U / ssg1);
-            pc_moe_swiglu_t pc = {
-                .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
-                .x_q8_bda = shexp_inter_q8_bda, .out_bda = eng->bda_moe_shexp,
-                .hidden = H, .ff_dim = Fsh, .M = M, .accum = 0U,
-                .rw = { shexp_g[0], shexp_g[1], shexp_g[2], shexp_g[3] }
-            };
-            sc_vk_cmd_dispatch(cmd, ps1, &pc, (H + srpw1 - 1U) / srpw1, 1U, 1U);
+static void cmd_dispatch_expert_batch(
+    const sc_engine_t     *eng,
+    VkCommandBuffer        cmd,
+    uint32_t               cl,
+    uint32_t               exp_class,
+    const sc_active_exp_t *act,
+    const uint32_t        *u_list,
+    uint32_t               n_list,
+    uint32_t               M,
+    bool                   include_shexp,
+    bool                   skip_shexp_stage0,
+    const sc_gpu_layer_t  *L,
+    bool                   shexp_is_q8,
+    const float            shexp_g[SC_MAX_BATCH_GPU]
+) {
+    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, u_list, n_list, M,
+                                 include_shexp, skip_shexp_stage0, L, shexp_is_q8, shexp_g, 0U, 0U);
+}
+
+static void match_layer_io_tag(sc_engine_t *eng, sc_active_exp_t *act, uint32_t n_act,
+                               uint64_t tag, uint32_t *remain_io) {
+    for (uint32_t u = 0U; u < n_act; ++u) {
+        sc_active_exp_t *a = &act[u];
+        if (!a->is_miss_io || a->io_done) continue;
+        if (!a->split_io) {
+            if (a->io_tag == tag) {
+                a->io_done = true;
+                (*remain_io)--;
+                return;
+            }
         } else {
-            cmd_matvec(eng, cmd, &L->ffn_down_shexp, 0ULL, shexp_inter_q8_bda, eng->bda_moe_shexp, M, 0U, 1.0f);
+            if (!a->io_gu_done && a->io_tag == tag) {
+                a->io_gu_done = true;
+                if (a->io_d_done) { a->io_done = true; (*remain_io)--; }
+                return;
+            }
+            if (!a->io_d_done && a->io_tag_d == tag) {
+                a->io_d_done = true;
+                if (a->io_gu_done) { a->io_done = true; (*remain_io)--; }
+                return;
+            }
         }
     }
-    if (n_norm > 0U) {
-        pc_moe_swiglu_t pc1 = {
-            .gate_bda = desc_bda, .up_bda = 0ULL, .down_bda = 0ULL,
-            .x_q8_bda = 0ULL, .out_bda = 0ULL,
-            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
-            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
-        };
-        sc_vk_cmd_dispatch(cmd, p1, &pc1, gx1, n_norm, 1U);
-    }
-    if (n_q2k > 0U) {
-        const uint32_t shadow_ec = shadow_exp_class(eng);
-        const sc_vk_pipeline_t *pq1 = &eng->p_moe_swiglu[shadow_ec][1][ms];
-        uint32_t qsg1  = pq1->subgroup_size ? pq1->subgroup_size : 32U;
-        uint32_t qrpw1 = ((F >> 5U) <= 16U && qsg1 == 32U) ? (128U / qsg1) : (64U / qsg1);
-        pc_moe_swiglu_t pc1 = {
-            .gate_bda = desc_bda + (uint64_t)n_norm * sizeof(sc_moe_desc_t),
-            .up_bda = eng->has_kbvq ? eng->kbvq_cb_bda : 0ULL, .down_bda = 0ULL,
-            .x_q8_bda = 0ULL, .out_bda = 0ULL,
-            .hidden = H, .ff_dim = F, .M = M, .accum = 2U,
-            .rw = { 0.0f, 0.0f, 0.0f, 0.0f }
-        };
-        sc_vk_cmd_dispatch(cmd, pq1, &pc1, (H + qrpw1 - 1U) / qrpw1, n_q2k, 1U);
+    handle_bg_io_tag(eng, tag);
+}
+
+static void collect_io_ready_lists(sc_active_exp_t *act, uint32_t n_act,
+                                   uint32_t *full_list, uint32_t *n_full,
+                                   uint32_t *s0_list,   uint32_t *n_s0,
+                                   uint32_t *s1_list,   uint32_t *n_s1) {
+    for (uint32_t u = 0U; u < n_act; ++u) {
+        sc_active_exp_t *a = &act[u];
+        if (!a->is_miss_io) continue;
+        if (a->io_done && !a->stg0_done && !a->stg1_done) {
+            full_list[(*n_full)++] = u;
+            a->stg0_done = true;
+            a->stg1_done = true;
+        } else if (a->split_io && a->io_gu_done && !a->io_d_done && !a->stg0_done) {
+            s0_list[(*n_s0)++] = u;
+            a->stg0_done = true;
+        } else if (a->split_io && a->io_d_done && a->stg0_done && !a->stg1_done) {
+            s1_list[(*n_s1)++] = u;
+            a->stg1_done = true;
+        }
     }
 }
 
@@ -8398,8 +8530,19 @@ static int run_gpu_layer(
         a->is_q2k   = use_q2k;
         a->from_soa = eng_expert_is_soa_stripe(eng, il, a->eid, use_q2k);
         uint32_t orig_len = a->loc[0].logical_len + a->loc[1].logical_len + a->loc[2].logical_len;
-        if (eng_submit_expert_io(eng, il, a->eid, a->loc, a->data_off, s, a->io_tag, use_q2k) != SC_IO_OK) {
+        bool did_split = false;
+        uint64_t tag_gu = a->io_tag;
+        uint64_t tag_d  = eng->cfg.split_proj_io ? (eng->io_tag_seq + 1ULL) : 0ULL;
+        if (eng_submit_expert_io_split(eng, il, a->eid, a->loc, a->data_off, s,
+                                       tag_gu, tag_d, use_q2k, &did_split) != SC_IO_OK) {
             return -11;
+        }
+        if (did_split) {
+            eng->io_tag_seq = tag_d;
+            a->split_io   = true;
+            a->io_tag_d   = tag_d;
+            a->io_gu_done = false;
+            a->io_d_done  = false;
         }
         if (use_q2k) {
             uint32_t q2_len = a->loc[0].logical_len + a->loc[1].logical_len + a->loc[2].logical_len;
@@ -8468,6 +8611,7 @@ static int run_gpu_layer(
         const sc_active_exp_t *a = &act[u];
         if ((!gpu_wave_a_done && a->is_hit_gpu) || (a->is_miss_io && a->io_done)) {
             wave_a_list[n_wave_a++] = u;
+            if (act[u].is_miss_io) { act[u].stg0_done = true; act[u].stg1_done = true; }
         } else if (a->is_hit_t2) {
             t2_list[n_t2++] = u;
         }
@@ -8554,37 +8698,44 @@ static int run_gpu_layer(
                 }
             }
 
-            uint32_t ready_list[SC_MAX_ACTIVE_EXPS], n_ready = 0U;
-            for (uint32_t ti = 0U; ti < n_t2; ++ti) ready_list[n_ready++] = t2_list[ti];
+            uint32_t full_list[SC_MAX_ACTIVE_EXPS], n_full = 0U;
+            uint32_t s0_list[SC_MAX_ACTIVE_EXPS],   n_s0   = 0U;
+            uint32_t s1_list[SC_MAX_ACTIVE_EXPS],   n_s1   = 0U;
+            for (uint32_t ti = 0U; ti < n_t2; ++ti) full_list[n_full++] = t2_list[ti];
             if (remain_io > 0U) {
                 uint64_t done_tags[40];
                 int32_t  done_st[40];
                 int got2 = sc_io_poll_completions_ex(eng->io, done_tags, done_st, 40U, 0U, 0U);
                 for (int g = 0; g < got2; ++g) {
                     if (done_st[g] != SC_IO_OK) return -13;
-                    bool matched = false;
-                    for (uint32_t u = 0; u < n_act; ++u) {
-                        if (act[u].is_miss_io && !act[u].io_done && act[u].io_tag == done_tags[g]) {
-                            act[u].io_done = true;
-                            ready_list[n_ready++] = u;
-                            remain_io--;
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched) handle_bg_io_tag(eng, done_tags[g]);
+                    match_layer_io_tag(eng, act, n_act, done_tags[g], &remain_io);
                 }
+                collect_io_ready_lists(act, n_act, full_list, &n_full, s0_list, &n_s0, s1_list, &n_s1);
             }
             cmd = comp_begin(eng);
             latch_pending_xfer(eng, cmd);
+            uint32_t desc_cur = 0U;
             if (remain_io > 0U) {
                 bool use_ts = (moe_ts_pairs < SC_MOE_TS_MAX_PAIRS);
                 uint32_t q0 = 16U + 2U * moe_ts_pairs;
                 if (use_ts) { cmd_ts_reset_range(eng, cmd, q0, 2U); cmd_ts_mark(eng, cmd, q0); }
                 cmd_barrier_host_to_gpu(cmd);
-                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
-                                          false, false, L, shexp_is_q8, shexp_g);
+                if (is_mtp_q4k && n_full > 0U && !cmd_requant_mtp_batch_gpu(eng, cmd, act, full_list, n_full, st_used)) return -14;
+                if (n_s1 > 0U) {
+                    sc_vk_cmd_barrier_compute(cmd);
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, s1_list, n_s1, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 2U);
+                    desc_cur += n_s1;
+                }
+                if (n_full > 0U) {
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, full_list, n_full, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 0U);
+                    desc_cur += n_full;
+                }
+                if (n_s0 > 0U) {
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, s0_list, n_s0, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 1U);
+                }
                 if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
                 (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
                 cmd = VK_NULL_HANDLE;
@@ -8592,9 +8743,17 @@ static int run_gpu_layer(
                 cmd_ts_reset_begin(eng, cmd, 8U);
                 cmd_ts_mark(eng, cmd, 0U);
                 cmd_barrier_host_to_gpu(cmd);
-                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
-                                          false, false, L, shexp_is_q8, shexp_g);
+                if (is_mtp_q4k && n_full > 0U && !cmd_requant_mtp_batch_gpu(eng, cmd, act, full_list, n_full, st_used)) return -14;
+                if (n_s1 > 0U) {
+                    sc_vk_cmd_barrier_compute(cmd);
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, s1_list, n_s1, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 2U);
+                    desc_cur += n_s1;
+                }
+                if (n_full > 0U) {
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, full_list, n_full, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 0U);
+                }
             }
         }
 
@@ -8620,45 +8779,54 @@ static int run_gpu_layer(
             uint32_t wait_min = 1U;
             if (eng->has_expert_stripe || eng->has_hobbit) {
                 uint32_t n_even = 0U, n_odd = 0U;
+                bool any_split = false;
                 for (uint32_t u = 0U; u < n_act; ++u) {
                     if (act[u].is_miss_io && !act[u].io_done) {
+                        if (act[u].split_io) any_split = true;
                         if (act[u].eid & 1U) n_odd++;
                         else                 n_even++;
                     }
                 }
-                if (n_even > 0U && n_odd > 0U) wait_min = 2U;
+                if (!any_split && n_even > 0U && n_odd > 0U) wait_min = 2U;
             }
             int got = sc_io_poll_completions_ex(eng->io, done_tags, done_st, 40U, wait_min, INFINITE);
             eng->prof_moe_io_ms += now_ms(eng) - io_t0;
             if (got <= 0) return -13;
 
-            uint32_t ready_list[SC_MAX_ACTIVE_EXPS], n_ready = 0U;
+            uint32_t full_list[SC_MAX_ACTIVE_EXPS], n_full = 0U;
+            uint32_t s0_list[SC_MAX_ACTIVE_EXPS],   n_s0   = 0U;
+            uint32_t s1_list[SC_MAX_ACTIVE_EXPS],   n_s1   = 0U;
             for (int g = 0; g < got; ++g) {
                 if (done_st[g] != SC_IO_OK) return -13;
-                bool matched = false;
-                for (uint32_t u = 0; u < n_act; ++u) {
-                    if (act[u].is_miss_io && !act[u].io_done && act[u].io_tag == done_tags[g]) {
-                        act[u].io_done = true;
-                        ready_list[n_ready++] = u;
-                        remain_io--;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) handle_bg_io_tag(eng, done_tags[g]);
+                match_layer_io_tag(eng, act, n_act, done_tags[g], &remain_io);
             }
-            if (n_ready == 0U) continue;
+            collect_io_ready_lists(act, n_act, full_list, &n_full, s0_list, &n_s0, s1_list, &n_s1);
+            if (n_full == 0U && n_s0 == 0U && n_s1 == 0U) continue;
 
             cmd = comp_begin(eng);
             latch_pending_xfer(eng, cmd);
+            uint32_t desc_cur = 0U;
             if (remain_io > 0U) {
                 bool use_ts = (moe_ts_pairs < SC_MOE_TS_MAX_PAIRS);
                 uint32_t q0 = 16U + 2U * moe_ts_pairs;
                 if (use_ts) { cmd_ts_reset_range(eng, cmd, q0, 2U); cmd_ts_mark(eng, cmd, q0); }
                 cmd_barrier_host_to_gpu(cmd);
-                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
-                                          false, false, L, shexp_is_q8, shexp_g);
+                if (is_mtp_q4k && n_full > 0U && !cmd_requant_mtp_batch_gpu(eng, cmd, act, full_list, n_full, st_used)) return -14;
+                if (n_s1 > 0U) {
+                    sc_vk_cmd_barrier_compute(cmd);
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, s1_list, n_s1, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 2U);
+                    desc_cur += n_s1;
+                }
+                if (n_full > 0U) {
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, full_list, n_full, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 0U);
+                    desc_cur += n_full;
+                }
+                if (n_s0 > 0U) {
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, s0_list, n_s0, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 1U);
+                }
                 if (use_ts) { cmd_ts_mark(eng, cmd, q0 + 1U); moe_ts_pairs++; }
                 (void)comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
                 cmd = VK_NULL_HANDLE;
@@ -8666,9 +8834,17 @@ static int run_gpu_layer(
                 cmd_ts_reset_begin(eng, cmd, 8U);
                 cmd_ts_mark(eng, cmd, 0U);
                 cmd_barrier_host_to_gpu(cmd);
-                if (is_mtp_q4k && !cmd_requant_mtp_batch_gpu(eng, cmd, act, ready_list, n_ready, st_used)) return -14;
-                cmd_dispatch_expert_batch(eng, cmd, cl, exp_class, act, ready_list, n_ready, M,
-                                          false, false, L, shexp_is_q8, shexp_g);
+                if (is_mtp_q4k && n_full > 0U && !cmd_requant_mtp_batch_gpu(eng, cmd, act, full_list, n_full, st_used)) return -14;
+                if (n_s1 > 0U) {
+                    sc_vk_cmd_barrier_compute(cmd);
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, s1_list, n_s1, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 2U);
+                    desc_cur += n_s1;
+                }
+                if (n_full > 0U) {
+                    cmd_dispatch_expert_batch_ex(eng, cmd, cl, exp_class, act, full_list, n_full, M,
+                                                 false, false, L, shexp_is_q8, shexp_g, desc_cur, 0U);
+                }
             }
         }
     }
