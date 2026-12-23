@@ -28,6 +28,8 @@
 #include "scoria_engine.h"
 #include "scoria_http.h"
 #include "scoria_mtp.h"
+#include "scoria_quant.h"
+#include <math.h>
 #include "scoria_tok.h"
 #include "scoria_types.h"
 
@@ -2665,6 +2667,9 @@ static void print_usage(void) {
         "  --dump-df2-taps <out>    Dump F16 DFlash2 training taps (.scdt) via prefill\n"
         "  --dump-df2-corpus <txt>  Input corpus file delimited by <|SCORIA_DOC|> lines\n"
         "  --dump-df2-max-tok <n>   Max tokens to dump (default 150000)\n"
+        "  --dump-df2-topk <out>    Dump exact target top-K logits (.sctk) aligned to .scdt\n"
+        "  --dump-df2-scdt <in>     Input .scdt file for --dump-df2-topk\n"
+        "  --dump-df2-k <n>         Top-K width for --dump-df2-topk (default 32, max 64)\n"
         "  --expert-stripe <e> <o>  Dual-NVMe contiguous 1-SQE even/odd .scpack stripes (LL9)\n"
         "  --hobbit-q2k <e> <o>     P4-5b opt-in HOBBIT 2-bit Q2_K shadow miss offload stripes\n"
         "  --kbvq <e> <o>           P6-4 opt-in KBVQ-MoE 2.50-bpw codebook VQ shadow miss stripes\n"
@@ -3092,6 +3097,156 @@ static int run_dump_df2_taps(
     return rc;
 }
 
+typedef struct {
+    uint32_t  vocab;
+    uint32_t  top_k;
+    uint32_t  max_pos;
+    int32_t  *out_ids;
+    uint16_t *out_f16;
+    uint64_t  nonfinite;
+} sctk_cb_ctx_t;
+
+static void sctk_logits_cb(uint32_t pos0, uint32_t count, const float *logits, void *user) {
+    sctk_cb_ctx_t *st = (sctk_cb_ctx_t *)user;
+    const uint32_t V = st->vocab;
+    const uint32_t K = st->top_k;
+    for (uint32_t r = 0U; r < count; ++r) {
+        uint32_t pos = pos0 + r;
+        if (pos >= st->max_pos) break;
+        const float *row = logits + (size_t)r * V;
+        float    bv[64];
+        int32_t  bi[64];
+        for (uint32_t k = 0U; k < K; ++k) { bv[k] = -3.402823466e+38f; bi[k] = 0; }
+        float min_v = bv[K - 1U];
+        for (uint32_t v = 0U; v < V; ++v) {
+            float x = row[v];
+            if (!(x > min_v)) continue;
+            if (!isfinite(x)) { st->nonfinite++; continue; }
+            uint32_t j = K - 1U;
+            while (j > 0U && x > bv[j - 1U]) {
+                bv[j] = bv[j - 1U];
+                bi[j] = bi[j - 1U];
+                j--;
+            }
+            bv[j] = x;
+            bi[j] = (int32_t)v;
+            min_v = bv[K - 1U];
+        }
+        int32_t  *di = st->out_ids + (size_t)pos * K;
+        uint16_t *df = st->out_f16 + (size_t)pos * K;
+        for (uint32_t k = 0U; k < K; ++k) {
+            di[k] = bi[k];
+            df[k] = sc_fp32_to_fp16(bv[k]);
+        }
+    }
+}
+
+static int run_dump_df2_topk(
+    sc_app_t   *app,
+    const char *scdt_path,
+    const char *out_path,
+    uint32_t    top_k,
+    uint32_t    max_tok
+) {
+    if (top_k < 1U) top_k = 1U;
+    if (top_k > 64U) top_k = 64U;
+    FILE *cf = fopen(scdt_path, "rb");
+    if (!cf) { fprintf(stderr, "[dump-topk] cannot open scdt %s\n", scdt_path); return 2; }
+    typedef struct {
+        uint32_t magic, version, n_taps, hidden;
+        int32_t  target_layer_ids[5];
+        uint32_t pad0;
+        uint64_t total_tokens, total_docs;
+        uint8_t  reserved[8];
+    } scdt_hdr_t;
+    scdt_hdr_t shdr;
+    if (fread(&shdr, sizeof(shdr), 1U, cf) != 1U || shdr.magic != 0x54444353U || shdr.version != 1U) {
+        fclose(cf); fprintf(stderr, "[dump-topk] bad scdt header\n"); return 2;
+    }
+    FILE *of = fopen(out_path, "wb");
+    if (!of) { fclose(cf); fprintf(stderr, "[dump-topk] cannot open out %s\n", out_path); return 2; }
+    typedef struct {
+        uint32_t magic, version, top_k, vocab_size;
+        uint64_t total_tokens, total_docs;
+    } sctk_hdr_t;
+    const sc_hparams_t *hp = sc_engine_hparams(app->eng);
+    sctk_hdr_t ohdr = { 0x4B544353U, 1U, top_k, hp->vocab_size, 0ULL, 0ULL };
+    if (fwrite(&ohdr, sizeof(ohdr), 1U, of) != 1U) {
+        fclose(of); fclose(cf); return 2;
+    }
+
+    const int64_t tap_stride = (int64_t)shdr.n_taps * (int64_t)shdr.hidden * 2LL;
+    uint32_t cap = 1024U, cur_n = 0U, cur_did = UINT32_MAX, docs_done = 0U;
+    int32_t  *ids     = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    int32_t  *tk_ids  = (int32_t *)malloc((size_t)cap * top_k * sizeof(int32_t));
+    uint16_t *tk_f16  = (uint16_t *)malloc((size_t)cap * top_k * sizeof(uint16_t));
+    uint64_t written = 0ULL, nonfinite = 0ULL;
+    ULONGLONG t0 = GetTickCount64();
+    int rc = (!ids || !tk_ids || !tk_f16) ? -2 : 0;
+
+    bool eof = false;
+    while (rc == 0) {
+        uint32_t ch[2];
+        bool has_ch = (fread(ch, sizeof(ch), 1U, cf) == 1U);
+        if (!has_ch) eof = true;
+        if ((eof || (cur_did != UINT32_MAX && ch[0] != cur_did)) && cur_n > 0U) {
+            if (max_tok > 0U && written >= (uint64_t)max_tok) break;
+            sctk_cb_ctx_t ctx = { hp->vocab_size, top_k, cur_n, tk_ids, tk_f16, 0ULL };
+            rc = sc_engine_eval_logits(app->eng, ids, cur_n, sctk_logits_cb, &ctx);
+            nonfinite += ctx.nonfinite;
+            if (rc != 0) break;
+            uint32_t rh[2] = { cur_did, cur_n };
+            if (fwrite(rh, sizeof(rh), 1U, of) != 1U ||
+                fwrite(ids, sizeof(int32_t), cur_n, of) != cur_n ||
+                fwrite(tk_ids, sizeof(int32_t), (size_t)cur_n * top_k, of) != (size_t)cur_n * top_k ||
+                fwrite(tk_f16, sizeof(uint16_t), (size_t)cur_n * top_k, of) != (size_t)cur_n * top_k) {
+                rc = -4; break;
+            }
+            written += (uint64_t)cur_n;
+            docs_done++;
+            cur_n = 0U;
+            if ((docs_done % 10U) == 0U || (max_tok > 0U && written >= (uint64_t)max_tok)) {
+                double sec = (double)(GetTickCount64() - t0) / 1000.0;
+                double tps = (sec > 0.1) ? ((double)written / sec) : 0.0;
+                double target_t = (max_tok > 0U) ? (double)max_tok : (double)shdr.total_tokens;
+                double eta = (tps > 1.0 && target_t > (double)written) ? ((target_t - (double)written) / tps / 60.0) : 0.0;
+                fprintf(stderr, "[dump-topk] docs=%u tok=%llu/%.0f (%.1f tok/s, %.1f min elapsed, ETA %.1f min, nonfin=%llu)\n",
+                        docs_done, (unsigned long long)written, target_t, tps, sec / 60.0, eta, (unsigned long long)nonfinite);
+                fflush(stderr);
+                fflush(of);
+            }
+            if (max_tok > 0U && written >= (uint64_t)max_tok) break;
+        }
+        if (eof) break;
+        cur_did = ch[0];
+        uint32_t cnt = ch[1];
+        if (cur_n + cnt > cap) {
+            uint32_t ncap = (cur_n + cnt + 511U) & ~511U;
+            int32_t  *ni  = (int32_t *)realloc(ids, (size_t)ncap * sizeof(int32_t));
+            int32_t  *nti = (int32_t *)realloc(tk_ids, (size_t)ncap * top_k * sizeof(int32_t));
+            uint16_t *ntf = (uint16_t *)realloc(tk_f16, (size_t)ncap * top_k * sizeof(uint16_t));
+            if (!ni || !nti || !ntf) { rc = -2; if (ni) ids = ni; if (nti) tk_ids = nti; if (ntf) tk_f16 = ntf; break; }
+            ids = ni; tk_ids = nti; tk_f16 = ntf; cap = ncap;
+        }
+        if (fread(ids + cur_n, sizeof(int32_t), cnt, cf) != cnt ||
+            _fseeki64(cf, (int64_t)cnt * tap_stride, SEEK_CUR) != 0) {
+            rc = -5; break;
+        }
+        cur_n += cnt;
+    }
+
+    ohdr.total_tokens = written;
+    ohdr.total_docs   = (uint64_t)docs_done;
+    fseek(of, 0, SEEK_SET);
+    (void)fwrite(&ohdr, sizeof(ohdr), 1U, of);
+    fflush(of); fclose(of); fclose(cf);
+    free(ids); free(tk_ids); free(tk_f16);
+    fprintf(stderr, "[dump-topk] DONE rc=%d docs=%u tokens=%llu K=%u nonfin=%llu out=%s (%.2f MB)\n",
+            rc, docs_done, (unsigned long long)written, top_k, (unsigned long long)nonfinite, out_path,
+            (double)written * (double)(4U + top_k * 6U) / 1e6);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     sc_engine_config_t ecfg = sc_engine_default_config();
     sc_spec_config_t   scfg = sc_spec_default_config();
@@ -3113,6 +3268,9 @@ int main(int argc, char **argv) {
     const char *dump_df2_out      = NULL;
     const char *dump_df2_corpus   = NULL;
     uint32_t    dump_df2_max_tok  = 150000U;
+    const char *dump_df2_topk_out = NULL;
+    const char *dump_df2_scdt_in  = NULL;
+    uint32_t    dump_df2_k        = 32U;
     int32_t     max_tok   = 256;
     bool        max_tok_set = false;
     uint16_t    serve_port = 0;
@@ -3318,6 +3476,12 @@ int main(int argc, char **argv) {
             dump_df2_corpus = argv[++i];
         } else if (strcmp(argv[i], "--dump-df2-max-tok") == 0 && i + 1 < argc) {
             dump_df2_max_tok = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--dump-df2-topk") == 0 && i + 1 < argc) {
+            dump_df2_topk_out = argv[++i];
+        } else if (strcmp(argv[i], "--dump-df2-scdt") == 0 && i + 1 < argc) {
+            dump_df2_scdt_in = argv[++i];
+        } else if (strcmp(argv[i], "--dump-df2-k") == 0 && i + 1 < argc) {
+            dump_df2_k = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
@@ -3449,6 +3613,10 @@ int main(int argc, char **argv) {
         }
     } else if (dump_df2_out && dump_df2_corpus) {
         if (run_dump_df2_taps(&app, dump_df2_corpus, dump_df2_out, dump_df2_max_tok) != 0) {
+            goto cleanup;
+        }
+    } else if (dump_df2_topk_out && dump_df2_scdt_in) {
+        if (run_dump_df2_topk(&app, dump_df2_scdt_in, dump_df2_topk_out, dump_df2_k, dump_df2_max_tok) != 0) {
             goto cleanup;
         }
     } else if (serve_port > 0) {
