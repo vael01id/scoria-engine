@@ -330,7 +330,13 @@ bool sc_vk_init(sc_vk_ctx_t *ctx, const sc_vk_config_t *cfg) {
         sc_vk_destroy(ctx);
         return false;
     }
-    uint32_t use_queues     = (qcount >= 2U) ? 2U : 1U;
+    const char *no_xfer_env = getenv("SC_NO_XFER_QUEUE");
+    const bool amd_uma      = (props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) &&
+                              (ctx->vendor_id == 0x1002U);
+    const bool single_queue = (no_xfer_env && no_xfer_env[0] != '\0')
+                              ? (no_xfer_env[0] == '1')
+                              : amd_uma;
+    uint32_t use_queues     = (!single_queue && qcount >= 2U) ? 2U : 1U;
     ctx->compute_queue_idx  = 0U;
     ctx->transfer_queue_idx = (use_queues >= 2U) ? 1U : 0U;
 

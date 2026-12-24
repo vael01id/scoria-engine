@@ -5659,15 +5659,6 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         set_err(err_buf, err_cap, "conv_alt_slab alloc (%llu B) failed", (unsigned long long)qk_total);
         return -3;
     }
-    /* Zero-copy O(1) state slot ring helpers (live_state_slot in [0..ckpt_cap]) */
-    eng->live_state_slot = eng->ckpt_cap;
-    eng->dn_replay_valid = false;
-    eng->dn_replay_n_save = 0U;
-    if (eng->n_recr > 0U && eng->ckpt_cap > 0U) {
-        eng->dn_replay_layer_stride = 8ULL * 8256ULL * 4ULL;
-        uint64_t rp_total = ((uint64_t)eng->n_recr * eng->dn_replay_layer_stride + 4095ULL) & ~4095ULL;
-        (void)sc_vk_slab_alloc(&eng->vk, rp_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->dn_replay_slab);
-    }
     for (uint32_t r = 0; r < eng->n_recr; ++r) {
         eng->recr[r].ssm_bda      = eng->state_slab.bda + eng->recr[r].ssm_off;
         eng->recr[r].conv_bda     = eng->state_slab.bda + eng->recr[r].conv_off;
