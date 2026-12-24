@@ -32,6 +32,7 @@ shared float s_vals[1024];
 shared uint  s_idx[8];
 shared float s_m[8];
 shared float s_l[8];
+shared float s_e6[6][8][32];
 
 float wg_max(float v, uint sg_id) {
     float m = subgroupMax(v);
@@ -93,6 +94,11 @@ void main() {
         F32Buf UMOD = F32Buf(pc.g_bda);
         F32Buf STIN = F32Buf(pc.h_bda);
         bool has_uprev = (pc.flags & 1u) != 0u;
+        bool planar    = (pc.flags & 2u) != 0u;
+        uint hn_rs = planar ? 512u : 1536u;
+        uint en_rs = planar ? 512u : 2560u;
+        uint hn_ps = planar ? (7u * 512u) : 512u;
+        uint en_ps = planar ? (7u * 512u) : 512u;
 
         /* Map 8 subgroups -> 8 heads (head_dim=64, 2 floats/lane inside Wave32!) */
         uint hd   = sg_id;
@@ -103,42 +109,42 @@ void main() {
         float rg1 = has_uprev ? sc_sigmoid(RB.d[d1]) : 0.0;
 
         for (uint i = 0u; i < 7u; ++i) {
-            float qi0 = HN.d[i * 1536u + d0];
-            float qi1 = HN.d[i * 1536u + d1];
+            float qi0 = HN.d[i * hn_rs + d0];
+            float qi1 = HN.d[i * hn_rs + d1];
             float m_val = -1.0e30, l_sum = 0.0;
             float a0_v = 0.0, a1_v = 0.0;
             for (uint j = 0u; j <= i; ++j) {
-                float kj0 = EN.d[j * 2560u + d0];
-                float kj1 = EN.d[j * 2560u + d1];
+                float kj0 = EN.d[j * en_rs + d0];
+                float kj1 = EN.d[j * en_rs + d1];
                 float ab  = AL.d[hd * 49u + i * 7u + j];
                 float sc  = subgroupAdd(qi0 * kj0 + qi1 * kj1) * 0.125 + ab;
                 float mn  = max(m_val, sc);
                 float alpha = exp(m_val - mn);
                 float pj    = exp(sc - mn);
-                a0_v  = a0_v * alpha + pj * EN.d[j * 2560u + 512u + d0];
-                a1_v  = a1_v * alpha + pj * EN.d[j * 2560u + 512u + d1];
+                a0_v  = a0_v * alpha + pj * EN.d[j * en_rs + en_ps + d0];
+                a1_v  = a1_v * alpha + pj * EN.d[j * en_rs + en_ps + d1];
                 l_sum = l_sum * alpha + pj;
                 m_val = mn;
             }
             float inv_l = 1.0 / l_sum;
             a0_v *= inv_l; a1_v *= inv_l;
 
-            float g0 = sc_sigmoid(HN.d[i * 1536u + 512u + d0] + EN.d[i * 2560u + 1536u + d0] + gb0);
-            float g1 = sc_sigmoid(HN.d[i * 1536u + 512u + d1] + EN.d[i * 2560u + 1536u + d1] + gb1);
-            float m0 = g0 * (a0_v + EN.d[i * 2560u + 1024u + d0]);
-            float m1 = g1 * (a1_v + EN.d[i * 2560u + 1024u + d1]);
+            float g0 = sc_sigmoid(HN.d[i * hn_rs + hn_ps + d0] + EN.d[i * en_rs + 3u * en_ps + d0] + gb0);
+            float g1 = sc_sigmoid(HN.d[i * hn_rs + hn_ps + d1] + EN.d[i * en_rs + 3u * en_ps + d1] + gb1);
+            float m0 = g0 * (a0_v + EN.d[i * en_rs + 2u * en_ps + d0]);
+            float m1 = g1 * (a1_v + EN.d[i * en_rs + 2u * en_ps + d1]);
             float u0 = has_uprev ? (rg0 * U.d[i * 512u + d0] + m0) : m0;
             float u1 = has_uprev ? (rg1 * U.d[i * 512u + d1] + m1) : m1;
             U.d[i * 512u + d0] = u0;
             U.d[i * 512u + d1] = u1;
 
-            float cx0 = 2.0 * sc_sigmoid(2.0 * HN.d[i * 1536u + 1024u + d0]) - 1.0;
-            float cx1 = 2.0 * sc_sigmoid(2.0 * HN.d[i * 1536u + 1024u + d1]) - 1.0;
+            float cx0 = 2.0 * sc_sigmoid(2.0 * HN.d[i * hn_rs + 2u * hn_ps + d0]) - 1.0;
+            float cx1 = 2.0 * sc_sigmoid(2.0 * HN.d[i * hn_rs + 2u * hn_ps + d1]) - 1.0;
             UMOD.d[i * 512u + d0] = u0 * (1.0 + cx0);
             UMOD.d[i * 512u + d1] = u1 * (1.0 + cx1);
 
-            STIN.d[i * 1024u + d0]        = EN.d[i * 2560u + 2048u + d0];
-            STIN.d[i * 1024u + d1]        = EN.d[i * 2560u + 2048u + d1];
+            STIN.d[i * 1024u + d0]        = EN.d[i * en_rs + 4u * en_ps + d0];
+            STIN.d[i * 1024u + d1]        = EN.d[i * en_rs + 4u * en_ps + d1];
             STIN.d[i * 1024u + 512u + d0] = u0;
             STIN.d[i * 1024u + 512u + d1] = u1;
         }
@@ -146,20 +152,21 @@ void main() {
     }
 
     if (pc.mode == 2u) {
-        /* top2_clusters: gx = 6, K_core = num_clusters (1024), K_dyn = cluster_cap (256)
-         * a=c_logits[6,1024], b=cluster_token_ids[1024,256] I32, c=cluster_is_novel[1024,256] U8,
-         * d=dyn_ids[6,512] I32, e=dyn_nov[6,512] U32
+        /* topK_clusters: gx = M, K_core = num_clusters (1024), K_dyn = cluster_cap (256), flags = K_top (default 2, max 4)
+         * a=c_logits[M,1024], b=cluster_token_ids[1024,256] I32, c=cluster_is_novel[1024,256] U8,
+         * d=dyn_ids[M,K_top*256] I32, e=dyn_nov[M,K_top*256] U32
          */
+        uint n_top = (pc.flags > 0u && pc.flags <= 4u) ? pc.flags : 2u;
+        uint row_dyn = n_top * pc.K_dyn;
         F32Buf CL  = F32Buf(pc.a_bda + uint64_t(row * pc.K_core) * 4ul);
         I32Buf CID = I32Buf(pc.b_bda);
         U32Buf CNV = U32Buf(pc.c_bda); /* read byte-packed U8 via word extract */
-        I32Buf DID = I32Buf(pc.d_bda + uint64_t(row * (2u * pc.K_dyn)) * 4ul);
-        U32Buf DNV = U32Buf(pc.e_bda + uint64_t(row * (2u * pc.K_dyn)) * 4ul);
+        I32Buf DID = I32Buf(pc.d_bda + uint64_t(row * row_dyn) * 4ul);
+        U32Buf DNV = U32Buf(pc.e_bda + uint64_t(row * row_dyn) * 4ul);
         for (uint i = tid; i < pc.K_core; i += 256u) s_vals[i] = CL.d[i];
         barrier();
 
-        uint best_c[2];
-        for (uint t = 0u; t < 2u; ++t) {
+        for (uint t = 0u; t < n_top; ++t) {
             float mv = -1.0e30;
             uint  mi = 0u;
             for (uint i = tid; i < pc.K_core; i += 256u) {
@@ -180,8 +187,7 @@ void main() {
                 s_vals[bi] = -1.0e30;
             }
             barrier();
-            best_c[t] = s_idx[0];
-            uint c_base = best_c[t] * pc.K_dyn;
+            uint c_base = s_idx[0] * pc.K_dyn;
             for (uint i = tid; i < pc.K_dyn; i += 256u) {
                 uint fidx = c_base + i;
                 uint w = CNV.d[fidx >> 2u];
@@ -194,51 +200,88 @@ void main() {
     }
 
     if (pc.mode == 3u) {
-        /* weighted_emb_core: gx = 6 (s=0..5), gy = 16 (128 dims/WG)
-         * a=p_core[6, 8192] F32, b=emb_core[8192, D] Q8_0 (34B/32), c=e_in7[7, D] F32 (writes row+1)
+        /* weighted_emb_core (shared-weight sparse 6-row!): gx = 1, gy = D/32 (64 WGs, 1 Q8_0 block/WG)
+         * Reads each active core embedding row ONCE across all 6 rows and skips any k where all 6 probs <= 1e-5.
+         * a=p_core[6, 8192] F32, b=emb_core[8192, D] Q8_0 (34B/32), c=e_in7[7, D] F32 (writes rows 1..6)
+         */
+        uint d_blk = gl_WorkGroupID.y;
+        uint n_blk_row = pc.D >> 5u;
+        uint d_elem = d_blk * 32u + lane;
+        F32Buf       PC = F32Buf(pc.a_bda);
+        BlockQ8_0Buf EC = BlockQ8_0Buf(pc.b_bda);
+        uint kc = pc.K_core;
+        uint nr = (pc.flags > 0u && pc.flags <= 6u) ? pc.flags : 6u;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0;
+        for (uint k = sg_id; k < kc; k += 8u) {
+            float p0 = PC.d[0u * kc + k];
+            float p1 = (nr > 1u) ? PC.d[1u * kc + k] : 0.0;
+            float p2 = (nr > 2u) ? PC.d[2u * kc + k] : 0.0;
+            float p3 = (nr > 3u) ? PC.d[3u * kc + k] : 0.0;
+            float p4 = (nr > 4u) ? PC.d[4u * kc + k] : 0.0;
+            float p5 = (nr > 5u) ? PC.d[5u * kc + k] : 0.0;
+            if (max(max(max(p0, p1), max(p2, p3)), max(p4, p5)) <= 1.0e-3) continue;
+            BlockQ8_0 blk = EC.b[k * n_blk_row + d_blk];
+            int qv = bitfieldExtract(int(uint(blk.qs[lane >> 1u])), int((lane & 1u) * 8u), 8);
+            float wv = float(blk.d) * float(qv);
+            a0 += p0 * wv;
+            a1 += p1 * wv;
+            a2 += p2 * wv;
+            a3 += p3 * wv;
+            a4 += p4 * wv;
+            a5 += p5 * wv;
+        }
+        s_e6[0][sg_id][lane] = a0;
+        s_e6[1][sg_id][lane] = a1;
+        s_e6[2][sg_id][lane] = a2;
+        s_e6[3][sg_id][lane] = a3;
+        s_e6[4][sg_id][lane] = a4;
+        s_e6[5][sg_id][lane] = a5;
+        barrier();
+        if (sg_id < nr) {
+            F32Buf EO = F32Buf(pc.c_bda);
+            EO.d[(sg_id + 1u) * pc.D + d_elem] =
+                s_e6[sg_id][0][lane] + s_e6[sg_id][1][lane] + s_e6[sg_id][2][lane] + s_e6[sg_id][3][lane] +
+                s_e6[sg_id][4][lane] + s_e6[sg_id][5][lane] + s_e6[sg_id][6][lane] + s_e6[sg_id][7][lane];
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        /* weighted_emb_dyn_lru: zero-sync GPU accumulate of p_dyn > 1e-3 into e_in7[row+1]
+         * a=p_dyn[6,512], b=dyn_ids[6,512] I32, c=lru_id[1024] I32, d=lru_q8[1024,D] Q8_0,
+         * e=e_in7[7,D] (add onto row+1), f=qsp_miss[32] U32 (d[0]=cnt, d[1..31]=tok)
          */
         uint d_base = gl_WorkGroupID.y * 128u;
-        uint d_blk0 = d_base >> 5u; /* 4 Q8_0 blocks per WG */
-        F32Buf      PC = F32Buf(pc.a_bda + uint64_t(row * pc.K_core) * 4ul);
-        BlockQ8_0Buf EC = BlockQ8_0Buf(pc.b_bda);
-        F32Buf      EO = F32Buf(pc.c_bda + uint64_t((row + 1u) * pc.D + d_base) * 4ul);
-
-        /* 128 threads -> each thread handles 1 output dim across K_core (threads 128..255 split K!) */
-        uint half_k = tid >> 7u; /* 0 or 1 */
+        uint d_blk0 = d_base >> 5u;
+        uint half_k = tid >> 7u;
         uint d_loc  = tid & 127u;
         uint b_off  = d_loc >> 5u;
         uint e_off  = d_loc & 31u;
         uint n_blk_row = pc.D >> 5u;
-        F32Vec4Buf PC4 = F32Vec4Buf(pc.a_bda + uint64_t(row * pc.K_core) * 4ul);
-        uint k4_cnt = pc.K_core >> 2u;
+        F32Buf       PD = F32Buf(pc.a_bda + uint64_t(row * pc.K_dyn) * 4ul);
+        I32Buf       ID = I32Buf(pc.b_bda + uint64_t(row * pc.K_dyn) * 4ul);
+        I32Buf       LI = I32Buf(pc.c_bda);
+        BlockQ8_0Buf LQ = BlockQ8_0Buf(pc.d_bda);
+        F32Buf       EO = F32Buf(pc.e_bda + uint64_t((row + 1u) * pc.D + d_base) * 4ul);
+        U32Buf       MS = U32Buf(pc.f_bda);
+        bool log_miss = (gl_WorkGroupID.y == 0u && d_loc == 0u);
         float acc = 0.0;
-        for (uint k4 = half_k; k4 < k4_cnt; k4 += 2u) {
-            vec4 pv = PC4.d[k4];
-            if (max(max(pv.x, pv.y), max(pv.z, pv.w)) <= 1.0e-5) continue;
-            uint k_base = k4 << 2u;
-            if (pv.x > 1.0e-5) {
-                BlockQ8_0 blk = EC.b[(k_base + 0u) * n_blk_row + d_blk0 + b_off];
+        for (uint c = half_k; c < pc.K_dyn; c += 2u) {
+            float p = PD.d[c];
+            if (p <= 1.0e-3) continue;
+            int tok = ID.d[c];
+            uint ls = ((uint(tok) * 2654435761u) >> 22u) & 1023u;
+            if (LI.d[ls] == tok) {
+                BlockQ8_0 blk = LQ.b[ls * n_blk_row + d_blk0 + b_off];
                 int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
-                acc += pv.x * float(blk.d) * float(qv);
-            }
-            if (pv.y > 1.0e-5) {
-                BlockQ8_0 blk = EC.b[(k_base + 1u) * n_blk_row + d_blk0 + b_off];
-                int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
-                acc += pv.y * float(blk.d) * float(qv);
-            }
-            if (pv.z > 1.0e-5) {
-                BlockQ8_0 blk = EC.b[(k_base + 2u) * n_blk_row + d_blk0 + b_off];
-                int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
-                acc += pv.z * float(blk.d) * float(qv);
-            }
-            if (pv.w > 1.0e-5) {
-                BlockQ8_0 blk = EC.b[(k_base + 3u) * n_blk_row + d_blk0 + b_off];
-                int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
-                acc += pv.w * float(blk.d) * float(qv);
+                acc += p * float(blk.d) * float(qv);
+            } else if (log_miss) {
+                uint idx = atomicAdd(MS.d[0], 1u);
+                if (idx < 31u) MS.d[1u + idx] = uint(tok);
             }
         }
         s_vals[tid] = acc;
         barrier();
-        if (half_k == 0u) EO.d[d_loc] = s_vals[d_loc] + s_vals[d_loc + 128u];
+        if (half_k == 0u) EO.d[d_loc] += s_vals[d_loc] + s_vals[d_loc + 128u];
     }
 }

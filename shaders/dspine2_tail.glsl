@@ -7,8 +7,11 @@
  *   1: tail_innov_finish   (gx = 1: hs + in_delta -> m_buf, cat[0:2048])
  *   2: tail_add_rmsnorm    (gx = 1: m_buf = h_base + sw_delta; mn = rmsnorm(m_buf))
  *   3: pfx7_kv_store_attn  (gx = 16 heads: store k_t/v_t at slot s, causal ALiBi attn over 0..s)
- *   4: cand_argmax         (gx = 1: argmax over cand_sc[0..K-1] -> out_toks[s], cur_tok[0])
- *   5: fetch_lm_row        (gx = 1: dequant 1 row of output.weight into w_out[D], LM_TYPE spec 0)
+ *   4: cand_argmax         (gx = 1: argmax over cand_sc[0..K-1] -> out_toks[s], cur_tok[0];
+ *                           flags bit0: single-CB early-exit using OT[14]=cum_p, OT[15]=skip, OT[17]=produced, pc.eps=conf_thresh
+ *                           flags bit1: write top-32 (id, score) into e_bda [32 I32 + 32 F32])
+ *   5: tail_emb_lookup     (gx = 1: lookup cur_tok[0] in GPU emb_core hash + emb_lru Q8_0 -> cur_emb[D];
+ *                           on miss sets OT[15]=2, OT[16]=cur_tok[0])
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -155,11 +158,48 @@ void main() {
     }
 
     if (pc.mode == 4u) {
-        /* cand_argmax: a=cand_sc[K], b=cand_ids[K] I32, c=out_toks[7] I32 + out_confs[7] F32, d=cur_tok[1] I32 */
+        /* cand_argmax: a=cand_sc[K], b=cand_ids[K] I32, c=out_toks[18] I32, d=cur_tok[1] I32, e=top32_out */
         F32Buf SC  = F32Buf(pc.a_bda);
         I32Buf CID = I32Buf(pc.b_bda);
         I32Buf OT  = I32Buf(pc.c_bda);
         I32Buf CT  = I32Buf(pc.d_bda);
+        if ((pc.flags & 1u) != 0u && OT.d[15] != 0) return;
+
+        if ((pc.flags & 2u) != 0u) {
+            I32Buf T32I = I32Buf(pc.e_bda);
+            F32Buf T32S = F32Buf(pc.e_bda + 128ul);
+            uint n_loc = 0u;
+            float tv[4]; uint ti[4];
+            for (uint i = tid; i < pc.DS && n_loc < 4u; i += 256u) {
+                tv[n_loc] = SC.d[i];
+                ti[n_loc] = i;
+                n_loc++;
+            }
+            for (uint r = 0u; r < 32u; ++r) {
+                float mv = -1.0e30; uint mi = 0xFFFFFFFFu; uint mp = 0u;
+                for (uint p = 0u; p < n_loc; ++p) {
+                    if (tv[p] > mv) { mv = tv[p]; mi = ti[p]; mp = p; }
+                }
+                float gm = subgroupMax(mv);
+                uint  gi = subgroupMin((mv == gm) ? mi : 0xFFFFFFFFu);
+                if (subgroupElect()) { s_sg[sg_id] = gm; s_idx[sg_id] = gi; }
+                barrier();
+                float bm = -1.0e30; uint bi = 0u;
+                for (uint g = 0u; g < 8u; ++g) {
+                    if (s_sg[g] > bm || (s_sg[g] == bm && s_idx[g] < bi)) { bm = s_sg[g]; bi = s_idx[g]; }
+                }
+                barrier();
+                if (tid == 0u) {
+                    int tok = (bi < pc.DS) ? CID.d[bi] : 0;
+                    T32I.d[r] = tok;
+                    T32S.d[r] = (bi < pc.DS) ? bm : -1.0e30;
+                    if (r == 0u) { OT.d[pc.step_s] = tok; CT.d[0] = tok; }
+                }
+                if (mi == bi && mv == bm && n_loc > 0u) tv[mp] = -1.0e30;
+            }
+            return;
+        }
+
         float mv = -1.0e30; uint mi = 0u;
         for (uint i = tid; i < pc.DS; i += 256u) {
             float v = SC.d[i];
@@ -181,9 +221,61 @@ void main() {
         float tot_l = wg_sum(lsum, sg_id);
         if (tid == 0u) {
             int tok = CID.d[bi];
+            float p1 = (tot_l > 0.0) ? (1.0 / tot_l) : 0.0;
             OT.d[pc.step_s] = tok;
-            OT.d[7u + pc.step_s] = floatBitsToInt((tot_l > 0.0) ? (1.0 / tot_l) : 0.0);
+            OT.d[7u + pc.step_s] = floatBitsToInt(p1);
             CT.d[0] = tok;
+            if ((pc.flags & 1u) != 0u) {
+                float cum = intBitsToFloat(OT.d[14]) * ((p1 > 0.0) ? p1 : 0.05);
+                OT.d[14] = floatBitsToInt(cum);
+                OT.d[17] = int(pc.step_s + 1u);
+                if (pc.eps > 0.0 && cum < pc.eps) OT.d[15] = 1;
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        /* tail_emb_lookup: a=cur_tok[1], b=ht_id[16384], c=ht_row[16384] U32,
+         * d=emb_core_q8, e=lru_id[1024], f=lru_q8, g=cur_emb[D], h=OT[18] */
+        I32Buf OT = I32Buf(pc.h_bda);
+        if (OT.d[15] != 0) return;
+        int tok = I32Buf(pc.a_bda).d[0];
+        uint found = 0u;
+        uint is_lru = 0u;
+        uint row_idx = 0u;
+        if (tid == 0u) {
+            I32Buf HI = I32Buf(pc.b_bda);
+            U32Buf HR = U32Buf(pc.c_bda);
+            uint h = ((uint(tok) * 2654435761u) ^ ((uint(tok) * 2654435761u) >> 16u)) & 16383u;
+            for (uint p = 0u; p < 16384u; ++p) {
+                uint sl = (h + p) & 16383u;
+                int key = HI.d[sl];
+                if (key == tok) { found = 1u; row_idx = HR.d[sl]; break; }
+                if (key < 0) break;
+            }
+            if (found == 0u) {
+                uint ls = ((uint(tok) * 2654435761u) >> 22u) & 1023u;
+                if (I32Buf(pc.e_bda).d[ls] == tok) {
+                    found = 1u; is_lru = 1u; row_idx = ls;
+                }
+            }
+            s_idx[0] = found;
+            s_idx[1] = is_lru;
+            s_idx[2] = row_idx;
+            if (found == 0u) { OT.d[15] = 2; OT.d[16] = tok; }
+        }
+        barrier();
+        if (s_idx[0] == 0u) return;
+        BlockQ8_0Buf Q8 = BlockQ8_0Buf((s_idx[1] != 0u) ? pc.f_bda : pc.d_bda);
+        F32Buf EO = F32Buf(pc.g_bda);
+        uint nb = D >> 5u;
+        uint r_base = s_idx[2] * nb;
+        for (uint e = tid; e < D; e += 256u) {
+            BlockQ8_0 blk = Q8.b[r_base + (e >> 5u)];
+            uint off = e & 31u;
+            int qv = bitfieldExtract(int(uint(blk.qs[off >> 1u])), int((off & 1u) * 8u), 8);
+            EO.d[e] = float(blk.d) * float(qv);
         }
     }
 }

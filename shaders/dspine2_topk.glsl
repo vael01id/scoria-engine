@@ -80,6 +80,49 @@ void main() {
         return;
     }
 
+    if (pc.mode == 2u) {
+        /* core+dyn stage1: gx = n_tiles + dyn_tiles (e.g. 64 + 4 = 68), gy = max_k
+         * logits_bda = logits_core[M, 8192], s1_vals_bda = out_s1_vals[M, (n_tiles+4)*T]
+         * vtrim_ids_bda = core_ids[8192]
+         * packed dyn via flags? Use:
+         *   Wait: pass logits_dyn at logits_bda + 7*8192*4? Better: V = K_core,
+         *   caller packs logits_core[8192] | logits_dyn[512] into logits_bda [M, 8704]
+         *   and core_ids[8192] in vtrim_ids_bda, dyn_ids[M, 512] in out_ids_bda? No:
+         *   In mode 2: row stride of logits_bda is (V + 512), V = K_core (8192),
+         *   n_tiles = 64 (128 core/tile) + 4 dyn tiles (128 dyn/tile), T = 8.
+         *   When idx < V -> ID = vtrim_ids_bda[idx]; else -> ID = out_ids_bda[row*512 + idx - V]
+         *   (out_ids_bda points to dyn_ids during mode 2, then cand_ids during mode 1!).
+         */
+        uint tile = gl_WorkGroupID.x;
+        uint row  = gl_WorkGroupID.y;
+        uint n_dyn = 1024u;
+        uint dyn_tiles = 8u;
+        uint stride = pc.V + n_dyn;
+        uint n_tot_tiles = pc.n_tiles + dyn_tiles;
+        uint lo = tile * 128u;
+        uint hi = min(lo + 128u, stride);
+        F32Buf L  = F32Buf(pc.logits_bda + uint64_t(row) * uint64_t(stride) * 4ul);
+        F32Buf SV = F32Buf(pc.s1_vals_bda + uint64_t(row * n_tot_tiles + tile) * uint64_t(pc.T) * 4ul);
+        I32Buf SI = I32Buf(pc.s1_ids_bda + uint64_t(row * n_tot_tiles + tile) * uint64_t(pc.T) * 4ul);
+        U32Buf CI = U32Buf(pc.vtrim_ids_bda);
+        I32Buf DI = I32Buf(pc.out_ids_bda + uint64_t(row * n_dyn) * 4ul);
+
+        float my_v = -3.402823466e+38;
+        uint  my_i = 0xFFFFFFFFu;
+        if (lo + tid < hi) {
+            uint idx = lo + tid;
+            my_v = L.d[idx];
+            my_i = (idx < pc.V) ? CI.d[idx] : uint(DI.d[idx - pc.V]);
+        }
+        for (uint t = 0u; t < pc.T; ++t) {
+            float bv; uint bi;
+            wg_argmax(my_v, my_i, tid, sg_id, bv, bi);
+            if (tid == 0u) { SV.d[t] = bv; SI.d[t] = int(bi); }
+            if (my_i == bi && my_v == bv) { my_v = -3.402823466e+38; my_i = 0xFFFFFFFFu; }
+        }
+        return;
+    }
+
     /* mode == 1: merge S = n_tiles * T candidates -> K_cand (K_cand <= 1024, S <= 4096) */
     uint row = gl_WorkGroupID.x;
     uint S   = pc.n_tiles * pc.T;

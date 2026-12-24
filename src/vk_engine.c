@@ -4513,6 +4513,7 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
             uint64_t nb = row_elems >> 8U;
             uint64_t total_qs_bytes = n_rows * nb * 128ULL;
             bool build_vt = (eng->df2_vtrim_n > 0U && eng->df2_vtrim_ids != NULL &&
+                             !(eng->cfg.dspine2_path && eng->cfg.dspine2_path[0] != '\0' && !getenv("SC_DS2_P1_VTRIM")) &&
                              strcmp(t->name, "output.weight") == 0 &&
                              locs[i].dst_type == SC_TYPE_Q4_K &&
                              row_elems >= 256ULL && (row_elems & 255ULL) == 0ULL &&
@@ -15068,6 +15069,12 @@ int sc_engine_df2_draft_block_sp(
         if (eng->pos > eng->hp.idx_top_k) return -3; /* dense QSA target KV window check */
         uint32_t k_max = max_draft_k;
         if (k_max > eng->df2_max_k) k_max = eng->df2_max_k;
+        if (!getenv("SC_DS2_NO_ADAPT_K")) {
+            float ema = eng->df2_al_ema;
+            if (ema < 1.95f && k_max > 2U) k_max = 2U;
+            else if (ema < 2.5f && k_max > 3U) k_max = 3U;
+            else if (ema < 3.0f && k_max > 4U) k_max = 4U;
+        }
         if (k_max == 0U) return -2;
 
         double t0 = now_ms(eng);
@@ -15106,19 +15113,31 @@ int sc_engine_df2_draft_block_sp(
         tv.fetch_emb  = ds2_fetch_emb_cb;
         tv.fetch_user = eng;
 
+        sc_ds2_sample_opts_t ds_sopts;
+        const sc_ds2_sample_opts_t *ds_sopts_ptr = NULL;
+        if (sp && sp->temperature > 0.0f && rng_state) {
+            memset(&ds_sopts, 0, sizeof(ds_sopts));
+            ds_sopts.temperature      = sp->temperature;
+            ds_sopts.top_k            = sp->top_k;
+            ds_sopts.top_p            = sp->top_p;
+            ds_sopts.repeat_penalty   = sp->repeat_penalty;
+            ds_sopts.presence_penalty = sp->presence_penalty;
+            ds_sopts.pen_bits         = pen_bits;
+            ds_sopts.pen_vocab        = eng->hp.vocab_size;
+            ds_sopts.rng_state        = rng_state;
+            ds_sopts_ptr              = &ds_sopts;
+        }
         uint32_t got_k = 0U;
         char err[192] = {0};
-        int rc = sc_ds2_vk_draft_block(&eng->ds2, &tv, anchor_tok, k_max,
-                                       eng->cfg.dflash2_conf_thresh,
-                                       out_draft_ids, out_draft_confs, &got_k, NULL, err, sizeof(err));
+        int rc = sc_ds2_vk_draft_block_ex(&eng->ds2, &tv, anchor_tok, k_max,
+                                          eng->cfg.dflash2_conf_thresh, ds_sopts_ptr,
+                                          out_draft_ids, out_draft_confs,
+                                          out_q_ids, out_q_probs, out_q_n,
+                                          &got_k, NULL, err, sizeof(err));
         if (rc != 0) {
             fprintf(stderr, "[scoria] sc_ds2_vk_draft_block failed: %s\n", err);
             return rc;
         }
-        if (out_q_n) {
-            for (uint32_t j = 0; j < got_k; ++j) out_q_n[j] = 0U;
-        }
-        (void)sp; (void)pen_bits; (void)rng_state; (void)out_q_ids; (void)out_q_probs;
         *out_k_drafted = got_k;
         double elapsed = now_ms(eng) - t0;
         eng->prof_df2_blk_ms += elapsed;

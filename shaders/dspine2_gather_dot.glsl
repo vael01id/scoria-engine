@@ -6,7 +6,7 @@
  *   LM_TYPE spec const 0: 0 = Q4_K, 1 = Q4_K_SOA, 2 = Q5_K, 3 = Q8_0, 4 = Q8_0_SOA
  *   mode = 0: out[row_n, k_i] = dot(x[row_n] + (has_x2 ? x2[row_n] : 0), W[ids[row_n, k_i]])
  *   mode = 1: dequant single row W[ids[0]] -> out[0..D-1] F32 (gx = 1, D = 2048)
- *   mode = 2: shared-weight multi-row gather-dot (gx = ceil(K_cnt/4), gy = 1, flags = N_rows <= 6)
+ *   mode = 2: shared-weight multi-row gather-dot (gx = ceil(K_cnt/4), gy = 1, flags = N_rows <= 7)
  *             loads each W[ids[k_i]] row ONCE and dots against x[0..N_rows-1] from L1 cache
  */
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -232,12 +232,12 @@ void main() {
     if (pc.mode == 2u) {
         uint k_i = gl_WorkGroupID.x * gl_NumSubgroups + sg_id;
         if (k_i >= pc.K_cnt) return;
-        uint n_rows = min(pc.flags, 6u);
+        uint n_rows = min(pc.flags, 7u);
         int raw_id = I32Buf(pc.ids_bda).d[k_i];
         uint tok = uint(clamp(raw_id, 0, int(pc.lm_vocab) - 1));
         uint n_blk = pc.D >> 8u;
         F32Buf X = F32Buf(pc.x_bda);
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0;
         if (LM_TYPE == 0u || LM_TYPE == 1u) {
             bool soa = (LM_TYPE == 1u);
             BlockQ4_KBuf    W  = BlockQ4_KBuf(pc.w_bda);
@@ -269,6 +269,7 @@ void main() {
                         if (n_rows > 3u) a3 += w0 * X.d[3u * pc.D + i0] + w1 * X.d[3u * pc.D + i1];
                         if (n_rows > 4u) a4 += w0 * X.d[4u * pc.D + i0] + w1 * X.d[4u * pc.D + i1];
                         if (n_rows > 5u) a5 += w0 * X.d[5u * pc.D + i0] + w1 * X.d[5u * pc.D + i1];
+                        if (n_rows > 6u) a6 += w0 * X.d[6u * pc.D + i0] + w1 * X.d[6u * pc.D + i1];
                     }
                 }
             }
@@ -299,6 +300,7 @@ void main() {
                         if (n_rows > 3u) a3 += w0 * X.d[3u * pc.D + i0] + w1 * X.d[3u * pc.D + i1];
                         if (n_rows > 4u) a4 += w0 * X.d[4u * pc.D + i0] + w1 * X.d[4u * pc.D + i1];
                         if (n_rows > 5u) a5 += w0 * X.d[5u * pc.D + i0] + w1 * X.d[5u * pc.D + i1];
+                        if (n_rows > 6u) a6 += w0 * X.d[6u * pc.D + i0] + w1 * X.d[6u * pc.D + i1];
                     }
                 }
             }
@@ -315,6 +317,7 @@ void main() {
                 if (n_rows > 3u) a3 += wv * X.d[3u * pc.D + e];
                 if (n_rows > 4u) a4 += wv * X.d[4u * pc.D + e];
                 if (n_rows > 5u) a5 += wv * X.d[5u * pc.D + e];
+                if (n_rows > 6u) a6 += wv * X.d[6u * pc.D + e];
             }
         } else {
             uint nb = pc.D >> 5u;
@@ -329,6 +332,7 @@ void main() {
                 if (n_rows > 3u) a3 += wv * X.d[3u * pc.D + e];
                 if (n_rows > 4u) a4 += wv * X.d[4u * pc.D + e];
                 if (n_rows > 5u) a5 += wv * X.d[5u * pc.D + e];
+                if (n_rows > 6u) a6 += wv * X.d[6u * pc.D + e];
             }
         }
         a0 = subgroupAdd(a0);
@@ -337,6 +341,7 @@ void main() {
         if (n_rows > 3u) a3 = subgroupAdd(a3);
         if (n_rows > 4u) a4 = subgroupAdd(a4);
         if (n_rows > 5u) a5 = subgroupAdd(a5);
+        if (n_rows > 6u) a6 = subgroupAdd(a6);
         if (lane == 0u) {
             F32Buf OUT = F32Buf(pc.out_bda);
             OUT.d[0u * pc.K_cnt + k_i] = a0;
@@ -345,6 +350,7 @@ void main() {
             if (n_rows > 3u) OUT.d[3u * pc.K_cnt + k_i] = a3;
             if (n_rows > 4u) OUT.d[4u * pc.K_cnt + k_i] = a4;
             if (n_rows > 5u) OUT.d[5u * pc.K_cnt + k_i] = a5;
+            if (n_rows > 6u) OUT.d[6u * pc.K_cnt + k_i] = a6;
         }
         return;
     }

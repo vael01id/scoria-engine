@@ -121,6 +121,9 @@ typedef struct {
     uint16_t         *emb_core_ht_row;   /* [16384] row index into emb_core_q8_host */
     int32_t          *emb_lru_id;        /* [1024] direct-mapped Q8_0 LRU keys (-1 = empty) */
     uint8_t          *emb_lru_q8;        /* [1024, H/32*34] (~2.1 MiB) */
+    uint16_t          emb_lru_dirty[64]; /* dirty slot indices queued for GPU upload */
+    uint32_t          emb_lru_n_dirty;
+    bool              emb_gpu_inited;
     const uint32_t   *vtrim_ids_uploaded;
     uint32_t          vtrim_n_uploaded;
     bool              emb_core_ready;
@@ -253,11 +256,24 @@ typedef struct {
     VkDeviceAddress   bda_tail_pfxd;   /* F32 [H] */
     VkDeviceAddress   bda_cur_emb;     /* F32 [H] */
     VkDeviceAddress   bda_cur_tok;     /* I32 [1] */
-    VkDeviceAddress   bda_out_toks;    /* I32 [7] */
+    VkDeviceAddress   bda_out_toks;    /* I32 [18]: 0..6 toks, 7..13 p1, 14 cum_p, 15 skip, 16 miss_tok, 17 produced */
     VkDeviceAddress   bda_p1_vtrim_ids;/* U32 [248320] optional remap table */
+    VkDeviceAddress   bda_emb_core_ht_id;  /* I32 [16384] */
+    VkDeviceAddress   bda_emb_core_ht_row; /* U32 [16384] */
+    VkDeviceAddress   bda_emb_lru_id;      /* I32 [1024] */
+    VkDeviceAddress   bda_emb_lru_q8;      /* Q8_0 [1024, H] */
+    VkDeviceAddress   bda_qsp_miss;        /* U32 [32] */
+    VkDeviceAddress   bda_tail_top32;      /* I32[32] + F32[32] */
+    VkDeviceAddress   bda_p1_core_dyn;     /* F32 [7, 8704] packed core+dyn for native P1 */
     uint64_t          off_p_dyn;
     uint64_t          off_dyn_ids;
     uint64_t          off_out_toks;
+    uint64_t          off_emb_core_ht_id;
+    uint64_t          off_emb_core_ht_row;
+    uint64_t          off_emb_lru_id;
+    uint64_t          off_emb_lru_q8;
+    uint64_t          off_qsp_miss;
+    uint64_t          off_tail_top32;
     uint64_t          off_e_in7;
     uint64_t          off_h;
     uint64_t          off_h_fused;
@@ -323,9 +339,39 @@ int sc_ds2_vk_load_emb_core(
     size_t              err_cap
 );
 
-/* Run full 5-layer backbone + QSP-Bridge + Pass-1 shortlist + 7-step Tail walk.
- * Returns 0 on success; out_toks[0..max_k-1] populated with proposed token IDs.
+/* Optional stochastic sampling options (matching sc_df2_sample_opts_t for exact t > 0 rejection) */
+typedef struct {
+    float           temperature;
+    int32_t         top_k;
+    float           top_p;
+    float           repeat_penalty;
+    float           presence_penalty;
+    const uint32_t *pen_bits;
+    uint32_t        pen_vocab;
+    uint64_t       *rng_state;
+} sc_ds2_sample_opts_t;
+
+/* Run full 5-layer backbone + QSP-Bridge + Pass-1 shortlist + Tail walk.
+ * Returns 0 on success; out_toks[0..*out_k-1] populated with proposed token IDs.
  */
+int sc_ds2_vk_draft_block_ex(
+    sc_ds2_vk_t                *ds,
+    const sc_ds2_target_view_t *tv,
+    int32_t                     anc_tok,
+    uint32_t                    max_k,
+    float                       conf_thresh,
+    const sc_ds2_sample_opts_t *sample_opts,
+    int32_t                    *out_toks,
+    float                      *out_confs,
+    int32_t                    *out_q_ids,
+    float                      *out_q_probs,
+    uint32_t                   *out_q_n,
+    uint32_t                   *out_k,
+    sc_ds2_debug_dump_t        *dbg,
+    char                       *err_buf,
+    size_t                      err_cap
+);
+
 int sc_ds2_vk_draft_block(
     sc_ds2_vk_t                *ds,
     const sc_ds2_target_view_t *tv,

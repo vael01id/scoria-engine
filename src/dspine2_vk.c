@@ -217,6 +217,7 @@ static bool ds2_fetch_emb_cached(sc_ds2_vk_t *ds, const sc_ds2_target_view_t *tv
                 uint32_t ls = ((uint32_t)miss_ids[m] * 2654435761U >> 22U) & 1023U;
                 quantize_row_q8_0(row, ds->emb_lru_q8 + (size_t)ls * rb, H);
                 ds->emb_lru_id[ls] = miss_ids[m];
+                if (ds->emb_lru_n_dirty < 64U) ds->emb_lru_dirty[ds->emb_lru_n_dirty++] = (uint16_t)ls;
             }
         }
     }
@@ -273,6 +274,42 @@ static void ds2_quant_q8(sc_ds2_vk_t *ds, VkCommandBuffer cmd,
     sc_vk_cmd_dispatch(cmd, &ds->p_quant_q8_1, &pc, K >> 5U, M, 1U);
 }
 
+static double ds2_rng_u01(uint64_t *state) {
+    uint64_t x = *state;
+    if (x == 0ULL) x = 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 12U;
+    x ^= x << 25U;
+    x ^= x >> 27U;
+    *state = x;
+    return (double)((x * 0x2545F4914F6CDD1DULL) >> 11U) * (1.0 / 9007199254740992.0);
+}
+
+static void ds2_flush_lru_to_gpu(sc_ds2_vk_t *ds) {
+    if (!ds->emb_gpu_inited || ds->emb_lru_n_dirty == 0U) return;
+    const uint32_t rb = (ds->hdr.hidden_size >> 5U) * 34U;
+    const uint32_t nd = ds->emb_lru_n_dirty;
+    for (uint32_t i = 0; i < nd; ++i) {
+        uint32_t ls = ds->emb_lru_dirty[i];
+        memcpy(ds->io_ptr + (size_t)i * rb, ds->emb_lru_q8 + (size_t)ls * rb, rb);
+        memcpy(ds->io_ptr + (size_t)nd * rb + (size_t)i * 4U, &ds->emb_lru_id[ls], 4U);
+    }
+    VkCommandBuffer c;
+    if (!sc_vk_cmd_alloc_one(ds->vk, false, &c)) return;
+    if (sc_vk_cmd_begin_one_time(c)) {
+        VkBufferCopy cps[128];
+        uint32_t nc = 0U;
+        for (uint32_t i = 0; i < nd; ++i) {
+            uint32_t ls = ds->emb_lru_dirty[i];
+            cps[nc++] = (VkBufferCopy){ (uint64_t)i * rb, ds->off_emb_lru_q8 + (uint64_t)ls * rb, rb };
+            cps[nc++] = (VkBufferCopy){ (uint64_t)nd * rb + (uint64_t)i * 4U, ds->off_emb_lru_id + (uint64_t)ls * 4ULL, 4ULL };
+        }
+        vkCmdCopyBuffer(c, ds->io_slab.buffer, ds->scratch_slab.buffer, nc, cps);
+        if (vkEndCommandBuffer(c) == VK_SUCCESS) sc_vk_submit_sync(ds->vk, false, c);
+    }
+    sc_vk_cmd_free_one(ds->vk, false, c);
+    ds->emb_lru_n_dirty = 0U;
+}
+
 static void ds2_mv(sc_ds2_vk_t *ds, VkCommandBuffer cmd, const sc_ds2_mat_t *m,
                    VkDeviceAddress x_f32, VkDeviceAddress x_q8,
                    VkDeviceAddress y_f32, uint32_t M, uint32_t accum, float scale) {
@@ -284,15 +321,20 @@ static void ds2_mv(sc_ds2_vk_t *ds, VkCommandBuffer cmd, const sc_ds2_mat_t *m,
             xq = ds->bda_q8_a;
         }
         ds2_pc_mv_t pc = { m->bda, xq, y_f32, m->N, m->K, M, accum, scale, 0U };
-        const sc_vk_pipeline_t *pipe = (m->ggml_type == (uint32_t)SC_TYPE_Q4_K)
-            ? &ds->p_gemm_q4_k : &ds->p_gemm_q8_0;
-        sc_vk_cmd_dispatch(cmd, pipe, &pc, (m->N + 3U) / 4U, 1U, 1U);
+        if (m->ggml_type == (uint32_t)SC_TYPE_Q4_K && m->K == 2048U && M >= 1U && M <= 8U &&
+            ds->p_gemm_q4_k_lds.pipeline != VK_NULL_HANDLE) {
+            sc_vk_cmd_dispatch(cmd, &ds->p_gemm_q4_k_lds, &pc, (m->N + 15U) / 16U, 1U, 1U);
+        } else {
+            const sc_vk_pipeline_t *pipe = (m->ggml_type == (uint32_t)SC_TYPE_Q4_K)
+                ? &ds->p_gemm_q4_k : &ds->p_gemm_q8_0;
+            sc_vk_cmd_dispatch(cmd, pipe, &pc, (m->N + 3U) / 4U, 1U, 1U);
+        }
         if (!x_q8) sc_vk_cmd_barrier_compute(cmd);
     } else if (m->ggml_type == (uint32_t)SC_TYPE_F16) {
         uint32_t m0 = 0U;
         while (m0 < M) {
             uint32_t sm = M - m0;
-            if (sm > 4U) sm = 4U;
+            if (sm > 8U) sm = 8U;
             ds2_pc_mv_t pc = {
                 m->bda,
                 x_f32 + (uint64_t)m0 * m->K * 4ULL,
@@ -333,6 +375,11 @@ int sc_ds2_vk_init(
     out->vk = vk;
     out->k_cand_max = 1024U;
     out->k_cand = (k_cand == 0U) ? 1024U : ((k_cand > 1024U) ? 1024U : k_cand);
+    const char *kc_env = getenv("SC_DS2_KCAND");
+    if (kc_env && kc_env[0] != '\0') {
+        uint32_t kv = (uint32_t)strtoul(kc_env, NULL, 10);
+        if (kv >= 64U && kv <= 1024U) out->k_cand = kv;
+    }
 
     sc_ds2_pack_t pack;
     if (sc_ds2_open(scds2_path, true, &pack, err_buf, err_cap) != 0) {
@@ -542,7 +589,7 @@ int sc_ds2_vk_init(
         return -5;
     }
 
-    /* Scratch slab (~14 MiB including full-vocab Pass-1 logits scratch) */
+    /* Scratch slab (~14.2 MiB including GPU emb_core hash, emb_lru Q8_0, and full-vocab Pass-1 scratch) */
     uint64_t scratch_sz = 16ULL * 1024ULL * 1024ULL;
     if (!sc_vk_slab_alloc(vk, scratch_sz, SC_VK_MEM_DEVICE_LOCAL, 0, &out->scratch_slab)) {
         sc_ds2_close(&pack);
@@ -654,8 +701,15 @@ int sc_ds2_vk_init(
     SA(H * 4ULL, NULL, &out->bda_tail_pfxd);
     SA(H * 4ULL, NULL, &out->bda_cur_emb);
     SA(16ULL, NULL, &out->bda_cur_tok);
-    SA(64ULL, &out->off_out_toks, &out->bda_out_toks);
+    SA(128ULL, &out->off_out_toks, &out->bda_out_toks);
     SA((uint64_t)pack.hdr.vocab_size * 4ULL, NULL, &out->bda_p1_vtrim_ids);
+    SA(16384ULL * 4ULL, &out->off_emb_core_ht_id, &out->bda_emb_core_ht_id);
+    SA(16384ULL * 4ULL, &out->off_emb_core_ht_row, &out->bda_emb_core_ht_row);
+    SA(1024ULL * 4ULL, &out->off_emb_lru_id, &out->bda_emb_lru_id);
+    SA(1024ULL * (uint64_t)(H >> 5U) * 34ULL, &out->off_emb_lru_q8, &out->bda_emb_lru_q8);
+    SA(256ULL, &out->off_qsp_miss, &out->bda_qsp_miss);
+    SA(256ULL, &out->off_tail_top32, &out->bda_tail_top32);
+    SA(7ULL * 8704ULL * 4ULL, NULL, &out->bda_p1_core_dyn);
 #undef SA
     if (!s_ok || out->bda_hn != out->bda_h + (uint64_t)B * H * 4ULL) {
         sc_ds2_close(&pack);
@@ -718,6 +772,7 @@ int sc_ds2_vk_init(
     p_ok &= load_pipe(vk, spv_dir, "quantize_q8_1.spv", sizeof(ds2_pc_q8_t), 32U, NULL, &out->p_quant_q8_1, err_buf, err_cap);
     p_ok &= load_pipe(vk, spv_dir, "gemm_q4_k.spv", sizeof(ds2_pc_mv_t), 32U, NULL, &out->p_gemm_q4_k, err_buf, err_cap);
     p_ok &= load_pipe(vk, spv_dir, "gemm_q4_k.spv", sizeof(ds2_pc_mv_t), 32U, &si_soa, &out->p_gemm_q4_k_soa, err_buf, err_cap);
+    p_ok &= load_pipe(vk, spv_dir, "gemm_q4_k_lds.spv", sizeof(ds2_pc_mv_t), 32U, NULL, &out->p_gemm_q4_k_lds, err_buf, err_cap);
     p_ok &= load_pipe(vk, spv_dir, "gemm_q8_0.spv", sizeof(ds2_pc_mv_t), 32U, NULL, &out->p_gemm_q8_0, err_buf, err_cap);
     p_ok &= load_pipe(vk, spv_dir, "matvec_q5_k.spv", sizeof(ds2_pc_mv_t), 32U, NULL, &out->p_mv_q5_k, err_buf, err_cap);
     p_ok &= load_pipe(vk, spv_dir, "matvec_f16.spv", sizeof(ds2_pc_mv_t), 32U, NULL, &out->p_mv_f16, err_buf, err_cap);
@@ -840,6 +895,23 @@ int sc_ds2_vk_load_emb_core(
         }
     }
     free(tmp_f);
+    /* Upload GPU hash tables for zero-sync emb_core / emb_lru lookups */
+    uint32_t *ht_row_u32 = (uint32_t *)malloc(16384U * sizeof(uint32_t));
+    if (ht_row_u32) {
+        for (uint32_t q = 0; q < 16384U; ++q) ht_row_u32[q] = (uint32_t)ds->emb_core_ht_row[q];
+        memcpy(ds->io_ptr, ds->emb_core_ht_id, 16384U * 4U);
+        bool gok = sc_vk_copy_buffer_sync(ds->vk, ds->io_slab.buffer, 0, ds->scratch_slab.buffer,
+                                          ds->off_emb_core_ht_id, 16384U * 4U);
+        memcpy(ds->io_ptr, ht_row_u32, 16384U * 4U);
+        gok &= sc_vk_copy_buffer_sync(ds->vk, ds->io_slab.buffer, 0, ds->scratch_slab.buffer,
+                                      ds->off_emb_core_ht_row, 16384U * 4U);
+        memset(ds->io_ptr, 0xFF, 1024U * 4U); /* -1 = empty LRU slots */
+        gok &= sc_vk_copy_buffer_sync(ds->vk, ds->io_slab.buffer, 0, ds->scratch_slab.buffer,
+                                      ds->off_emb_lru_id, 1024U * 4U);
+        free(ht_row_u32);
+        ds->emb_gpu_inited = gok;
+    }
+    ds->emb_lru_n_dirty = 0U;
     ds->emb_core_ready = true;
     return 0;
 }
@@ -848,14 +920,118 @@ uint64_t sc_ds2_vk_device_bytes(const sc_ds2_vk_t *ds) {
     return ds ? ds->device_bytes_total : 0ULL;
 }
 
-int sc_ds2_vk_draft_block(
+static int ds2_sample_top32(const int32_t *ids, const float *raw_scores, uint32_t n_cand,
+                            uint32_t step_s, const int32_t *prev_toks,
+                            const sc_ds2_sample_opts_t *so,
+                            int32_t *out_tok, float *out_prob,
+                            int32_t *out_q_ids, float *out_q_probs, uint32_t *out_q_n) {
+    float sc[32];
+    const float rp = (so->repeat_penalty > 1.0f) ? so->repeat_penalty : 1.0f;
+    const float pp = (so->presence_penalty > 0.0f) ? so->presence_penalty : 0.0f;
+    const float inv_t = 1.0f / so->temperature;
+    float max_s = -3.402823466e+38f;
+    uint32_t best = 0U;
+    for (uint32_t c = 0U; c < n_cand; ++c) {
+        float s = raw_scores[c];
+        if (rp > 1.0f || pp > 0.0f) {
+            int32_t tid = ids[c];
+            bool seen = false;
+            if (so->pen_bits && tid >= 0 && (uint32_t)tid < so->pen_vocab) {
+                seen = ((so->pen_bits[(uint32_t)tid >> 5U] >> ((uint32_t)tid & 31U)) & 1U) != 0U;
+            }
+            if (!seen) {
+                for (uint32_t pe = 0U; pe < step_s; ++pe) {
+                    if (prev_toks[pe] == tid) { seen = true; break; }
+                }
+            }
+            if (seen) {
+                if (rp > 1.0f) s = (s > 0.0f) ? (s / rp) : (s * rp);
+                if (pp > 0.0f) s -= pp;
+            }
+        }
+        s *= inv_t;
+        sc[c] = s;
+        if (c == 0U || s > max_s) { max_s = s; best = c; }
+    }
+    float probs[32];
+    uint32_t ord[32];
+    float sum_e = 0.0f;
+    uint32_t n_valid = 0U;
+    for (uint32_t c = 0U; c < n_cand; ++c) {
+        bool dup = false;
+        for (uint32_t q = 0U; q < c; ++q) if (ids[q] == ids[c]) { dup = true; break; }
+        if (dup || !isfinite(sc[c])) { probs[c] = 0.0f; continue; }
+        probs[c] = expf(sc[c] - max_s);
+        sum_e += probs[c];
+        ord[n_valid++] = c;
+    }
+    if (n_valid == 0U || sum_e <= 0.0f) {
+        *out_tok = ids[best];
+        *out_prob = 1.0f;
+        if (out_q_n) *out_q_n = 1U;
+        if (out_q_ids) out_q_ids[0] = ids[best];
+        if (out_q_probs) out_q_probs[0] = 1.0f;
+        return 0;
+    }
+    const float inv_sum = 1.0f / sum_e;
+    for (uint32_t j = 0U; j < n_valid; ++j) probs[ord[j]] *= inv_sum;
+    for (uint32_t a = 0U; a < n_valid; ++a) {
+        for (uint32_t b = a + 1U; b < n_valid; ++b) {
+            if (probs[ord[b]] > probs[ord[a]]) { uint32_t tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp; }
+        }
+    }
+    uint32_t n_kept = n_valid;
+    if (so->top_k > 0 && (uint32_t)so->top_k < n_kept) n_kept = (uint32_t)so->top_k;
+    if (so->top_p > 0.0f && so->top_p < 1.0f) {
+        float cum = 0.0f; uint32_t kp = 0U;
+        for (uint32_t j = 0U; j < n_kept; ++j) {
+            cum += probs[ord[j]]; kp++;
+            if (cum >= so->top_p) break;
+        }
+        n_kept = kp ? kp : 1U;
+    }
+    float ksum = 0.0f;
+    for (uint32_t j = 0U; j < n_kept; ++j) ksum += probs[ord[j]];
+    float q_p[32];
+    const float inv_k = (ksum > 0.0f) ? (1.0f / ksum) : 1.0f;
+    for (uint32_t j = 0U; j < n_kept; ++j) q_p[j] = probs[ord[j]] * inv_k;
+    double u = ds2_rng_u01(so->rng_state);
+    double acc = 0.0;
+    uint32_t pick = n_kept - 1U;
+    for (uint32_t j = 0U; j < n_kept; ++j) {
+        acc += (double)q_p[j];
+        if (u < acc) { pick = j; break; }
+    }
+    *out_tok = ids[ord[pick]];
+    /* Calibrate confidence against un-truncated top-32 raw softmax (avoid top_p inflation causing wasted drafts) */
+    float raw_max = raw_scores[0];
+    for (uint32_t c = 1U; c < n_cand; ++c) if (raw_scores[c] > raw_max) raw_max = raw_scores[c];
+    float raw_sum = 0.0f;
+    for (uint32_t c = 0U; c < n_cand; ++c) raw_sum += expf(raw_scores[c] - raw_max);
+    float raw_p = (raw_sum > 0.0f) ? (expf(raw_scores[ord[pick]] - raw_max) / raw_sum) : q_p[pick];
+    *out_prob = raw_p;
+    if (out_q_n) *out_q_n = n_kept;
+    if (out_q_ids && out_q_probs) {
+        for (uint32_t j = 0U; j < n_kept; ++j) {
+            out_q_ids[j] = ids[ord[j]];
+            out_q_probs[j] = q_p[j];
+        }
+    }
+    return 0;
+}
+
+int sc_ds2_vk_draft_block_ex(
     sc_ds2_vk_t                *ds,
     const sc_ds2_target_view_t *tv,
     int32_t                     anc_tok,
     uint32_t                    max_k,
     float                       conf_thresh,
+    const sc_ds2_sample_opts_t *sample_opts,
     int32_t                    *out_toks,
     float                      *out_confs,
+    int32_t                    *out_q_ids,
+    float                      *out_q_probs,
+    uint32_t                   *out_q_n,
     uint32_t                   *out_k,
     sc_ds2_debug_dump_t        *dbg,
     char                       *err_buf,
@@ -871,17 +1047,23 @@ int sc_ds2_vk_draft_block(
     }
     const uint32_t H = ds->hdr.hidden_size;
     const uint32_t B = ds->hdr.num_proposals; /* 7 */
-    const uint32_t S = B - 1U;                /* 6 */
     const uint32_t K_core = ds->hdr.qsp_core_k;
     const uint32_t K_dyn = ds->hdr.qsp_top_clusters * ds->hdr.qsp_cluster_cap; /* 512 */
     const float eps = ds->hdr.rms_eps;
     const uint32_t vp = tv->valid_prev ? 1U : 0U;
     const uint32_t lm_idx = lm_type_to_idx(tv->lm_w_type, tv->lm_w_flags);
     const bool do_prof = (getenv("SCORIA_DS2_PROF") != NULL);
+    const bool fast_qsp = (!dbg && ds->emb_gpu_inited && !getenv("SC_DS2_SYNC_QSP"));
+    const bool native_p1 = (!dbg && !getenv("SC_DS2_P1_VTRIM"));
+    const bool stoch = (sample_opts != NULL && sample_opts->temperature > 0.0f && sample_opts->rng_state != NULL);
+    const bool fast_tail = (!dbg && ds->emb_gpu_inited && !stoch && !getenv("SC_DS2_SYNC_TAIL"));
     double pt0 = do_prof ? ds2_now_ms() : 0.0, pt_a = pt0, pt_b = 0.0, pt_p1 = 0.0, pt_tk = 0.0, pt_tl = 0.0, pt_emb = 0.0;
     double pt_qsp_sync = 0.0;
 
     if (max_k > B) max_k = B;
+    const uint32_t B_eff = (dbg != NULL) ? B : max_k;
+    const uint32_t S_eff = (B_eff > 1U) ? (B_eff - 1U) : 0U;
+    ds2_flush_lru_to_gpu(ds);
 
     /* Fetch anchor embedding */
     float *ea_host = (float *)ds->io_ptr;
@@ -891,13 +1073,16 @@ int sc_ds2_vk_draft_block(
         return -3;
     }
     if (do_prof) pt_emb += ds2_now_ms() - _te0;
-    /* Stage inputs in io_slab: ea | h_prev | aux_prev | bnd34 | bnd38 | bnd_v */
+    /* Stage inputs in io_slab: ea | h_prev | aux_prev | bnd34 | bnd38 | bnd_v | ot_init | miss_zero | anc_tok */
     uint64_t o_ea = 0ULL;
     uint64_t o_hp = o_ea + H * 4ULL;
     uint64_t o_ax = o_hp + H * 4ULL;
     uint64_t o_b34 = o_ax + 5ULL * H * 4ULL;
     uint64_t o_b38 = o_b34 + 3ULL * H * 4ULL;
     uint64_t o_bv  = o_b38 + 3ULL * H * 4ULL;
+    uint64_t o_ot  = o_bv + 16ULL;
+    uint64_t o_ms  = o_ot + 128ULL;
+    uint64_t o_at  = o_ms + 16ULL;
     if (vp && tv->h_prev) memcpy(ds->io_ptr + o_hp, tv->h_prev, H * 4U);
     else memset(ds->io_ptr + o_hp, 0, H * 4U);
     if (vp && tv->aux_prev) memcpy(ds->io_ptr + o_ax, tv->aux_prev, 5U * H * 4U);
@@ -912,6 +1097,15 @@ int sc_ds2_vk_draft_block(
         tv->gdn_bnd_valid ? tv->gdn_bnd_valid[2] : 0U
     };
     memcpy(ds->io_ptr + o_bv, bv3, sizeof(bv3));
+    {
+        int32_t ot0[18];
+        memset(ot0, 0, sizeof(ot0));
+        float one_f = 1.0f;
+        memcpy(&ot0[14], &one_f, 4U);
+        memcpy(ds->io_ptr + o_ot, ot0, sizeof(ot0));
+        memset(ds->io_ptr + o_ms, 0, 16U);
+        memcpy(ds->io_ptr + o_at, &anc_tok, 4U);
+    }
 
     VkCommandBuffer cmd;
     if (!sc_vk_cmd_alloc_one(ds->vk, false, &cmd)) return -4;
@@ -927,15 +1121,18 @@ int sc_ds2_vk_draft_block(
     if (!sc_vk_cmd_begin_one_time(cmd)) { sc_vk_cmd_free_one(ds->vk, false, cmd); return -5; }
 
     /* Copy staged inputs into scratch_slab */
-    VkBufferCopy cp[6] = {
-        { o_ea,  ds->bda_ea      - ds->scratch_slab.bda, H * 4ULL },
-        { o_hp,  ds->bda_h_prev  - ds->scratch_slab.bda, H * 4ULL },
-        { o_ax,  ds->bda_aux_in  - ds->scratch_slab.bda, 5ULL * H * 4ULL },
-        { o_b34, ds->bda_gdn_bnd - ds->scratch_slab.bda, 3ULL * H * 4ULL },
-        { o_b38, ds->bda_gdn_bnd - ds->scratch_slab.bda + 3ULL * H * 4ULL, 3ULL * H * 4ULL },
-        { o_bv,  ds->bda_gdn_bnd_v - ds->scratch_slab.bda, 12ULL }
+    VkBufferCopy cp[9] = {
+        { o_ea,  ds->bda_ea        - ds->scratch_slab.bda, H * 4ULL },
+        { o_hp,  ds->bda_h_prev    - ds->scratch_slab.bda, H * 4ULL },
+        { o_ax,  ds->bda_aux_in    - ds->scratch_slab.bda, 5ULL * H * 4ULL },
+        { o_b34, ds->bda_gdn_bnd   - ds->scratch_slab.bda, 3ULL * H * 4ULL },
+        { o_b38, ds->bda_gdn_bnd   - ds->scratch_slab.bda + 3ULL * H * 4ULL, 3ULL * H * 4ULL },
+        { o_bv,  ds->bda_gdn_bnd_v - ds->scratch_slab.bda, 12ULL },
+        { o_ot,  ds->off_out_toks, 72ULL },
+        { o_ms,  ds->off_qsp_miss, 16ULL },
+        { o_at,  ds->bda_cur_tok   - ds->scratch_slab.bda, 4ULL }
     };
-    vkCmdCopyBuffer(cmd, ds->io_slab.buffer, ds->scratch_slab.buffer, 6U, cp);
+    vkCmdCopyBuffer(cmd, ds->io_slab.buffer, ds->scratch_slab.buffer, 9U, cp);
     sc_vk_cmd_barrier_transfer_to_compute(cmd);
 
     /* 1. Fused entry & 5-layer context conditioning */
@@ -992,7 +1189,7 @@ int sc_ds2_vk_draft_block(
 
     ds2_prep(ds, cmd, 2U, ds->bda_ea, ds->bda_mtp_delta, ds->bda_tail_delta, ds->si_slot_embed,
              ds->bda_mtp_cat, ds->bda_all_ctx_d, ds->layers[0].in_norm, ds->bda_h,
-             B, B, H, vp, eps, 1.0f);
+             B_eff, B_eff, H, vp, eps, 1.0f);
     sc_vk_cmd_barrier_compute(cmd);
 
     if (dbg && dbg->h_fused) {
@@ -1020,27 +1217,27 @@ int sc_ds2_vk_draft_block(
     /* 2. Five-layer backbone */
     for (uint32_t li = 0; li < SC_DS2_N_LAYERS; ++li) {
         const sc_ds2_vk_layer_t *L = &ds->layers[li];
-        VkBufferCopy r_cp = { ds->off_h, ds->bda_res - ds->scratch_slab.bda, (uint64_t)B * H * 4ULL };
+        VkBufferCopy r_cp = { ds->off_h, ds->bda_res - ds->scratch_slab.bda, (uint64_t)B_eff * H * 4ULL };
         sc_vk_cmd_barrier_compute_to_transfer(cmd);
         vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, 1U, &r_cp);
         sc_vk_cmd_barrier_transfer_to_compute(cmd);
 
-        ds2_mv(ds, cmd, &L->attn_conv_proj, ds->bda_hn, 0, ds->bda_conv_k, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->attn_conv_proj, ds->bda_hn, 0, ds->bda_conv_k, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
         ds2_prep(ds, cmd, 4U, ds->bda_hn, ds->bda_conv_k, L->attn_conv_base, ds->bda_q_steer,
                  ds->bda_hn_conv, ds->bda_hq, ds->bda_hkv, 0,
-                 B, B, H, has_steer ? 2U : 0U, eps, 1.0f);
+                 B_eff, B_eff, H, has_steer ? 2U : 0U, eps, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
         VkDeviceAddress xq_in  = has_steer ? ds->bda_hq  : ds->bda_hn_conv;
         VkDeviceAddress xkv_in = has_steer ? ds->bda_hkv : ds->bda_hn_conv;
-        ds2_quant_q8(ds, cmd, xq_in, ds->bda_q8_a, H, B);
-        if (has_steer) ds2_quant_q8(ds, cmd, xkv_in, ds->bda_q8_b, H, B);
+        ds2_quant_q8(ds, cmd, xq_in, ds->bda_q8_a, H, B_eff);
+        if (has_steer) ds2_quant_q8(ds, cmd, xkv_in, ds->bda_q8_b, H, B_eff);
         sc_vk_cmd_barrier_compute(cmd);
 
-        ds2_mv(ds, cmd, &L->qsa_q, xq_in, ds->bda_q8_a, ds->bda_q_raw, B, 0U, 1.0f);
-        ds2_mv(ds, cmd, &L->qsa_k, xkv_in, has_steer ? ds->bda_q8_b : ds->bda_q8_a, ds->bda_k_raw, B, 0U, 1.0f);
-        ds2_mv(ds, cmd, &L->qsa_v, xkv_in, has_steer ? ds->bda_q8_b : ds->bda_q8_a, ds->bda_v_raw, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->qsa_q, xq_in, ds->bda_q8_a, ds->bda_q_raw, B_eff, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->qsa_k, xkv_in, has_steer ? ds->bda_q8_b : ds->bda_q8_a, ds->bda_k_raw, B_eff, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->qsa_v, xkv_in, has_steer ? ds->bda_q8_b : ds->bda_q8_a, ds->bda_v_raw, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
         ds2_pc_qsa_t qpc = {
@@ -1052,22 +1249,22 @@ int sc_ds2_vk_draft_block(
             .sink = L->qsa_sink, .ao_out = ds->bda_ao, .stats_out = ds->bda_qsa_stats,
             .mode = 0U, .anc_pos = tv->anc_pos, .n_hq = ds->hdr.n_heads_q, .n_hkv = ds->hdr.n_heads_kv, .eps = eps
         };
-        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsa[kv_mode], &qpc, B * (ds->hdr.n_heads_q + ds->hdr.n_heads_kv), 1U, 1U);
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsa[kv_mode], &qpc, B_eff * (ds->hdr.n_heads_q + ds->hdr.n_heads_kv), 1U, 1U);
         sc_vk_cmd_barrier_compute(cmd);
         qpc.mode = 1U;
-        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsa[kv_mode], &qpc, ds->hdr.n_heads_q, B, 1U);
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsa[kv_mode], &qpc, ds->hdr.n_heads_q, B_eff, 1U);
         sc_vk_cmd_barrier_compute(cmd);
 
-        ds2_mv(ds, cmd, &L->qsa_o, ds->bda_ao, 0, ds->bda_ao_h, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->qsa_o, ds->bda_ao, 0, ds->bda_ao_h, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
         /* o_adapt residual */
-        ds2_mv(ds, cmd, &L->qsa_oadapt_down, ds->bda_ao_h, 0, ds->bda_oa_lat, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->qsa_oadapt_down, ds->bda_ao_h, 0, ds->bda_oa_lat, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
         ds2_prep(ds, cmd, 6U, ds->bda_oa_lat, ds->bda_oa_lat, ds->bda_oa_lat, 0, 0, 0, 0, 0,
-                 B, B, 256U, 1U, eps, 1.0f);
+                 B_eff, B_eff, 256U, 1U, eps, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
-        ds2_mv(ds, cmd, &L->qsa_oadapt_up, ds->bda_oa_lat, 0, ds->bda_oa_up, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->qsa_oadapt_up, ds->bda_oa_lat, 0, ds->bda_oa_up, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
         /* Optional CLSM GDN reader (L2 readonly, L3/L4 inblock_wy) */
@@ -1076,23 +1273,23 @@ int sc_ds2_vk_draft_block(
             VkDeviceAddress bnd_x = ds->bda_gdn_bnd + (uint64_t)s_idx * 3ULL * H * 4ULL;
             bool is_wy = (L->gdn_mode == SC_DS2_GDN_INBLOCK_WY);
             if (is_wy) {
-                ds2_mv(ds, cmd, &L->gdn_q, xq_in, 0, ds->bda_gdn_q, B, 0U, 1.0f);
-                ds2_quant_q8(ds, cmd, ds->bda_hn_conv, ds->bda_q8_b, H, B);
+                ds2_mv(ds, cmd, &L->gdn_q, xq_in, 0, ds->bda_gdn_q, B_eff, 0U, 1.0f);
+                ds2_quant_q8(ds, cmd, ds->bda_hn_conv, ds->bda_q8_b, H, B_eff);
                 sc_vk_cmd_barrier_compute(cmd);
-                ds2_mv(ds, cmd, &L->gdn_kv, ds->bda_hn_conv, ds->bda_q8_b, ds->bda_gdn_kv, B, 0U, 1.0f);
-                ds2_mv(ds, cmd, &L->gdn_z,  ds->bda_hn_conv, ds->bda_q8_b, ds->bda_gdn_z,  B, 0U, 1.0f);
-                ds2_mv(ds, cmd, &L->gdn_a,  ds->bda_hn_conv, 0, ds->bda_gdn_ab, B, 0U, 1.0f);
-                ds2_mv(ds, cmd, &L->gdn_b,  ds->bda_hn_conv, 0, ds->bda_gdn_ab + 7ULL * 32ULL * 4ULL, B, 0U, 1.0f);
+                ds2_mv(ds, cmd, &L->gdn_kv, ds->bda_hn_conv, ds->bda_q8_b, ds->bda_gdn_kv, B_eff, 0U, 1.0f);
+                ds2_mv(ds, cmd, &L->gdn_z,  ds->bda_hn_conv, ds->bda_q8_b, ds->bda_gdn_z,  B_eff, 0U, 1.0f);
+                ds2_mv(ds, cmd, &L->gdn_a,  ds->bda_hn_conv, 0, ds->bda_gdn_ab, B_eff, 0U, 1.0f);
+                ds2_mv(ds, cmd, &L->gdn_b,  ds->bda_hn_conv, 0, ds->bda_gdn_ab + 7ULL * 32ULL * 4ULL, B_eff, 0U, 1.0f);
                 sc_vk_cmd_barrier_compute(cmd);
                 ds2_quant_q8(ds, cmd, bnd_x, ds->bda_q8_b, H, 3U);
                 sc_vk_cmd_barrier_compute(cmd);
                 ds2_mv(ds, cmd, &L->gdn_q,  bnd_x, ds->bda_q8_b, ds->bda_gdn_bnd_qkv, 3U, 0U, 1.0f);
                 ds2_mv(ds, cmd, &L->gdn_kv, bnd_x, ds->bda_q8_b, ds->bda_gdn_bnd_qkv + 3ULL * 2048ULL * 4ULL, 3U, 0U, 1.0f);
             } else {
-                ds2_mv(ds, cmd, &L->gdn_q, xq_in, 0, ds->bda_gdn_q, B, 0U, 1.0f);
-                ds2_quant_q8(ds, cmd, ds->bda_hn_conv, ds->bda_q8_b, H, B);
+                ds2_mv(ds, cmd, &L->gdn_q, xq_in, 0, ds->bda_gdn_q, B_eff, 0U, 1.0f);
+                ds2_quant_q8(ds, cmd, ds->bda_hn_conv, ds->bda_q8_b, H, B_eff);
                 sc_vk_cmd_barrier_compute(cmd);
-                ds2_mv(ds, cmd, &L->gdn_z, ds->bda_hn_conv, ds->bda_q8_b, ds->bda_gdn_z, B, 0U, 1.0f);
+                ds2_mv(ds, cmd, &L->gdn_z, ds->bda_hn_conv, ds->bda_q8_b, ds->bda_gdn_z, B_eff, 0U, 1.0f);
                 sc_vk_cmd_barrier_compute(cmd);
                 ds2_quant_q8(ds, cmd, bnd_x, ds->bda_q8_b, H, 3U);
                 sc_vk_cmd_barrier_compute(cmd);
@@ -1113,232 +1310,257 @@ int sc_ds2_vk_draft_block(
             sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gdn, &gpc, 32U, 1U, 1U);
             sc_vk_cmd_barrier_compute(cmd);
 
-            ds2_mv(ds, cmd, &L->gdn_out, ds->bda_gdn_og, 0, ds->bda_go, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &L->clsm_h_down, ds->bda_hn_conv, 0, ds->bda_g_lat, B, 0U, 1.0f);
+            ds2_mv(ds, cmd, &L->gdn_out, ds->bda_gdn_og, 0, ds->bda_go, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &L->clsm_h_down, ds->bda_hn_conv, 0, ds->bda_g_lat, B_eff, 0U, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
             sc_ds2_mat_t sm = { L->clsm_s_down_w, SC_TYPE_F32, 128U, 32U };
-            ds2_mv(ds, cmd, &sm, ds->bda_qsa_stats, 0, ds->bda_g_lat, B, 1U, 1.0f);
+            ds2_mv(ds, cmd, &sm, ds->bda_qsa_stats, 0, ds->bda_g_lat, B_eff, 1U, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
             /* Add bias + SiLU -> gate_up -> clsm_gate_apply_add onto ao_h */
             ds2_prep(ds, cmd, 11U, ds->bda_g_lat, L->clsm_s_down_b, 0, 0, 0, 0, 0, 0,
-                     B, B, 128U, 0U, eps, 1.0f); /* mode 11: add bias + SiLU */
+                     B_eff, B_eff, 128U, 0U, eps, 1.0f); /* mode 11: add bias + SiLU */
             sc_vk_cmd_barrier_compute(cmd);
-            ds2_mv(ds, cmd, &L->clsm_gate_up, ds->bda_g_lat, 0, ds->bda_g_dyn, B, 0U, 1.0f);
+            ds2_mv(ds, cmd, &L->clsm_gate_up, ds->bda_g_lat, 0, ds->bda_g_dyn, B_eff, 0U, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
             /* Note: reference computes o_adapt on ao before adding gated go */
             ds2_prep(ds, cmd, 10U, ds->bda_ao_h, ds->bda_oa_up, 0, 0, 0, 0, 0, 0,
-                     B, B, H, 0U, eps, 1.0f);
+                     B_eff, B_eff, H, 0U, eps, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
             ds2_prep(ds, cmd, 8U, ds->bda_ao_h, ds->bda_go, ds->bda_g_dyn, L->clsm_base_scale,
-                     0, 0, 0, 0, B, B, H, 0U, eps, 1.0f);
+                     0, 0, 0, 0, B_eff, B_eff, H, 0U, eps, 1.0f);
         } else {
             ds2_prep(ds, cmd, 10U, ds->bda_ao_h, ds->bda_oa_up, 0, 0, 0, 0, 0, 0,
-                     B, B, H, 0U, eps, 1.0f);
+                     B_eff, B_eff, H, 0U, eps, 1.0f);
         }
         sc_vk_cmd_barrier_compute(cmd);
 
         /* Attn conv finish + residual + post_norm -> h, hn */
         ds2_prep(ds, cmd, 5U, ds->bda_ao_h, ds->bda_conv_k, L->attn_conv_base, ds->bda_res,
-                 0, L->post_norm, ds->bda_h, ds->bda_hn, B, B, H, 4U, eps, 1.0f);
+                 0, L->post_norm, ds->bda_h, ds->bda_hn, B_eff, B_eff, H, 4U, eps, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
         /* MLP conv + SwiGLU */
-        VkBufferCopy r_cp2 = { ds->off_h, ds->bda_res - ds->scratch_slab.bda, (uint64_t)B * H * 4ULL };
+        VkBufferCopy r_cp2 = { ds->off_h, ds->bda_res - ds->scratch_slab.bda, (uint64_t)B_eff * H * 4ULL };
         sc_vk_cmd_barrier_compute_to_transfer(cmd);
         vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, 1U, &r_cp2);
         sc_vk_cmd_barrier_transfer_to_compute(cmd);
-        ds2_mv(ds, cmd, &L->mlp_conv_proj, ds->bda_hn, 0, ds->bda_conv_k, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->mlp_conv_proj, ds->bda_hn, 0, ds->bda_conv_k, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
         ds2_prep(ds, cmd, 4U, ds->bda_hn, ds->bda_conv_k, L->mlp_conv_base, 0,
-                 ds->bda_hn_conv, 0, 0, 0, B, B, H, 0U, eps, 1.0f);
+                 ds->bda_hn_conv, 0, 0, 0, B_eff, B_eff, H, 0U, eps, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
-        ds2_quant_q8(ds, cmd, ds->bda_hn_conv, ds->bda_q8_a, H, B);
+        ds2_quant_q8(ds, cmd, ds->bda_hn_conv, ds->bda_q8_a, H, B_eff);
         sc_vk_cmd_barrier_compute(cmd);
-        ds2_mv(ds, cmd, &L->mlp_gate, ds->bda_hn_conv, ds->bda_q8_a, ds->bda_mlp_g, B, 0U, 1.0f);
-        ds2_mv(ds, cmd, &L->mlp_up,   ds->bda_hn_conv, ds->bda_q8_a, ds->bda_mlp_u, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->mlp_gate, ds->bda_hn_conv, ds->bda_q8_a, ds->bda_mlp_g, B_eff, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->mlp_up,   ds->bda_hn_conv, ds->bda_q8_a, ds->bda_mlp_u, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
         ds2_prep(ds, cmd, 6U, ds->bda_mlp_g, ds->bda_mlp_u, ds->bda_mlp_act, 0, 0, 0, 0, 0,
-                 B, B, ds->hdr.intermediate_size, 0U, eps, 1.0f);
+                 B_eff, B_eff, ds->hdr.intermediate_size, 0U, eps, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
-        ds2_quant_q8(ds, cmd, ds->bda_mlp_act, ds->bda_q8_b, ds->hdr.intermediate_size, B);
+        ds2_quant_q8(ds, cmd, ds->bda_mlp_act, ds->bda_q8_b, ds->hdr.intermediate_size, B_eff);
         sc_vk_cmd_barrier_compute(cmd);
-        ds2_mv(ds, cmd, &L->mlp_down, ds->bda_mlp_act, ds->bda_q8_b, ds->bda_sub_out, B, 0U, 1.0f);
+        ds2_mv(ds, cmd, &L->mlp_down, ds->bda_mlp_act, ds->bda_q8_b, ds->bda_sub_out, B_eff, 0U, 1.0f);
         sc_vk_cmd_barrier_compute(cmd);
 
         if (li < SC_DS2_N_LAYERS - 1U) {
             ds2_prep(ds, cmd, 5U, ds->bda_sub_out, ds->bda_conv_k, L->mlp_conv_base, ds->bda_res,
-                     0, 0, ds->bda_h, ds->bda_hn, B, B, H, 0U, eps, 1.0f);
+                     0, 0, ds->bda_h, ds->bda_hn, B_eff, B_eff, H, 0U, eps, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
 
             /* 2D. QSP-Bridge Hop */
             const sc_ds2_vk_hop_t *hv = &ds->hops[li];
-            ds2_prep(ds, cmd, 7U, ds->bda_h, hv->read_norm, ds->bda_hq_n, 0, 0, 0, 0, 0,
-                     S, S, H, 0U, eps, 1.0f);
-            sc_vk_cmd_barrier_compute(cmd);
-            ds2_mv(ds, cmd, &hv->read_gate, ds->bda_hq_n, 0, ds->bda_qsp_rg, S, 0U, 1.0f);
-            ds2_mv(ds, cmd, &hv->read_down, ds->bda_hq_n, 0, ds->bda_qsp_rd, S, 0U, 1.0f);
-            sc_vk_cmd_barrier_compute(cmd);
-            ds2_prep(ds, cmd, 6U, ds->bda_qsp_rg, ds->bda_qsp_rd, ds->bda_qsp_rg, 0, 0, 0, 0, 0,
-                     S, S, 384U, 0U, eps, 1.0f);
-            sc_vk_cmd_barrier_compute(cmd);
-            ds2_mv(ds, cmd, &hv->read_up, ds->bda_qsp_rg, 0, ds->bda_qsp_ru, S, 0U, 1.0f);
-            sc_vk_cmd_barrier_compute(cmd);
-            VkBufferCopy hqc = { ds->bda_hq_n - ds->scratch_slab.bda, ds->bda_h_q - ds->scratch_slab.bda, (uint64_t)S * H * 4ULL };
-            sc_vk_cmd_barrier_compute_to_transfer(cmd);
-            vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, 1U, &hqc);
-            sc_vk_cmd_barrier_transfer_to_compute(cmd);
-            ds2_prep(ds, cmd, 10U, ds->bda_h_q, ds->bda_qsp_ru, 0, 0, 0, 0, 0, 0, S, S, H, 0U, eps, 1.0f);
-            sc_vk_cmd_barrier_compute(cmd);
+            if (S_eff > 0U) {
+                ds2_prep(ds, cmd, 7U, ds->bda_h, hv->read_norm, ds->bda_hq_n, 0, 0, 0, 0, 0,
+                         S_eff, S_eff, H, 0U, eps, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                ds2_mv(ds, cmd, &hv->read_gate, ds->bda_hq_n, 0, ds->bda_qsp_rg, S_eff, 0U, 1.0f);
+                ds2_mv(ds, cmd, &hv->read_down, ds->bda_hq_n, 0, ds->bda_qsp_rd, S_eff, 0U, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                ds2_prep(ds, cmd, 6U, ds->bda_qsp_rg, ds->bda_qsp_rd, ds->bda_qsp_rg, 0, 0, 0, 0, 0,
+                         S_eff, S_eff, 384U, 0U, eps, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                ds2_mv(ds, cmd, &hv->read_up, ds->bda_qsp_rg, 0, ds->bda_qsp_ru, S_eff, 0U, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                VkBufferCopy hqc = { ds->bda_hq_n - ds->scratch_slab.bda, ds->bda_h_q - ds->scratch_slab.bda, (uint64_t)S_eff * H * 4ULL };
+                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, 1U, &hqc);
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                ds2_prep(ds, cmd, 10U, ds->bda_h_q, ds->bda_qsp_ru, 0, 0, 0, 0, 0, 0, S_eff, S_eff, H, 0U, eps, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
 
-            /* lm_core [6, 8192] (mode 2: shared weights across S=6 rows -> 6x less DRAM!) & cluster router [6, 1024] */
-            ds2_pc_gd_t gd_core = {
-                .w_bda = tv->lm_w_bda, .x_bda = ds->bda_h_q, .x2_bda = 0ULL,
-                .ids_bda = ds->core_ids_bda, .mask_bda = 0ULL, .out_bda = ds->bda_logits_core,
-                .mode = 2U, .D = H, .K_cnt = K_core, .lm_vocab = tv->lm_vocab, .flags = S, .neg_fill = -1.0e9f
-            };
-            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_core, (K_core + 3U) / 4U, 1U, 1U);
-            ds2_mv(ds, cmd, &hv->router, ds->bda_h_q, 0, ds->bda_c_logits, S, 0U, 1.0f);
-            sc_vk_cmd_barrier_compute(cmd);
+                ds2_pc_gd_t gd_core = {
+                    .w_bda = tv->lm_w_bda, .x_bda = ds->bda_h_q, .x2_bda = 0ULL,
+                    .ids_bda = ds->core_ids_bda, .mask_bda = 0ULL, .out_bda = ds->bda_logits_core,
+                    .mode = 2U, .D = H, .K_cnt = K_core, .lm_vocab = tv->lm_vocab, .flags = S_eff, .neg_fill = -1.0e9f
+                };
+                sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_core, (K_core + 3U) / 4U, 1U, 1U);
+                ds2_mv(ds, cmd, &hv->router, ds->bda_h_q, 0, ds->bda_c_logits, S_eff, 0U, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                if (native_p1 && li == 3U) {
+                    VkDeviceAddress p1_cl = ds->bda_p1_vtrim_ids;
+                    uint64_t off_p1cl = p1_cl - ds->scratch_slab.bda;
+                    sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                    VkBufferCopy clc = { ds->bda_c_logits - ds->scratch_slab.bda, off_p1cl + 1024ULL * 4ULL, (uint64_t)S_eff * 1024ULL * 4ULL };
+                    vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, 1U, &clc);
+                    sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                }
 
-            ds2_pc_qsp_t qsp_t2 = {
-                ds->bda_c_logits, ds->cluster_ids_bda, ds->cluster_novel_bda,
-                ds->bda_dyn_ids, ds->bda_dyn_nov, 0, 0, 0,
-                2U, ds->hdr.qsp_num_clusters, ds->hdr.qsp_cluster_cap, 0U, hv->beta, H
-            };
-            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_t2, S, 1U, 1U);
-            sc_vk_cmd_barrier_compute(cmd);
+                ds2_pc_qsp_t qsp_t2 = {
+                    ds->bda_c_logits, ds->cluster_ids_bda, ds->cluster_novel_bda,
+                    ds->bda_dyn_ids, ds->bda_dyn_nov, 0, 0, 0,
+                    2U, ds->hdr.qsp_num_clusters, ds->hdr.qsp_cluster_cap, 0U, hv->beta, H
+                };
+                sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_t2, S_eff, 1U, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
 
-            ds2_pc_gd_t gd_dyn = {
-                .w_bda = tv->lm_w_bda, .x_bda = ds->bda_h_q, .x2_bda = 0ULL,
-                .ids_bda = ds->bda_dyn_ids, .mask_bda = ds->bda_dyn_nov, .out_bda = ds->bda_logits_dyn,
-                .mode = 0U, .D = H, .K_cnt = K_dyn, .lm_vocab = tv->lm_vocab, .flags = 0U, .neg_fill = -1.0e9f
-            };
-            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_dyn, (K_dyn + 3U) / 4U, S, 1U);
-            sc_vk_cmd_barrier_compute(cmd);
+                ds2_pc_gd_t gd_dyn = {
+                    .w_bda = tv->lm_w_bda, .x_bda = ds->bda_h_q, .x2_bda = 0ULL,
+                    .ids_bda = ds->bda_dyn_ids, .mask_bda = ds->bda_dyn_nov, .out_bda = ds->bda_logits_dyn,
+                    .mode = 0U, .D = H, .K_cnt = K_dyn, .lm_vocab = tv->lm_vocab, .flags = 0U, .neg_fill = -1.0e9f
+                };
+                sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_dyn, (K_dyn + 3U) / 4U, S_eff, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
+            }
+            if (native_p1 && li == 3U) {
+                /* Safe: gd_dyn finished reading bda_h_q; compute exact trained-subspace L3 router logits for row 0 (h[0]) */
+                VkDeviceAddress p1_cl = ds->bda_p1_vtrim_ids;
+                ds2_prep(ds, cmd, 7U, ds->bda_h, hv->read_norm, ds->bda_hq_n, 0, 0, 0, 0, 0, 1U, 1U, H, 0U, eps, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                ds2_mv(ds, cmd, &hv->read_gate, ds->bda_hq_n, 0, ds->bda_qsp_rg, 1U, 0U, 1.0f);
+                ds2_mv(ds, cmd, &hv->read_down, ds->bda_hq_n, 0, ds->bda_qsp_rd, 1U, 0U, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                ds2_prep(ds, cmd, 6U, ds->bda_qsp_rg, ds->bda_qsp_rd, ds->bda_qsp_rg, 0, 0, 0, 0, 0, 1U, 1U, 384U, 0U, eps, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                ds2_mv(ds, cmd, &hv->read_up, ds->bda_qsp_rg, 0, ds->bda_qsp_ru, 1U, 0U, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                VkBufferCopy hq0 = { ds->bda_hq_n - ds->scratch_slab.bda, ds->bda_h_q - ds->scratch_slab.bda, (uint64_t)H * 4ULL };
+                vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, 1U, &hq0);
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                ds2_prep(ds, cmd, 10U, ds->bda_h_q, ds->bda_qsp_ru, 0, 0, 0, 0, 0, 0, 1U, 1U, H, 0U, eps, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+                ds2_mv(ds, cmd, &hv->router, ds->bda_h_q, 0, p1_cl, 1U, 0U, 1.0f);
+                sc_vk_cmd_barrier_compute(cmd);
+            }
 
-            ds2_pc_qsp_t qsp_sm = {
-                ds->bda_logits_core, ds->bda_logits_dyn, ds->bda_p_core, ds->bda_p_dyn,
-                0, 0, 0, 0, 0U, K_core, K_dyn, 0U, hv->beta, H
-            };
-            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_sm, S, 1U, 1U);
-            sc_vk_cmd_barrier_compute(cmd);
+            if (S_eff > 0U) {
+                ds2_pc_qsp_t qsp_sm = {
+                    ds->bda_logits_core, ds->bda_logits_dyn, ds->bda_p_core, ds->bda_p_dyn,
+                    0, 0, 0, 0, 0U, K_core, K_dyn, 0U, hv->beta, H
+                };
+                sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_sm, S_eff, 1U, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
 
-            ds2_pc_qsp_t qsp_ec = {
-                ds->bda_p_core, ds->emb_core_slab.bda, ds->bda_e_in7, 0, 0, 0, 0, 0,
-                3U, K_core, K_dyn, 0U, hv->beta, H
-            };
-            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_ec, S, H / 128U, 1U);
+                ds2_pc_qsp_t qsp_ec = {
+                    ds->bda_p_core, ds->emb_core_slab.bda, ds->bda_e_in7, 0, 0, 0, 0, 0,
+                    3U, K_core, K_dyn, S_eff, hv->beta, H
+                };
+                sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_ec, 1U, H / 32U, 1U);
+            }
             VkBufferCopy ea_cp = { ds->bda_ea - ds->scratch_slab.bda, ds->off_e_in7, H * 4ULL };
             sc_vk_cmd_barrier_compute_to_transfer(cmd);
             vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, 1U, &ea_cp);
 
-            /* Read back p_dyn + dyn_ids to accumulate rare dynamic tokens (p > 1e-5) */
-            VkBufferCopy dy_rb[2] = {
-                { ds->off_p_dyn,   0ULL, (uint64_t)S * K_dyn * 4ULL },
-                { ds->off_dyn_ids, (uint64_t)S * K_dyn * 4ULL, (uint64_t)S * K_dyn * 4ULL }
-            };
-            vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 2U, dy_rb);
-            double _qs0 = do_prof ? ds2_now_ms() : 0.0;
-            DS2_SUBMIT_AND_BEGIN();
-            if (do_prof) pt_qsp_sync += ds2_now_ms() - _qs0;
+            if (S_eff == 0U) {
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            } else if (fast_qsp) {
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                ds2_pc_qsp_t qsp_dl = {
+                    ds->bda_p_dyn, ds->bda_dyn_ids, ds->bda_emb_lru_id, ds->bda_emb_lru_q8,
+                    ds->bda_e_in7, ds->bda_qsp_miss, 0, 0,
+                    4U, K_core, K_dyn, 0U, hv->beta, H
+                };
+                sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_dl, S_eff, H / 128U, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
+            } else {
+                /* Read back p_dyn + dyn_ids to accumulate rare dynamic tokens (p > 1e-3) */
+                VkBufferCopy dy_rb[2] = {
+                    { ds->off_p_dyn,   0ULL, (uint64_t)S_eff * K_dyn * 4ULL },
+                    { ds->off_dyn_ids, (uint64_t)S_eff * K_dyn * 4ULL, (uint64_t)S_eff * K_dyn * 4ULL }
+                };
+                vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 2U, dy_rb);
+                double _qs0 = do_prof ? ds2_now_ms() : 0.0;
+                DS2_SUBMIT_AND_BEGIN();
+                if (do_prof) pt_qsp_sync += ds2_now_ms() - _qs0;
 
-            const float *pd_h = (const float *)ds->io_ptr;
-            const int32_t *id_h = (const int32_t *)(ds->io_ptr + S * K_dyn * 4U);
-            int32_t u_ids[256];
-            uint32_t n_u = 0U;
-            float *e_add = (float *)(ds->io_ptr + 65536U);
-            memset(e_add, 0, (size_t)S * H * sizeof(float));
-            for (uint32_t r = 0; r < S; ++r) {
-                for (uint32_t c = 0; c < K_dyn; ++c) {
-                    if (pd_h[r * K_dyn + c] > 1.0e-3f && n_u < 256U) {
-                        int32_t tid = id_h[r * K_dyn + c];
-                        bool seen = false;
-                        for (uint32_t q = 0; q < n_u; ++q) if (u_ids[q] == tid) { seen = true; break; }
-                        if (!seen) u_ids[n_u++] = tid;
+                const float *pd_h = (const float *)ds->io_ptr;
+                const int32_t *id_h = (const int32_t *)(ds->io_ptr + S_eff * K_dyn * 4U);
+                int32_t u_ids[256];
+                uint32_t n_u = 0U;
+                float *e_add = (float *)(ds->io_ptr + 65536U);
+                memset(e_add, 0, (size_t)S_eff * H * sizeof(float));
+                for (uint32_t r = 0; r < S_eff; ++r) {
+                    for (uint32_t c = 0; c < K_dyn; ++c) {
+                        if (pd_h[r * K_dyn + c] > 1.0e-3f && n_u < 256U) {
+                            int32_t tid = id_h[r * K_dyn + c];
+                            bool seen = false;
+                            for (uint32_t q = 0; q < n_u; ++q) if (u_ids[q] == tid) { seen = true; break; }
+                            if (!seen) u_ids[n_u++] = tid;
+                        }
                     }
                 }
-            }
-            if (n_u > 0U) {
-                float *embs = (float *)(ds->io_ptr + 131072U);
-                double _teq = do_prof ? ds2_now_ms() : 0.0;
-                bool fe_ok = ds2_fetch_emb_cached(ds, tv, u_ids, n_u, embs);
-                if (do_prof) pt_emb += ds2_now_ms() - _teq;
-                if (fe_ok) {
-                    for (uint32_t r = 0; r < S; ++r) {
-                        for (uint32_t c = 0; c < K_dyn; ++c) {
-                            float p = pd_h[r * K_dyn + c];
-                            if (p > 1.0e-3f) {
-                                int32_t tid = id_h[r * K_dyn + c];
-                                for (uint32_t q = 0; q < n_u; ++q) {
-                                    if (u_ids[q] == tid) {
-                                        float *dst = e_add + r * H;
-                                        const float *src = embs + q * H;
-                                        for (uint32_t d = 0; d < H; ++d) dst[d] += p * src[d];
-                                        break;
+                if (n_u > 0U) {
+                    float *embs = (float *)(ds->io_ptr + 131072U);
+                    double _teq = do_prof ? ds2_now_ms() : 0.0;
+                    bool fe_ok = ds2_fetch_emb_cached(ds, tv, u_ids, n_u, embs);
+                    if (do_prof) pt_emb += ds2_now_ms() - _teq;
+                    if (fe_ok) {
+                        for (uint32_t r = 0; r < S_eff; ++r) {
+                            for (uint32_t c = 0; c < K_dyn; ++c) {
+                                float p = pd_h[r * K_dyn + c];
+                                if (p > 1.0e-3f) {
+                                    int32_t tid = id_h[r * K_dyn + c];
+                                    for (uint32_t q = 0; q < n_u; ++q) {
+                                        if (u_ids[q] == tid) {
+                                            float *dst = e_add + r * H;
+                                            const float *src = embs + q * H;
+                                            for (uint32_t d = 0; d < H; ++d) dst[d] += p * src[d];
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
+                        VkBufferCopy ec_up = { 65536ULL, ds->bda_h_q - ds->scratch_slab.bda, (uint64_t)S_eff * H * 4ULL };
+                        vkCmdCopyBuffer(cmd, ds->io_slab.buffer, ds->scratch_slab.buffer, 1U, &ec_up);
+                        sc_vk_cmd_barrier_transfer_to_compute(cmd);
+                        ds2_prep(ds, cmd, 10U, ds->bda_e_in7 + (uint64_t)H * 4ULL, ds->bda_h_q, 0, 0, 0, 0, 0, 0,
+                                 S_eff, S_eff, H, 0U, eps, 1.0f);
+                        sc_vk_cmd_barrier_compute(cmd);
                     }
-                    VkBufferCopy ec_up = { 65536ULL, ds->bda_h_q - ds->scratch_slab.bda, (uint64_t)S * H * 4ULL };
-                    vkCmdCopyBuffer(cmd, ds->io_slab.buffer, ds->scratch_slab.buffer, 1U, &ec_up);
-                    sc_vk_cmd_barrier_transfer_to_compute(cmd);
-                    ds2_prep(ds, cmd, 10U, ds->bda_e_in7 + (uint64_t)H * 4ULL, ds->bda_h_q, 0, 0, 0, 0, 0, 0,
-                             S, S, H, 0U, eps, 1.0f);
-                    sc_vk_cmd_barrier_compute(cmd);
                 }
             }
 
             /* Norm en7/hn7 -> projections -> spine7_fused -> rms_writeback -> q_steer */
-            ds2_prep(ds, cmd, 7U, ds->bda_e_in7, hv->emb_norm, ds->bda_en7, 0, 0, 0, 0, 0, B, B, H, 0U, eps, 1.0f);
-            ds2_prep(ds, cmd, 7U, ds->bda_h, hv->state_norm, ds->bda_hn7, 0, 0, 0, 0, 0, B, B, H, 0U, eps, 1.0f);
+            ds2_prep(ds, cmd, 7U, ds->bda_e_in7, hv->emb_norm, ds->bda_en7, 0, 0, 0, 0, 0, B_eff, B_eff, H, 0U, eps, 1.0f);
+            ds2_prep(ds, cmd, 7U, ds->bda_h, hv->state_norm, ds->bda_hn7, 0, 0, 0, 0, 0, B_eff, B_eff, H, 0U, eps, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
-            /* Pack hn_all[7, 1536] and en_all[7, 2560] via row-offset scratch or matvec?
-             * ds2_mv writes contiguous [7, 512], so use 5 separate slices in bda_mlp_g (43K floats free!)
-             * then pack into hn_all / en_all via simple copy!
-             */
+            /* Pack hn_all[7, 1536] and en_all[7, 2560] via planar slices in bda_mlp_g (stride B*512) */
             VkDeviceAddress tmp5 = ds->bda_mlp_g;
-            ds2_mv(ds, cmd, &ds->pfx_q,     ds->bda_hn7, 0, tmp5 + 0ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &ds->gate_q,    ds->bda_hn7, 0, tmp5 + 1ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &hv->ctx_mod,   ds->bda_hn7, 0, tmp5 + 2ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &ds->pfx_k,     ds->bda_en7, 0, tmp5 + 3ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &ds->pfx_v,     ds->bda_en7, 0, tmp5 + 4ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &ds->adj_v,     ds->bda_en7, 0, tmp5 + 5ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &ds->gate_e,    ds->bda_en7, 0, tmp5 + 6ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            ds2_mv(ds, cmd, &hv->steer_e,   ds->bda_en7, 0, tmp5 + 7ULL * B * 512ULL * 4ULL, B, 0U, 1.0f);
-            sc_vk_cmd_barrier_compute_to_transfer(cmd);
-            VkBufferCopy pck[56];
-            uint32_t np = 0U;
-            uint64_t t5_off = tmp5 - ds->scratch_slab.bda;
-            for (uint32_t s = 0; s < B; ++s) {
-                for (uint32_t k = 0; k < 3U; ++k) {
-                    pck[np++] = (VkBufferCopy){ t5_off + ((uint64_t)k * B + s) * 512ULL * 4ULL,
-                                                (ds->bda_hn_all - ds->scratch_slab.bda) + ((uint64_t)s * 1536ULL + k * 512ULL) * 4ULL,
-                                                512ULL * 4ULL };
-                }
-                for (uint32_t k = 0; k < 5U; ++k) {
-                    pck[np++] = (VkBufferCopy){ t5_off + ((uint64_t)(k + 3U) * B + s) * 512ULL * 4ULL,
-                                                (ds->bda_en_all - ds->scratch_slab.bda) + ((uint64_t)s * 2560ULL + k * 512ULL) * 4ULL,
-                                                512ULL * 4ULL };
-                }
-            }
-            vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, np, pck);
-            sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            ds2_mv(ds, cmd, &ds->pfx_q,     ds->bda_hn7, 0, tmp5 + 0ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->gate_q,    ds->bda_hn7, 0, tmp5 + 1ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &hv->ctx_mod,   ds->bda_hn7, 0, tmp5 + 2ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->pfx_k,     ds->bda_en7, 0, tmp5 + 3ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->pfx_v,     ds->bda_en7, 0, tmp5 + 4ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->adj_v,     ds->bda_en7, 0, tmp5 + 5ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->gate_e,    ds->bda_en7, 0, tmp5 + 6ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            ds2_mv(ds, cmd, &hv->steer_e,   ds->bda_en7, 0, tmp5 + 7ULL * B * 512ULL * 4ULL, B_eff, 0U, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
 
             VkDeviceAddress gb_i = ds->gate_biases + (uint64_t)li * 512ULL * 4ULL;
             VkDeviceAddress rb_i = ds->rec_gate_biases + (uint64_t)(li > 0U ? li - 1U : 0U) * 512ULL * 4ULL;
             ds2_pc_qsp_t qsp_sp = {
-                ds->bda_hn_all, ds->bda_en_all, ds->bda_u_spine, ds->bda_qsp_alibi,
+                tmp5, tmp5 + 3ULL * B * 512ULL * 4ULL, ds->bda_u_spine, ds->bda_qsp_alibi,
                 gb_i, rb_i, ds->bda_u_mod, ds->bda_steer_in,
-                1U, 0U, 0U, has_uprev ? 1U : 0U, 0.0f, H
+                1U, 0U, 0U, (has_uprev ? 1U : 0U) | 2U, 0.0f, H
             };
             sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &qsp_sp, 1U, 1U, 1U);
             sc_vk_cmd_barrier_compute(cmd);
             has_uprev = true;
 
-            ds2_mv(ds, cmd, &hv->write_proj, ds->bda_u_mod, 0, ds->bda_wproj_out, B, 0U, 1.0f);
+            ds2_mv(ds, cmd, &hv->write_proj, ds->bda_u_mod, 0, ds->bda_wproj_out, B_eff, 0U, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
-            ds2_mv(ds, cmd, &hv->steer_out,  ds->bda_steer_in, 0, ds->bda_q_steer, B, 0U, 1.0f);
+            ds2_mv(ds, cmd, &hv->steer_out,  ds->bda_steer_in, 0, ds->bda_q_steer, B_eff, 0U, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
             has_steer = true;
 
@@ -1346,7 +1568,7 @@ int sc_ds2_vk_draft_block(
             ds2_prep(ds, cmd, 9U, ds->bda_h, ds->bda_wproj_out,
                      ds->bda_all_ctx_d + (uint64_t)(li + 1U) * H * 4ULL,
                      ds->layers[li + 1U].in_norm, ds->bda_h, ds->bda_hn, 0, 0,
-                     B, B, H, vp, eps, w_scale);
+                     B_eff, B_eff, H, vp, eps, w_scale);
             sc_vk_cmd_barrier_compute(cmd);
 
             if (li == 0U && dbg && dbg->h_after_l0) {
@@ -1358,7 +1580,7 @@ int sc_ds2_vk_draft_block(
             }
         } else {
             ds2_prep(ds, cmd, 5U, ds->bda_sub_out, ds->bda_conv_k, L->mlp_conv_base, ds->bda_res,
-                     0, ds->final_norm, ds->bda_h, ds->bda_hn, B, B, H, 4U, eps, 1.0f);
+                     0, ds->final_norm, ds->bda_h, ds->bda_hn, B_eff, B_eff, H, 4U, eps, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
         }
     }
@@ -1371,74 +1593,274 @@ int sc_ds2_vk_draft_block(
         memcpy(dbg->h_after_l4, ds->io_ptr, (size_t)B * H * 4U);
     }
 
+    const uint32_t eff_k_cand = (native_p1 && ds->k_cand > 512U) ? 512U : ds->k_cand;
     /* 3. Pass-1 LM-head shortlist */
     if (do_prof) pt_b = ds2_now_ms();
-    const bool use_vt = (tv->vtrim_w_bda != 0ULL && tv->vtrim_n >= 256U && tv->vtrim_ids != NULL);
-    const uint32_t V_p1 = use_vt ? tv->vtrim_n : tv->lm_vocab;
-    sc_ds2_mat_t lm_mat = {
-        use_vt ? tv->vtrim_w_bda : tv->lm_w_bda,
-        use_vt ? tv->vtrim_w_type : tv->lm_w_type,
-        V_p1, H
-    };
-    ds2_quant_q8(ds, cmd, ds->bda_hn, ds->bda_q8_a, H, max_k);
-    sc_vk_cmd_barrier_compute(cmd);
-    {
-        uint32_t flags = use_vt ? tv->vtrim_w_flags : tv->lm_w_flags;
-        if (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q5_K) {
-            uint64_t xq_step = (uint64_t)(H >> 5U) * 36ULL;
-            for (uint32_t m0 = 0U; m0 < max_k; m0 += 4U) {
-                uint32_t sm = max_k - m0;
-                if (sm > 4U) sm = 4U;
-                ds2_pc_mv_t pc = {
-                    lm_mat.bda,
-                    ds->bda_q8_a + (uint64_t)m0 * xq_step,
-                    ds->bda_p1_logits + (uint64_t)m0 * V_p1 * 4ULL,
-                    V_p1, H, sm, 0U, 1.0f, 0U
-                };
-                sc_vk_cmd_dispatch(cmd, &ds->p_mv_q5_k, &pc, (V_p1 + 3U) / 4U, 1U, 1U);
-            }
-        } else {
-            bool is_q4_soa = (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q4_K && (flags & 1U));
-            bool is_q8_soa = (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q8_0 && (flags & 2U));
-            uint32_t pad = is_q4_soa ? (V_p1 * 8U) : (is_q8_soa ? (V_p1 * 16U) : 0U);
-            ds2_pc_mv_t pc = { lm_mat.bda, ds->bda_q8_a, ds->bda_p1_logits, V_p1, H, max_k, 0U, 1.0f, pad };
-            const sc_vk_pipeline_t *pipe = (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q4_K)
-                ? (is_q4_soa ? &ds->p_gemm_q4_k_soa : &ds->p_gemm_q4_k)
-                : &ds->p_gemm_q8_0;
-            sc_vk_cmd_dispatch(cmd, pipe, &pc, (V_p1 + 3U) / 4U, 1U, 1U);
-        }
-    }
-    sc_vk_cmd_barrier_compute(cmd);
-    if (use_vt && (ds->vtrim_ids_uploaded != tv->vtrim_ids || ds->vtrim_n_uploaded != V_p1)) {
+    if (native_p1) {
+        /* Native DSpine2 Pass-1: core_ids (8192) + saved L3 h_q router top-4 clusters (1024) = 9216 rows (10.6 MiB vs 56.6 MiB vtrim) */
         if (do_prof) pt_p1 = ds2_now_ms();
-        memcpy(ds->io_ptr, tv->vtrim_ids, (size_t)V_p1 * sizeof(uint32_t));
-        VkBufferCopy vcp = { 0ULL, ds->bda_p1_vtrim_ids - ds->scratch_slab.bda, (uint64_t)V_p1 * 4ULL };
-        vkCmdCopyBuffer(cmd, ds->io_slab.buffer, ds->scratch_slab.buffer, 1U, &vcp);
-        DS2_SUBMIT_AND_BEGIN();
-        ds->vtrim_ids_uploaded = tv->vtrim_ids;
-        ds->vtrim_n_uploaded   = V_p1;
-    } else if (do_prof) {
-        pt_p1 = ds2_now_ms();
-    }
-    uint32_t n_tiles = 256U;
-    uint32_t T_tile = (ds->k_cand <= 512U) ? 4U : 8U;
-    ds2_pc_topk_t tk0 = {
-        ds->bda_p1_logits, ds->bda_s1_vals, ds->bda_s1_ids,
-        use_vt ? ds->bda_p1_vtrim_ids : 0ULL, ds->bda_cand_ids,
-        0U, V_p1, n_tiles, T_tile, ds->k_cand
-    };
-    sc_vk_cmd_dispatch(cmd, &ds->p_ds2_topk, &tk0, n_tiles, max_k, 1U);
-    sc_vk_cmd_barrier_compute(cmd);
-    tk0.mode = 1U;
-    sc_vk_cmd_dispatch(cmd, &ds->p_ds2_topk, &tk0, max_k, 1U, 1U);
-    sc_vk_cmd_barrier_compute(cmd);
+        uint32_t p1_kc = eff_k_cand;
+        const uint32_t K_dyn_p1 = 1024U;
+        VkDeviceAddress p1_cl   = ds->bda_p1_vtrim_ids;
+        VkDeviceAddress p1_dids = p1_cl   + 7ULL * 1024ULL * 4ULL;
+        VkDeviceAddress p1_dnov = p1_dids + 7ULL * (uint64_t)K_dyn_p1 * 4ULL;
+        VkDeviceAddress p1_dlog = p1_dnov + 7ULL * (uint64_t)K_dyn_p1 * 4ULL;
+        VkDeviceAddress p1_cd   = p1_dlog + 7ULL * (uint64_t)K_dyn_p1 * 4ULL;
+        ds2_pc_gd_t gd_p1c = {
+            .w_bda = tv->lm_w_bda, .x_bda = ds->bda_hn, .x2_bda = 0ULL,
+            .ids_bda = ds->core_ids_bda, .mask_bda = 0ULL, .out_bda = ds->bda_p1_logits,
+            .mode = 2U, .D = H, .K_cnt = K_core, .lm_vocab = tv->lm_vocab, .flags = max_k, .neg_fill = -1.0e9f
+        };
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_p1c, (K_core + 3U) / 4U, 1U, 1U);
+        ds2_pc_qsp_t p1_t2 = {
+            p1_cl, ds->cluster_ids_bda, ds->cluster_novel_bda,
+            p1_dids, p1_dnov, 0, 0, 0,
+            2U, ds->hdr.qsp_num_clusters, ds->hdr.qsp_cluster_cap, 4U, 1.0f, H
+        };
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_qsp, &p1_t2, max_k, 1U, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        ds2_pc_gd_t gd_p1d = {
+            .w_bda = tv->lm_w_bda, .x_bda = ds->bda_hn, .x2_bda = 0ULL,
+            .ids_bda = p1_dids, .mask_bda = p1_dnov, .out_bda = p1_dlog,
+            .mode = 0U, .D = H, .K_cnt = K_dyn_p1, .lm_vocab = tv->lm_vocab, .flags = 0U, .neg_fill = -1.0e9f
+        };
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_p1d, (K_dyn_p1 + 3U) / 4U, max_k, 1U);
+        sc_vk_cmd_barrier_compute_to_transfer(cmd);
 
-    /* 4. CausalTailCorrector walk (early-exit once cum_p < conf_thresh) */
+        VkBufferCopy pck_cd[14];
+        uint32_t npc = 0U;
+        uint64_t off_p1l = ds->bda_p1_logits - ds->scratch_slab.bda;
+        uint64_t off_dlo = p1_dlog - ds->scratch_slab.bda;
+        uint64_t off_cd  = p1_cd   - ds->scratch_slab.bda;
+        uint64_t stride_b = (uint64_t)(K_core + K_dyn_p1) * 4ULL;
+        for (uint32_t r = 0; r < max_k; ++r) {
+            pck_cd[npc++] = (VkBufferCopy){ off_p1l + (uint64_t)r * K_core * 4ULL, off_cd + (uint64_t)r * stride_b, (uint64_t)K_core * 4ULL };
+            pck_cd[npc++] = (VkBufferCopy){ off_dlo + (uint64_t)r * K_dyn_p1 * 4ULL, off_cd + (uint64_t)r * stride_b + (uint64_t)K_core * 4ULL, (uint64_t)K_dyn_p1 * 4ULL };
+        }
+        vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->scratch_slab.buffer, npc, pck_cd);
+        sc_vk_cmd_barrier_transfer_to_compute(cmd);
+
+        ds2_pc_topk_t tk2 = {
+            p1_cd, ds->bda_s1_vals, ds->bda_s1_ids,
+            ds->core_ids_bda, p1_dids,
+            2U, K_core, 64U, 8U, p1_kc
+        };
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_topk, &tk2, 72U, max_k, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        tk2.mode = 1U;
+        tk2.n_tiles = 72U;
+        tk2.vtrim_ids = 0ULL;
+        tk2.out_ids = ds->bda_cand_ids;
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_topk, &tk2, max_k, 1U, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+    } else {
+        const bool use_vt = (tv->vtrim_w_bda != 0ULL && tv->vtrim_n >= 256U && tv->vtrim_ids != NULL);
+        const uint32_t V_p1 = use_vt ? tv->vtrim_n : tv->lm_vocab;
+        sc_ds2_mat_t lm_mat = {
+            use_vt ? tv->vtrim_w_bda : tv->lm_w_bda,
+            use_vt ? tv->vtrim_w_type : tv->lm_w_type,
+            V_p1, H
+        };
+        ds2_quant_q8(ds, cmd, ds->bda_hn, ds->bda_q8_a, H, max_k);
+        sc_vk_cmd_barrier_compute(cmd);
+        {
+            uint32_t flags = use_vt ? tv->vtrim_w_flags : tv->lm_w_flags;
+            if (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q5_K) {
+                uint64_t xq_step = (uint64_t)(H >> 5U) * 36ULL;
+                for (uint32_t m0 = 0U; m0 < max_k; m0 += 4U) {
+                    uint32_t sm = max_k - m0;
+                    if (sm > 4U) sm = 4U;
+                    ds2_pc_mv_t pc = {
+                        lm_mat.bda,
+                        ds->bda_q8_a + (uint64_t)m0 * xq_step,
+                        ds->bda_p1_logits + (uint64_t)m0 * V_p1 * 4ULL,
+                        V_p1, H, sm, 0U, 1.0f, 0U
+                    };
+                    sc_vk_cmd_dispatch(cmd, &ds->p_mv_q5_k, &pc, (V_p1 + 3U) / 4U, 1U, 1U);
+                }
+            } else {
+                bool is_q4_soa = (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q4_K && (flags & 1U));
+                bool is_q8_soa = (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q8_0 && (flags & 2U));
+                uint32_t pad = is_q4_soa ? (V_p1 * 8U) : (is_q8_soa ? (V_p1 * 16U) : 0U);
+                ds2_pc_mv_t pc = { lm_mat.bda, ds->bda_q8_a, ds->bda_p1_logits, V_p1, H, max_k, 0U, 1.0f, pad };
+                const sc_vk_pipeline_t *pipe = (lm_mat.ggml_type == (uint32_t)SC_TYPE_Q4_K)
+                    ? (is_q4_soa ? &ds->p_gemm_q4_k_soa : &ds->p_gemm_q4_k)
+                    : &ds->p_gemm_q8_0;
+                sc_vk_cmd_dispatch(cmd, pipe, &pc, (V_p1 + 3U) / 4U, 1U, 1U);
+            }
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+        if (use_vt && (ds->vtrim_ids_uploaded != tv->vtrim_ids || ds->vtrim_n_uploaded != V_p1)) {
+            if (do_prof) pt_p1 = ds2_now_ms();
+            memcpy(ds->io_ptr, tv->vtrim_ids, (size_t)V_p1 * sizeof(uint32_t));
+            VkBufferCopy vcp = { 0ULL, ds->bda_p1_vtrim_ids - ds->scratch_slab.bda, (uint64_t)V_p1 * 4ULL };
+            vkCmdCopyBuffer(cmd, ds->io_slab.buffer, ds->scratch_slab.buffer, 1U, &vcp);
+            DS2_SUBMIT_AND_BEGIN();
+            ds->vtrim_ids_uploaded = tv->vtrim_ids;
+            ds->vtrim_n_uploaded   = V_p1;
+        } else if (do_prof) {
+            pt_p1 = ds2_now_ms();
+        }
+        uint32_t n_tiles = 256U;
+        uint32_t T_tile = (ds->k_cand <= 512U) ? 4U : 8U;
+        ds2_pc_topk_t tk0 = {
+            ds->bda_p1_logits, ds->bda_s1_vals, ds->bda_s1_ids,
+            use_vt ? ds->bda_p1_vtrim_ids : 0ULL, ds->bda_cand_ids,
+            0U, V_p1, n_tiles, T_tile, ds->k_cand
+        };
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_topk, &tk0, n_tiles, max_k, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        tk0.mode = 1U;
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_topk, &tk0, max_k, 1U, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+    }
+
+    /* 4. CausalTailCorrector walk */
     if (do_prof) pt_tk = ds2_now_ms();
+    uint32_t s_start = 0U;
     int32_t cur_tok = anc_tok;
     float cum_p = 1.0f;
     uint32_t produced = 0U;
-    for (uint32_t s = 0; s < max_k; ++s) {
+
+    if (fast_tail) {
+        for (uint32_t s = 0; s < max_k; ++s) {
+            ds2_pc_tail_t tp5 = {
+                ds->bda_cur_tok, ds->bda_emb_core_ht_id, ds->bda_emb_core_ht_row,
+                ds->emb_core_slab.bda, ds->bda_emb_lru_id, ds->bda_emb_lru_q8,
+                ds->bda_cur_emb, ds->bda_out_toks, 5U, s, H, 0U, eps, 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp5, 1U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_pc_gd_t gd_row = {
+                tv->lm_w_bda, 0, 0, ds->bda_cur_tok, 0, ds->bda_tail_lm_row,
+                1U, H, 1U, tv->lm_vocab, 0U, 0.0f
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_row, 1U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_pc_tail_t tp0 = {
+                ds->bda_cur_emb, ds->bda_tail_lm_row,
+                ds->bda_e_in7 + (uint64_t)s * H * 4ULL,
+                ds->bda_u_spine + (uint64_t)s * 512ULL * 4ULL,
+                ds->bda_tail_norm_pk, ds->bda_tail_cat, ds->bda_tail_innov, 0,
+                0U, s, H, 512U, eps, 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp0, 1U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_mv(ds, cmd, &ds->innov_down, ds->bda_tail_innov, 0, ds->bda_tail_in_lat, 1U, 0U, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+            ds2_prep(ds, cmd, 6U, ds->bda_tail_in_lat, ds->bda_tail_in_lat, ds->bda_tail_in_lat, 0, 0, 0, 0, 0,
+                     1U, 1U, 384U, 1U, eps, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+            ds2_mv(ds, cmd, &ds->innov_up, ds->bda_tail_in_lat, 0, ds->bda_tail_in_d, 1U, 0U, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_pc_tail_t tp1 = {
+                ds->bda_hn + (uint64_t)s * H * 4ULL, ds->bda_tail_in_d, ds->tail_hn,
+                ds->bda_tail_m, ds->bda_tail_cat, 0, 0, 0, 1U, s, H, 0U, eps, 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp1, 1U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_quant_q8(ds, cmd, ds->bda_tail_cat, ds->bda_q8_a, 6144U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+            ds2_mv(ds, cmd, &ds->tail_gate, ds->bda_tail_cat, ds->bda_q8_a, ds->bda_tail_g, 1U, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->tail_up,   ds->bda_tail_cat, ds->bda_q8_a, ds->bda_tail_u, 1U, 0U, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+            ds2_prep(ds, cmd, 6U, ds->bda_tail_g, ds->bda_tail_u, ds->bda_tail_sw, 0, 0, 0, 0, 0,
+                     1U, 1U, ds->hdr.tail_inter_size, 0U, eps, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+            ds2_mv(ds, cmd, &ds->tail_down, ds->bda_tail_sw, 0, ds->bda_tail_swd, 1U, 0U, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_pc_tail_t tp2 = {
+                ds->bda_tail_m, ds->bda_tail_swd, ds->tail_pfx_norm, ds->bda_tail_m, ds->bda_tail_mn,
+                0, 0, 0, 2U, s, H, 0U, eps, 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp2, 1U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_quant_q8(ds, cmd, ds->bda_tail_mn, ds->bda_q8_a, H, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+            ds2_mv(ds, cmd, &ds->tail_q, ds->bda_tail_mn, ds->bda_q8_a, ds->bda_tail_qkv, 1U, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->tail_k, ds->bda_tail_mn, ds->bda_q8_a, ds->bda_tail_qkv + H * 4ULL, 1U, 0U, 1.0f);
+            ds2_mv(ds, cmd, &ds->tail_v, ds->bda_tail_mn, ds->bda_q8_a, ds->bda_tail_qkv + 2ULL * H * 4ULL, 1U, 0U, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_pc_tail_t tp3 = {
+                ds->bda_tail_qkv, ds->bda_tail_qkv + H * 4ULL, ds->bda_tail_qkv + 2ULL * H * 4ULL,
+                ds->bda_tail_k, ds->bda_tail_v, ds->bda_tail_alibi, ds->bda_tail_ao, 0,
+                3U, s, H, 0U, eps, 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp3, ds->hdr.tail_num_heads, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_mv(ds, cmd, &ds->tail_o, ds->bda_tail_ao, 0, ds->bda_tail_pfxd, 1U, 0U, 1.0f);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_pc_gd_t gd_res = {
+                tv->lm_w_bda, ds->bda_tail_m, ds->bda_tail_pfxd,
+                ds->bda_cand_ids + (uint64_t)s * eff_k_cand * 4ULL, 0ULL, ds->bda_cand_sc,
+                0U, H, eff_k_cand, tv->lm_vocab, 0U, -1.0e30f
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_res, (eff_k_cand + 3U) / 4U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+
+            ds2_pc_tail_t tp4 = {
+                ds->bda_cand_sc, ds->bda_cand_ids + (uint64_t)s * eff_k_cand * 4ULL,
+                ds->bda_out_toks, ds->bda_cur_tok, 0, 0, 0, 0,
+                4U, s, H, eff_k_cand, conf_thresh, 1U
+            };
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp4, 1U, 1U, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+        }
+        sc_vk_cmd_barrier_compute_to_transfer(cmd);
+        VkBufferCopy fin_rb[2] = {
+            { ds->off_out_toks, 0ULL, 72ULL },
+            { ds->off_qsp_miss, 128ULL, 128ULL }
+        };
+        vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 2U, fin_rb);
+        DS2_SUBMIT_AND_BEGIN();
+
+        int32_t ot_h[18];
+        memcpy(ot_h, ds->io_ptr, sizeof(ot_h));
+        produced = (uint32_t)((ot_h[17] >= 0 && ot_h[17] <= (int32_t)max_k) ? ot_h[17] : 0);
+        for (uint32_t j = 0; j < produced; ++j) {
+            out_toks[j] = ot_h[j];
+            if (out_confs) {
+                float pj = 0.0f;
+                memcpy(&pj, &ot_h[7U + j], 4U);
+                out_confs[j] = pj;
+            }
+        }
+        memcpy(&cum_p, &ot_h[14], 4U);
+        if (fast_qsp) {
+            uint32_t ms_h[32];
+            memcpy(ms_h, ds->io_ptr + 128U, sizeof(ms_h));
+            uint32_t nm = ms_h[0] < 31U ? ms_h[0] : 31U;
+            if (nm > 0U) {
+                int32_t u_ids[32]; uint32_t nu = 0U;
+                for (uint32_t i = 0; i < nm; ++i) {
+                    int32_t tk = (int32_t)ms_h[1U + i];
+                    bool seen = false;
+                    for (uint32_t q = 0; q < nu; ++q) if (u_ids[q] == tk) { seen = true; break; }
+                    if (!seen) u_ids[nu++] = tk;
+                }
+                float *tmp_e = (float *)(ds->io_ptr + 65536U);
+                (void)ds2_fetch_emb_cached(ds, tv, u_ids, nu, tmp_e);
+            }
+        }
+        if (ot_h[15] == 2 && produced < max_k) {
+            s_start = produced;
+            cur_tok = ot_h[16];
+        } else {
+            s_start = max_k;
+        }
+    }
+
+    for (uint32_t s = s_start; s < max_k; ++s) {
         double _tet = do_prof ? ds2_now_ms() : 0.0;
         if (!ds2_fetch_emb_cached(ds, tv, &cur_tok, 1U, (float *)ds->io_ptr)) {
             sc_vk_cmd_free_one(ds->vk, false, cmd);
@@ -1525,38 +1947,74 @@ int sc_ds2_vk_draft_block(
 
         ds2_pc_gd_t gd_res = {
             tv->lm_w_bda, ds->bda_tail_m, ds->bda_tail_pfxd,
-            ds->bda_cand_ids + (uint64_t)s * ds->k_cand * 4ULL, 0ULL, ds->bda_cand_sc,
-            0U, H, ds->k_cand, tv->lm_vocab, 0U, -1.0e30f
+            ds->bda_cand_ids + (uint64_t)s * eff_k_cand * 4ULL, 0ULL, ds->bda_cand_sc,
+            0U, H, eff_k_cand, tv->lm_vocab, 0U, -1.0e30f
         };
-        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_res, (ds->k_cand + 3U) / 4U, 1U, 1U);
+        sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_res, (eff_k_cand + 3U) / 4U, 1U, 1U);
         sc_vk_cmd_barrier_compute(cmd);
 
         ds2_pc_tail_t tp4 = {
-            ds->bda_cand_sc, ds->bda_cand_ids + (uint64_t)s * ds->k_cand * 4ULL,
-            ds->bda_out_toks, ds->bda_cur_tok, 0, 0, 0, 0,
-            4U, s, H, ds->k_cand, eps, 0U
+            ds->bda_cand_sc, ds->bda_cand_ids + (uint64_t)s * eff_k_cand * 4ULL,
+            ds->bda_out_toks, ds->bda_cur_tok, stoch ? ds->bda_tail_top32 : 0ULL, 0, 0, 0,
+            4U, s, H, eff_k_cand, eps, stoch ? 2U : 0U
         };
         sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp4, 1U, 1U, 1U);
         sc_vk_cmd_barrier_compute_to_transfer(cmd);
 
-        VkBufferCopy ot_rb[2] = {
+        VkBufferCopy ot_rb[4] = {
             { ds->off_out_toks + (uint64_t)s * 4ULL, 0ULL, 4ULL },
-            { ds->off_out_toks + (uint64_t)(7U + s) * 4ULL, 4ULL, 4ULL }
+            { ds->off_out_toks + (uint64_t)(7U + s) * 4ULL, 4ULL, 4ULL },
+            { ds->off_tail_top32, 256ULL, 256ULL },
+            { ds->off_qsp_miss, 512ULL, 128ULL }
         };
-        vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 2U, ot_rb);
+        vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, stoch ? 3U : 2U, ot_rb);
+        if (s == s_start && fast_qsp && !fast_tail) {
+            VkBufferCopy mrb = { ds->off_qsp_miss, 512ULL, 128ULL };
+            vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 1U, &mrb);
+        }
         if (s == 0U && dbg && dbg->cand_sc_s0) {
-            VkBufferCopy cs_rb = { ds->off_cand_sc, 64ULL, (uint64_t)ds->k_cand * 4ULL };
+            VkBufferCopy cs_rb = { ds->off_cand_sc, 64ULL, (uint64_t)eff_k_cand * 4ULL };
             vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 1U, &cs_rb);
         }
         DS2_SUBMIT_AND_BEGIN();
-        memcpy(&cur_tok, ds->io_ptr, 4U);
+        if (s == s_start && fast_qsp && !fast_tail) {
+            uint32_t ms_h[32];
+            memcpy(ms_h, ds->io_ptr + 512U, sizeof(ms_h));
+            uint32_t nm = ms_h[0] < 31U ? ms_h[0] : 31U;
+            if (nm > 0U) {
+                int32_t u_ids[32]; uint32_t nu = 0U;
+                for (uint32_t i = 0; i < nm; ++i) {
+                    int32_t tk = (int32_t)ms_h[1U + i];
+                    bool seen = false;
+                    for (uint32_t q = 0; q < nu; ++q) if (u_ids[q] == tk) { seen = true; break; }
+                    if (!seen) u_ids[nu++] = tk;
+                }
+                float *tmp_e = (float *)(ds->io_ptr + 65536U);
+                (void)ds2_fetch_emb_cached(ds, tv, u_ids, nu, tmp_e);
+            }
+        }
         float p1 = 0.0f;
-        memcpy(&p1, ds->io_ptr + 4U, 4U);
+        if (stoch) {
+            int32_t t32_ids[32]; float t32_sc[32];
+            memcpy(t32_ids, ds->io_ptr + 256U, 128U);
+            memcpy(t32_sc, ds->io_ptr + 384U, 128U);
+            uint32_t qn_s = 0U;
+            ds2_sample_top32(t32_ids, t32_sc, 32U, s, out_toks, sample_opts,
+                             &cur_tok, &p1,
+                             out_q_ids ? (out_q_ids + (size_t)s * 32U) : NULL,
+                             out_q_probs ? (out_q_probs + (size_t)s * 32U) : NULL,
+                             out_q_n ? &qn_s : NULL);
+            if (out_q_n) out_q_n[s] = qn_s;
+        } else {
+            memcpy(&cur_tok, ds->io_ptr, 4U);
+            memcpy(&p1, ds->io_ptr + 4U, 4U);
+            if (out_q_n) out_q_n[s] = 0U;
+        }
         out_toks[s] = cur_tok;
         if (out_confs) out_confs[s] = p1;
         produced = s + 1U;
         if (s == 0U && dbg && dbg->cand_sc_s0) {
-            memcpy(dbg->cand_sc_s0, ds->io_ptr + 64U, (size_t)ds->k_cand * sizeof(float));
+            memcpy(dbg->cand_sc_s0, ds->io_ptr + 64U, (size_t)eff_k_cand * sizeof(float));
         }
         cum_p *= (p1 > 0.0f) ? p1 : 0.05f;
         if (conf_thresh > 0.0f && produced >= 1U && cum_p < conf_thresh) break;
@@ -1566,10 +2024,28 @@ int sc_ds2_vk_draft_block(
     sc_vk_cmd_free_one(ds->vk, false, cmd);
     if (do_prof) {
         pt_tl = ds2_now_ms();
-        fprintf(stderr, "[ds2_prof] total=%.2fms | 5L+qsp=%.2f (qsp_sync=%.2f) | p1_vt=%.2f | topk+tail=%.2f | emb_io=%.2f\n",
-                pt_tl - pt0, pt_b - pt_a, pt_qsp_sync, pt_p1 - pt_b, pt_tl - pt_p1, pt_emb);
-        (void)pt_tk;
+        fprintf(stderr, "[ds2_prof] total=%.2fms | 5L=%.2f | p1=%.2f | tail=%.2f | emb_io=%.2f\n",
+                pt_tl - pt0, pt_b - pt0, pt_tk - pt_b, pt_tl - pt_tk, pt_emb);
+        (void)pt_qsp_sync; (void)pt_p1; (void)pt_a;
     }
     return 0;
 #undef DS2_SUBMIT_AND_BEGIN
+}
+
+int sc_ds2_vk_draft_block(
+    sc_ds2_vk_t                *ds,
+    const sc_ds2_target_view_t *tv,
+    int32_t                     anc_tok,
+    uint32_t                    max_k,
+    float                       conf_thresh,
+    int32_t                    *out_toks,
+    float                      *out_confs,
+    uint32_t                   *out_k,
+    sc_ds2_debug_dump_t        *dbg,
+    char                       *err_buf,
+    size_t                      err_cap
+) {
+    return sc_ds2_vk_draft_block_ex(ds, tv, anc_tok, max_k, conf_thresh, NULL,
+                                    out_toks, out_confs, NULL, NULL, NULL, out_k,
+                                    dbg, err_buf, err_cap);
 }
