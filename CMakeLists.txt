@@ -263,6 +263,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_core.c"
             src/dflash2_vk.c
             src/dspine2_loader.c
             src/dspine2_vk.c
+            src/sam_lookup.c
             src/mtp_spec.c
             src/http_server.c
             src/vk_engine.c
@@ -305,6 +306,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/mtp_spec.c"
         src/gguf_index.c
         src/quant_cpu.c
         src/cpu_ref.c
+        src/sam_lookup.c
         src/mtp_spec.c
         tests/test_mtp_verify.c
     )
@@ -549,4 +551,14 @@ if(DEFINED SCORIA_VK_LIB
     if(TARGET scoria_shaders)
         add_dependencies(test_dspine2_gpu scoria_shaders)
     endif()
+endif()
+
+# Track 6: SamLookup burst speculative editing unit test
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sam_lookup.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sam_lookup.c")
+    add_executable(test_sam_lookup
+        src/sam_lookup.c
+        tests/test_sam_lookup.c
+    )
+    target_include_directories(test_sam_lookup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 endif()

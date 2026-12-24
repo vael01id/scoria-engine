@@ -1048,6 +1048,24 @@ static int p81_check_engine_topk(sc_engine_t *eng, const char *label, const int3
     return 0;
 }
 
+typedef struct {
+    uint32_t off;
+    uint32_t n;
+    float   *dst;
+} t6_ev_ctx_t;
+
+static void t6_logits_cb(uint32_t pos0, uint32_t count, const float *logits, void *user) {
+    t6_ev_ctx_t *ev = (t6_ev_ctx_t *)user;
+    for (uint32_t i = 0U; i < count; ++i) {
+        uint32_t p = pos0 + i;
+        if (p >= ev->off && p < ev->off + ev->n) {
+            memcpy(ev->dst + (size_t)(p - ev->off) * SYNTH_VOCAB,
+                   logits + (size_t)i * SYNTH_VOCAB,
+                   (size_t)SYNTH_VOCAB * sizeof(float));
+        }
+    }
+}
+
 static int run_self_test(bool validate) {
     char tmp_dir[MAX_PATH], s1_path[MAX_PATH], s2_path[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp_dir);
@@ -1696,6 +1714,117 @@ static int run_self_test(bool validate) {
 
         sc_engine_destroy(ep);
         free(seq); free(ref_lg); free(got_lg); free(got_f); free(got512); free(got2k); free(ref2k);
+    }
+
+    /* Track 6: Lossless Burst Speculative Editing (K=64 fast DeltaNet+PLE replay + K=128 chunked LM + fallback) */
+    {
+        sc_engine_config_t bcfg = sc_engine_default_config();
+        bcfg.shard1_path       = s1_path;
+        bcfg.shard2_path       = s2_path;
+        bcfg.max_ctx           = 512U;
+        bcfg.kv_f16            = false;
+        bcfg.enable_validation = validate;
+        bcfg.max_cache_mib     = 64.0;
+        bcfg.max_ckpt_slots    = 8;
+        sc_engine_t *eb = NULL;
+        CHECK(sc_engine_create(&eb, &bcfg, err, sizeof(err)) == 0, "Track6 engine create failed: %s", err);
+
+        const uint32_t pref_len = 24U;
+        int32_t pref_toks[24];
+        for (uint32_t i = 0U; i < pref_len; ++i) pref_toks[i] = (int32_t)((i * 19U + 7U) % SYNTH_VOCAB);
+
+        /* Build exact prefill-path greedy sequence (validate=false for speed, then verify all cases under validate) */
+        const uint32_t total_gt = 130U;
+        int32_t gt_toks[130];
+        float *lg_tmp  = (float *)malloc((size_t)SYNTH_VOCAB * sizeof(float));
+        float *lg_ref  = (float *)malloc((size_t)SYNTH_VOCAB * sizeof(float));
+        float *h_tmp   = (float *)malloc((size_t)SC_HC_WIDTH * sizeof(float));
+        float *h_ref   = (float *)malloc((size_t)SC_HC_WIDTH * sizeof(float));
+        float *pf_all  = (float *)malloc((size_t)total_gt * (size_t)SYNTH_VOCAB * sizeof(float));
+        CHECK(lg_tmp && lg_ref && h_tmp && h_ref && pf_all, "Track6 OOM");
+
+        sc_engine_config_t gcfg = bcfg;
+        gcfg.enable_validation = false;
+        sc_engine_t *eg = NULL;
+        CHECK(sc_engine_create(&eg, &gcfg, err, sizeof(err)) == 0, "Track6 gen engine failed: %s", err);
+        sc_engine_reset_state(eg);
+        CHECK(sc_engine_prefill(eg, pref_toks, pref_len, lg_tmp, NULL) == 0, "Track6 gt prefill");
+        gt_toks[0] = argmax_f32(lg_tmp, SYNTH_VOCAB);
+        int32_t seq_all[24 + 130];
+        memcpy(seq_all, pref_toks, pref_len * sizeof(int32_t));
+        for (uint32_t i = 0U; i + 1U < total_gt; ++i) {
+            seq_all[pref_len + i] = gt_toks[i];
+            t6_ev_ctx_t ev = { pref_len + i, 1U, pf_all };
+            CHECK(sc_engine_eval_logits(eg, seq_all, pref_len + i + 1U, t6_logits_cb, &ev) == 0,
+                  "Track6 gen eval %u", i);
+            gt_toks[i + 1U] = argmax_f32(pf_all, SYNTH_VOCAB);
+        }
+        /* Confirm final single-pass eval_logits agrees across all 129 rows */
+        for (uint32_t i = 0U; i < total_gt; ++i) seq_all[pref_len + i] = gt_toks[i];
+        t6_ev_ctx_t ev_full = { pref_len, 129U, pf_all };
+        for (int pass = 0; pass < 16; ++pass) {
+            CHECK(sc_engine_eval_logits(eg, seq_all, pref_len + 129U, t6_logits_cb, &ev_full) == 0,
+                  "Track6 align eval");
+            bool ch = false;
+            for (uint32_t j = 0U; j < 129U; ++j) {
+                int32_t pg = argmax_f32(pf_all + (size_t)j * SYNTH_VOCAB, SYNTH_VOCAB);
+                if (pg != gt_toks[j + 1U]) {
+                    gt_toks[j + 1U] = pg;
+                    seq_all[pref_len + j + 1U] = pg;
+                    ch = true;
+                    break;
+                }
+            }
+            if (!ch) break;
+        }
+        sc_engine_destroy(eg);
+        free(pf_all);
+
+        const uint32_t test_k[]   = { 64U, 64U, 64U, 64U, 64U, 64U, 128U };
+        const int32_t  test_rej[] = { 0,   1,   15,  33,  63,  64,  100  };
+        float max_ld = 0.0f, max_hd = 0.0f;
+        for (size_t ci = 0U; ci < sizeof(test_k) / sizeof(test_k[0]); ++ci) {
+            const uint32_t K = test_k[ci];
+            const int32_t rej = test_rej[ci];
+            int32_t batch[129];
+            for (uint32_t j = 0U; j <= K; ++j) batch[j] = gt_toks[j];
+            if (rej < (int32_t)K) batch[rej + 1] = (batch[rej + 1] + 1) % SYNTH_VOCAB;
+
+            sc_engine_reset_state(eb);
+            CHECK(sc_engine_prefill(eb, pref_toks, pref_len, NULL, NULL) == 0, "Track6 case %zu prefill", ci);
+            uint32_t acc = 0U;
+            int32_t  nxt = -1;
+            CHECK(sc_engine_burst_verify(eb, batch, K + 1U, NULL, NULL, NULL, NULL, h_tmp, &acc, &nxt) == 0,
+                  "Track6 burst_verify case %zu (K=%u rej=%d)", ci, K, rej);
+            CHECK(acc == (uint32_t)rej, "Track6 case %zu acc=%u != rej=%d", ci, acc, rej);
+            CHECK(nxt == gt_toks[acc + 1U], "Track6 case %zu nxt=%d != gt=%d", ci, nxt, gt_toks[acc + 1U]);
+            CHECK(sc_engine_pos(eb) == pref_len + acc + 1U, "Track6 case %zu pos mismatch", ci);
+
+            /* Advance 1 more token post-burst to verify exact DeltaNet+Conv+PLE+QSA state */
+            CHECK(sc_engine_forward(eb, &nxt, 1U, lg_tmp, h_tmp) == 0, "Track6 post-burst fwd %zu", ci);
+
+            sc_engine_reset_state(eb);
+            CHECK(sc_engine_prefill(eb, pref_toks, pref_len, NULL, NULL) == 0, "Track6 ref prefill %zu", ci);
+            CHECK(sc_engine_prefill(eb, gt_toks, acc + 1U, NULL, NULL) == 0, "Track6 ref cont %zu", ci);
+            CHECK(sc_engine_forward(eb, &nxt, 1U, lg_ref, h_ref) == 0, "Track6 ref fwd %zu", ci);
+
+            float ld = max_abs_err(lg_ref, lg_tmp, SYNTH_VOCAB);
+            float hd = max_abs_err(h_ref, h_tmp, SC_HC_WIDTH);
+            if (ld > max_ld) max_ld = ld;
+            if (hd > max_hd) max_hd = hd;
+            CHECK(ld < 1e-4f && hd < 1e-4f && argmax_f32(lg_ref, SYNTH_VOCAB) == argmax_f32(lg_tmp, SYNTH_VOCAB),
+                  "Track6 case %zu (K=%u rej=%d) state mismatch: ld=%.3e hd=%.3e", ci, K, rej, ld, hd);
+        }
+
+        sc_engine_telemetry_t tb;
+        sc_engine_get_telemetry(eb, &tb);
+        CHECK(tb.vk_validation_errors == 0U && tb.vk_validation_warnings == 0U,
+              "Track6 vk_val=%u/%u", tb.vk_validation_errors, tb.vk_validation_warnings);
+        printf("PASS [Track6]: burst_verify K=64 (rej=0,1,15,33,63,full) + K=128 (rej=100) exact DeltaNet+PLE replay (max_ld=%.2e, max_hd=%.2e, val=0/0)\n",
+               max_ld, max_hd);
+
+        free(lg_tmp); free(lg_ref); free(h_tmp); free(h_ref);
+        sc_engine_destroy(eb);
     }
 
     printf("=== ALL test_vk_vs_cpu --self-test PASSED ===\n");

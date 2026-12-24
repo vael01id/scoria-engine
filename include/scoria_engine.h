@@ -404,6 +404,24 @@ int sc_engine_mtp_step_topk(
     sc_gpu_topk_row_t             *out_row
 );
 
+/* Track 6 lossless Burst Speculative Editing prefill verifier (17..129 tokens).
+ * When pick_fn == NULL: exact greedy (no penalty).
+ * When pick_fn != NULL: invokes pick_fn per row (returns 1=accept draft, 0=reject with *out_tok).
+ * Handles exact DeltaNet conv+SSM & PLE replay, KV truncate, and DF2/DS2/MTP sync internally.
+ */
+int sc_engine_burst_verify(
+    sc_engine_t                   *eng,
+    const int32_t                 *tokens,
+    uint32_t                       n_tokens,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    int (*pick_fn)(void *pick_ctx, uint32_t idx, const sc_gpu_topk_row_t *row, int32_t draft_tok, int32_t *out_tok),
+    void                          *pick_ctx,
+    float                         *out_last_h,
+    uint32_t                      *out_accepted,
+    int32_t                       *out_next_tok
+);
+
 /* State snapshot & rollback (DeltaNet 60 MiB + Conv1D 3.2 MiB + PLE hist + KV/indexer pos) */
 sc_engine_state_snap_t *sc_engine_state_snap_create(const sc_engine_t *eng);
 int                     sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap);

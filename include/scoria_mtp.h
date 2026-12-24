@@ -15,7 +15,8 @@ typedef enum {
     SC_DRAFT_PLD        = 2,
     SC_DRAFT_TR         = 3,
     SC_DRAFT_SELF_CACHE = 4,
-    SC_DRAFT_DFLASH2    = 5
+    SC_DRAFT_DFLASH2    = 5,
+    SC_DRAFT_BURST      = 6
 } sc_draft_source_t;
 
 #define SC_GPU_TOPK_MAX         32U
@@ -177,6 +178,11 @@ typedef struct sc_spec_backend {
     int (*commit_tree_path)(void *ctx, const int32_t *tokens, const int32_t *parents,
                             const uint32_t *depths, uint32_t n_nodes, uint32_t pre_pos,
                             const uint32_t *path_nodes, uint32_t n_path);
+    /* Track 6 lossless Burst Speculative Editing prefill verifier (17..129 tokens) */
+    int (*burst_verify)(void *ctx, const int32_t *tokens, uint32_t n_tokens,
+                        const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+                        int (*pick_fn)(void *pick_ctx, uint32_t idx, const sc_gpu_topk_row_t *row, int32_t draft_tok, int32_t *out_tok),
+                        void *pick_ctx, float *out_last_h, uint32_t *out_accepted, int32_t *out_next_tok);
 } sc_spec_backend_t;
 
 typedef struct {
@@ -197,6 +203,8 @@ typedef struct {
     float    dflash2_conf_thresh;  /* DF-3/4 cumulative CandidateSelector confidence cutoff (<=0 = OFF) */
     bool     dflash2_tree;         /* DDTree branching draft verify (default OFF) */
     uint32_t dflash2_fb_max_k;     /* DF-4 adaptive blk.40 fallback max depth (0 -> 1, 1..SC_MTP_MAX_K) */
+    bool     burst_edit;           /* Track 6 opt-in lossless SamLookup burst editing (default OFF) */
+    uint32_t burst_max_k;          /* Track 6 max burst draft tokens 32..128 (default 64 when enabled) */
 } sc_spec_config_t;
 
 typedef struct {
@@ -226,6 +234,9 @@ typedef struct {
     uint64_t df2_accepted;
     uint64_t df2_gov_trunc;
     uint64_t df2_fallback_steps;
+    uint64_t burst_steps;
+    uint64_t burst_drafted;
+    uint64_t burst_accepted;
     uint64_t replay_count;
     uint32_t current_k;
     float    ema_accept_rate;
@@ -261,6 +272,19 @@ int sc_spec_reset(
     size_t         n_prompt,
     uint32_t       start_pos,
     const float   *last_h_nextn
+);
+
+/* Track 6: attempt SamLookup burst speculative editing step.
+ * Returns 0 if burst did not trigger (caller falls back to sc_spec_step),
+ *         n_emitted (1..out_cap) on success, or < 0 on error.
+ */
+int sc_spec_burst_step(
+    sc_spec_ctx_t                 *ctx,
+    int32_t                        cur_tok,
+    const sc_spec_sample_params_t *sp,
+    int32_t                       *out_tokens,
+    uint32_t                       out_cap,
+    sc_spec_step_info_t           *out_info
 );
 
 void sc_spec_reset_stats(sc_spec_ctx_t *ctx);

@@ -28,6 +28,7 @@
 #include "scoria_engine.h"
 #include "scoria_http.h"
 #include "scoria_mtp.h"
+#include "scoria_sam.h"
 #include "scoria_quant.h"
 #include <math.h>
 #include "scoria_tok.h"
@@ -251,6 +252,16 @@ static int vk_commit_tree_path(
     memcpy(tr.parents, parents, (size_t)n_nodes * sizeof(int32_t));
     memcpy(tr.depths, depths, (size_t)n_nodes * sizeof(uint32_t));
     return sc_engine_commit_tree_path((sc_engine_t *)ctx, &tr, pre_pos, path_nodes, n_path);
+}
+
+static int vk_burst_verify(
+    void *ctx, const int32_t *tokens, uint32_t n_tokens,
+    const sc_spec_sample_params_t *sp, const uint32_t *pen_bits,
+    int (*pick_fn)(void *pick_ctx, uint32_t idx, const sc_gpu_topk_row_t *row, int32_t draft_tok, int32_t *out_tok),
+    void *pick_ctx, float *out_last_h, uint32_t *out_accepted, int32_t *out_next_tok
+) {
+    return sc_engine_burst_verify((sc_engine_t *)ctx, tokens, n_tokens, sp, pen_bits,
+                                  pick_fn, pick_ctx, out_last_h, out_accepted, out_next_tok);
 }
 
 static int vk_fb_topk(
@@ -556,10 +567,11 @@ static int run_generation(
     emitted++;
     if (is_stop_tok(app, cur_tok) || emitted >= max_tokens) goto gen_done;
 
-    int32_t step_out[SC_SPEC_MAX_K + 1U];
+    int32_t step_out[SC_BURST_MAX_K + 1U];
     sc_spec_step_info_t sinfo;
     while (emitted < max_tokens && !g_stop_flag) {
-        int n_em = sc_spec_step(app->spec, cur_tok, sp, step_out, &sinfo);
+        int n_em = sc_spec_burst_step(app->spec, cur_tok, sp, step_out, SC_BURST_MAX_K + 1U, &sinfo);
+        if (n_em == 0) n_em = sc_spec_step(app->spec, cur_tok, sp, step_out, &sinfo);
         if (n_em <= 0) { fprintf(stderr, "[scoria] sc_spec_step failed: rc=%d\n", n_em); rc = -5; break; }
         bool stop = false;
         for (int i = 0; i < n_em && emitted < max_tokens; ++i) {
@@ -2669,6 +2681,8 @@ static void print_usage(void) {
         "  --prompt-lookup          Phase 6 0-cost N-gram prompt lookup drafting\n"
         "  --suffix-tree            P4-4 opt-in SuffixDecoding multi-branch CPU suffix tree\n"
         "  --pld-max-k <k>          Max PLD draft depth 1..11 (default 3)\n"
+        "  --burst-edit <0|1>       Track 6 lossless SamLookup burst editing (default 0)\n"
+        "  --burst-max-k <32..128>  Max burst draft tokens when --burst-edit 1 (default 64)\n"
         "  --asd-regret <f>         P4-4 opt-in ASD regret threshold (0.0 = 100%% lossless)\n"
         "  --evict-penalty <f>      P7-1 EVICT cost-aware draft truncation penalty (0.0 = OFF)\n"
         "  --self-draft-k <n>       P7-2 cache-only self-assisted greedy draft depth (0 = OFF)\n"
@@ -2752,6 +2766,12 @@ static void print_spec_stats(const sc_spec_ctx_t *spec, const sc_spec_config_t *
         fprintf(fp, " | DF2 accept=%.1f%% (%llu/%llu)",
                 ss.df2_accept_rate * 100.0,
                 (unsigned long long)ss.df2_accepted, (unsigned long long)ss.df2_drafted);
+    }
+    if (ss.burst_steps > 0ULL || scfg->burst_edit) {
+        double br = ss.burst_drafted ? (100.0 * (double)ss.burst_accepted / (double)ss.burst_drafted) : 0.0;
+        fprintf(fp, " | BURST steps=%llu accept=%.1f%% (%llu/%llu)",
+                (unsigned long long)ss.burst_steps, br,
+                (unsigned long long)ss.burst_accepted, (unsigned long long)ss.burst_drafted);
     }
     fprintf(fp, " | replays=%llu", (unsigned long long)ss.replay_count);
     if (ss.evict_truncated > 0ULL) {
@@ -3412,6 +3432,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--pld-max-k") == 0 && i + 1 < argc) {
             scfg.pld_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
             if (scfg.pld_max_k > SC_SPEC_MAX_K) scfg.pld_max_k = SC_SPEC_MAX_K;
+        } else if (strcmp(argv[i], "--burst-edit") == 0 && i + 1 < argc) {
+            scfg.burst_edit = (strtoul(argv[++i], NULL, 10) != 0UL);
+        } else if (strcmp(argv[i], "--burst-max-k") == 0 && i + 1 < argc) {
+            scfg.burst_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (scfg.burst_max_k < SC_BURST_MIN_K) scfg.burst_max_k = SC_BURST_MIN_K;
+            if (scfg.burst_max_k > SC_BURST_MAX_K) scfg.burst_max_k = SC_BURST_MAX_K;
         } else if (strcmp(argv[i], "--asd-regret") == 0 && i + 1 < argc) {
             scfg.asd_regret_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--evict-penalty") == 0 && i + 1 < argc) {
@@ -3580,6 +3606,7 @@ int main(int argc, char **argv) {
     if (df2_k > 0U && scfg.dflash2_fb_max_k > max_ck) max_ck = scfg.dflash2_fb_max_k;
     if (scfg.dflash2_tree && df2_k > 0U && max_ck < df2_k + 1U) max_ck = df2_k + 1U;
     if (scfg.self_draft_k > max_ck) max_ck = scfg.self_draft_k;
+    if (scfg.burst_edit && max_ck < 4U) max_ck = 4U;
     if (max_ck > 0U && max_ck < 3U) max_ck = 3U; /* P6-5 Token Recycling extends k_drafted up to 3 (M <= 4) */
     ecfg.max_ckpt_slots = (int32_t)max_ck;
 
@@ -3663,7 +3690,8 @@ int main(int argc, char **argv) {
         .dflash2_draft_tree_sp       = sc_engine_has_dflash2(app.eng) ? vk_df2_draft_tree_sp : NULL,
         .forward_tree_greedy_top3    = sc_engine_has_dflash2(app.eng) ? vk_forward_tree_greedy_top3 : NULL,
         .forward_tree_topk           = sc_engine_has_dflash2(app.eng) ? vk_forward_tree_topk : NULL,
-        .commit_tree_path            = sc_engine_has_dflash2(app.eng) ? vk_commit_tree_path : NULL
+        .commit_tree_path            = sc_engine_has_dflash2(app.eng) ? vk_commit_tree_path : NULL,
+        .burst_verify                = vk_burst_verify
     };
     if (sc_spec_create(&app.spec, &sb, &scfg) != 0) {
         fprintf(stderr, "[scoria] sc_spec_create failed\n");
@@ -3932,11 +3960,12 @@ int main(int argc, char **argv) {
                     emitted++;
                 }
             }
-            int32_t step_out[SC_SPEC_MAX_K + 1U];
+            int32_t step_out[SC_BURST_MAX_K + 1U];
             sc_spec_step_info_t sinfo;
             while (!hit_stop && emitted < turn_max && !g_stop_flag) {
                 think_ui_poll_key(&tui);
-                int n_em = sc_spec_step(app.spec, cur_tok, &sp, step_out, &sinfo);
+                int n_em = sc_spec_burst_step(app.spec, cur_tok, &sp, step_out, SC_BURST_MAX_K + 1U, &sinfo);
+                if (n_em == 0) n_em = sc_spec_step(app.spec, cur_tok, &sp, step_out, &sinfo);
                 if (n_em <= 0) { fprintf(stderr, "\n[scoria] decode error: %d\n", n_em); break; }
                 for (int j = 0; j < n_em && emitted < turn_max; ++j) {
                     int32_t tid = step_out[j];

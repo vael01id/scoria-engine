@@ -1,4 +1,5 @@
 #include "scoria_mtp.h"
+#include "scoria_sam.h"
 
 #include <float.h>
 #include <math.h>
@@ -160,6 +161,8 @@ struct sc_spec_ctx {
     sc_pld_corpus_entry_t *pld_corpus; /* optional 65536-entry persistent cross-session table */
     sc_suffix_tree_t      *suffix_tree; /* optional SuffixDecoding CPU suffix tree */
     sc_sam_t              *sam;         /* P9-1: O(1) amortized SAM-Decoding automaton (1.34 MiB) */
+    sc_burst_sam_t        *sam_burst;   /* Track 6: lazy <=64K Burst Speculative Editing SAM (<4 MiB) */
+    bool                   sam_burst_skip_next;
     sc_tok_recycle_t      *tok_recycle; /* P6-5: L3 <2 MB Top-3 adjacency table */
 
     /* Trunk hidden state buffers (size h_dim each, NULL if h_dim == 0) */
@@ -202,6 +205,9 @@ struct sc_spec_ctx {
     uint64_t self_accepted;
     uint64_t df2_drafted;
     uint64_t df2_accepted;
+    uint64_t burst_steps;
+    uint64_t burst_drafted;
+    uint64_t burst_accepted;
     uint64_t replay_count;
 };
 
@@ -446,7 +452,7 @@ static bool sam_push_raw(sc_sam_t *sam, int32_t tok, uint32_t idx) {
     return true;
 }
 
-static void sc_sam_push(sc_sam_t *sam, const int32_t *hist, size_t idx) {
+static void pld_sam_push(sc_sam_t *sam, const int32_t *hist, size_t idx) {
     if (!sam || !hist) return;
     if (sam->n_states + 2U >= SC_SAM_MAX_STATES ||
         sam->n_edges + 32U >= SC_SAM_MAX_EDGES ||
@@ -757,7 +763,11 @@ static int hist_push(sc_spec_ctx_t *ctx, int32_t tok) {
     if (hist_reserve(ctx, ctx->hist_len + 1U) != 0) return -1;
     size_t idx = ctx->hist_len++;
     ctx->hist[idx] = tok;
-    if (ctx->sam) sc_sam_push(ctx->sam, ctx->hist, idx);
+    if (ctx->sam) pld_sam_push(ctx->sam, ctx->hist, idx);
+    if (ctx->sam_burst) {
+        if (ctx->sam_burst_skip_next) ctx->sam_burst_skip_next = false;
+        else sc_sam_push(ctx->sam_burst, tok);
+    }
     if (ctx->cfg.enable_prompt_lookup) {
         pld_index_at(ctx, idx);
     } else if (ctx->suffix_tree) {
@@ -1517,6 +1527,16 @@ int sc_spec_create(
         }
         sam_reset(ctx->sam);
     }
+    if (ctx->cfg.burst_edit) {
+        if (ctx->cfg.burst_max_k == 0U) ctx->cfg.burst_max_k = SC_BURST_DEFAULT_K;
+        if (ctx->cfg.burst_max_k < SC_BURST_MIN_K) ctx->cfg.burst_max_k = SC_BURST_MIN_K;
+        if (ctx->cfg.burst_max_k > SC_BURST_MAX_K) ctx->cfg.burst_max_k = SC_BURST_MAX_K;
+        ctx->sam_burst = sc_sam_create();
+        if (!ctx->sam_burst) {
+            sc_spec_free(ctx);
+            return -2;
+        }
+    }
     if (ctx->cfg.max_draft_k > 0U || ctx->cfg.enable_prompt_lookup || ctx->cfg.self_draft_k > 0U) {
         ctx->tok_recycle = (sc_tok_recycle_t *)calloc(1U, sizeof(sc_tok_recycle_t));
         if (!ctx->tok_recycle) {
@@ -1535,6 +1555,7 @@ void sc_spec_free(sc_spec_ctx_t *ctx) {
     free(ctx->pld_corpus);
     st_free(ctx->suffix_tree);
     free(ctx->sam);
+    sc_sam_free(ctx->sam_burst);
     free(ctx->tok_recycle);
     free(ctx->last_h);
     free(ctx->h_all);
@@ -1568,6 +1589,9 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->self_accepted   = 0ULL;
     ctx->df2_drafted     = 0ULL;
     ctx->df2_accepted    = 0ULL;
+    ctx->burst_steps     = 0ULL;
+    ctx->burst_drafted   = 0ULL;
+    ctx->burst_accepted  = 0ULL;
     ctx->replay_count    = 0ULL;
     ctx->ema_accept      = 0.6f;
     ctx->mtp_fb_acc_ema  = 0.60f;
@@ -1599,13 +1623,18 @@ int sc_spec_reset(
     }
     if (ctx->suffix_tree) st_reset(ctx->suffix_tree);
     if (ctx->sam) sam_reset(ctx->sam);
+    if (ctx->sam_burst) sc_sam_reset(ctx->sam_burst);
+    ctx->sam_burst_skip_next = false;
     if (ctx->tok_recycle) memset(ctx->tok_recycle, 0, sizeof(*ctx->tok_recycle));
     if (prompt_tokens && n_prompt > 0U) {
         if (hist_reserve(ctx, n_prompt) != 0) return -2;
         memcpy(ctx->hist, prompt_tokens, n_prompt * sizeof(int32_t));
         ctx->hist_len = n_prompt;
         if (ctx->sam) {
-            for (size_t i = 0U; i < n_prompt; ++i) sc_sam_push(ctx->sam, ctx->hist, i);
+            for (size_t i = 0U; i < n_prompt; ++i) pld_sam_push(ctx->sam, ctx->hist, i);
+        }
+        if (ctx->sam_burst) {
+            sc_sam_push_batch(ctx->sam_burst, prompt_tokens, n_prompt);
         }
         if (ctx->cfg.enable_prompt_lookup) {
             for (size_t i = 0U; i < n_prompt; ++i) {
@@ -1652,6 +1681,9 @@ void sc_spec_get_stats(const sc_spec_ctx_t *ctx, sc_spec_stats_t *out_stats) {
     out_stats->self_accepted   = ctx->self_accepted;
     out_stats->df2_drafted     = ctx->df2_drafted;
     out_stats->df2_accepted    = ctx->df2_accepted;
+    out_stats->burst_steps     = ctx->burst_steps;
+    out_stats->burst_drafted   = ctx->burst_drafted;
+    out_stats->burst_accepted  = ctx->burst_accepted;
     out_stats->replay_count    = ctx->replay_count;
     out_stats->current_k       = ctx->cur_k;
     out_stats->ema_accept_rate = ctx->ema_accept;
@@ -2848,6 +2880,159 @@ verify_done:
         out_info->k_accepted   = accepted;
         out_info->n_emitted    = n_emitted;
         out_info->new_pos      = new_pos;
+    }
+    return (int)n_emitted;
+}
+
+typedef struct {
+    sc_spec_ctx_t                 *ctx;
+    const sc_spec_sample_params_t *sp;
+    bool                           greedy;
+} sc_burst_pick_ctx_t;
+
+static int burst_pick_cb(
+    void                    *vctx,
+    uint32_t                 idx,
+    const sc_gpu_topk_row_t *row,
+    int32_t                  draft_tok,
+    int32_t                 *out_tok
+) {
+    (void)idx;
+    sc_burst_pick_ctx_t *p = (sc_burst_pick_ctx_t *)vctx;
+    sc_spec_ctx_t *ctx = p->ctx;
+    if (p->greedy) {
+        int32_t t_tok = row->ids[0];
+        if (draft_tok >= 0 && t_tok == draft_tok) {
+            *out_tok = t_tok;
+            return 1;
+        }
+        *out_tok = t_tok;
+        return 0;
+    }
+    topk_row_to_sparse(row, p->sp, &ctx->target_sp);
+    const bool   d_ok = (draft_tok >= 0 && (uint32_t)draft_tok < ctx->be.vocab_size);
+    const double p_d  = d_ok ? (double)sparse_prob_of(&ctx->target_sp, draft_tok) : 0.0;
+    const double u    = rng_uniform01(&ctx->rng);
+    if (d_ok && u < p_d) {
+        *out_tok = draft_tok;
+        return 1;
+    }
+    sc_sparse_prob_t resid_sp;
+    resid_sp.n = 0U;
+    double sum_r = 0.0;
+    for (uint32_t r = 0U; r < ctx->target_sp.n; ++r) {
+        int32_t rid = ctx->target_sp.id[r];
+        float rv = (d_ok && rid == draft_tok) ? 0.0f : ctx->target_sp.p[r];
+        if (rv > 0.0f) {
+            resid_sp.id[resid_sp.n] = rid;
+            resid_sp.p[resid_sp.n]  = rv;
+            resid_sp.n++;
+            sum_r += (double)rv;
+        }
+    }
+    if (sum_r > 1e-12) {
+        const double inv_r = 1.0 / sum_r;
+        for (uint32_t r = 0U; r < resid_sp.n; ++r) {
+            resid_sp.p[r] = (float)((double)resid_sp.p[r] * inv_r);
+        }
+        *out_tok = sample_from_sparse(ctx, &resid_sp);
+    } else {
+        *out_tok = sample_from_sparse(ctx, &ctx->target_sp);
+    }
+    return 0;
+}
+
+int sc_spec_burst_step(
+    sc_spec_ctx_t                 *ctx,
+    int32_t                        cur_tok,
+    const sc_spec_sample_params_t *sp,
+    int32_t                       *out_tokens,
+    uint32_t                       out_cap,
+    sc_spec_step_info_t           *out_info
+) {
+    if (!ctx || !ctx->cfg.burst_edit || !ctx->sam_burst || !ctx->be.burst_verify ||
+        !out_tokens || out_cap < 2U) {
+        return 0;
+    }
+    const bool greedy      = (!sp || sp->temperature <= 0.0f);
+    const bool has_penalty = sample_has_penalty(sp);
+    if (!greedy && (sp->top_k <= 0 || sp->top_k > (int32_t)SC_GPU_TOPK_MAX)) return 0;
+
+    uint32_t max_k = ctx->cfg.burst_max_k ? ctx->cfg.burst_max_k : SC_BURST_DEFAULT_K;
+    if (max_k > SC_BURST_MAX_K) max_k = SC_BURST_MAX_K;
+    if (max_k > out_cap - 1U) max_k = out_cap - 1U;
+    if (max_k < SC_BURST_MIN_K) return 0;
+
+    sc_sam_push(ctx->sam_burst, cur_tok);
+    ctx->sam_burst_skip_next = true;
+
+    int32_t batch[SC_BURST_MAX_K + 1U];
+    uint32_t mlen = 0U, mend = UINT32_MAX;
+    uint32_t k_draft = sc_sam_propose(ctx->sam_burst, max_k, SC_BURST_MIN_MATCH, SC_BURST_MIN_K,
+                                      batch + 1U, &mlen, &mend);
+    if (k_draft < SC_BURST_MIN_K) return 0;
+    batch[0] = cur_tok;
+
+    if (hist_push(ctx, cur_tok) != 0) return -2;
+
+    const uint32_t *pen_bits_ptr = NULL;
+    sc_spec_sample_params_t sp_eff;
+    memset(&sp_eff, 0, sizeof(sp_eff));
+    if (sp) sp_eff = *sp;
+    if (greedy && has_penalty) {
+        sp_eff.temperature = 0.0f;
+        sp_eff.top_k       = 1;
+        sp_eff.top_p       = 0.0f;
+    }
+    if (has_penalty) {
+        pen_bits_ptr = ensure_and_sync_pen_bits(ctx);
+        if (!pen_bits_ptr) return -2;
+    }
+
+    sc_burst_pick_ctx_t pctx = { .ctx = ctx, .sp = &sp_eff, .greedy = greedy };
+    uint32_t accepted = 0U;
+    int32_t  next_tok = 0;
+    int rc = ctx->be.burst_verify(
+        ctx->be.ctx,
+        batch, 1U + k_draft,
+        (greedy && !has_penalty) ? NULL : &sp_eff,
+        pen_bits_ptr,
+        (greedy && !has_penalty) ? NULL : burst_pick_cb,
+        (greedy && !has_penalty) ? NULL : &pctx,
+        (ctx->be.h_dim > 0U) ? ctx->last_h : NULL,
+        &accepted,
+        &next_tok
+    );
+    if (rc != 0) return rc;
+
+    if (ctx->be.h_dim > 0U) {
+        ctx->last_h_slot = 0U;
+        ctx->has_last_h  = true;
+    }
+    sc_sam_on_accept(ctx->sam_burst, mend, accepted);
+
+    for (uint32_t i = 0U; i < accepted; ++i) {
+        out_tokens[i] = batch[1U + i];
+        if (hist_push(ctx, out_tokens[i]) != 0) return -2;
+    }
+    out_tokens[accepted] = next_tok;
+
+    const uint32_t n_emitted = accepted + 1U;
+    ctx->pos            += n_emitted;
+    ctx->total_steps++;
+    ctx->total_emitted  += (uint64_t)n_emitted;
+    ctx->total_drafted  += (uint64_t)k_draft;
+    ctx->total_accepted += (uint64_t)accepted;
+    ctx->burst_steps++;
+    ctx->burst_drafted  += (uint64_t)k_draft;
+    ctx->burst_accepted += (uint64_t)accepted;
+
+    if (out_info) {
+        out_info->draft_source = SC_DRAFT_BURST;
+        out_info->k_drafted    = k_draft;
+        out_info->k_accepted   = accepted;
+        out_info->n_emitted    = n_emitted;
+        out_info->new_pos      = ctx->pos;
     }
     return (int)n_emitted;
 }
