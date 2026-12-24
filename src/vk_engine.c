@@ -6151,8 +6151,8 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.session_affinity       = false;
     c.dflash2_path           = NULL;
     c.dflash2_max_k          = 7U;
-    c.dflash2_conf_thresh    = 0.25f;
-    c.dflash2_governor       = true;
+    c.dflash2_conf_thresh    = 0.75f;
+    c.dflash2_governor       = false;
     c.dflash2_turbo          = false;
     c.dflash2_adapt_k        = true;
     c.moe_spec_budget        = 0U;

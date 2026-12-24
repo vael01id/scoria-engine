@@ -57,7 +57,7 @@ typedef struct {
     const char *dflash2_path;            /* DF-3 optional .scdf2 block-diffusion drafter (NULL = OFF) */
     const char *dspine2_path;            /* Track 4 optional .scds2 DSpine2-b8 drafter (mutually exclusive w/ dflash2) */
     uint32_t    dflash2_max_k;           /* DF-3 hard cap on drafted tokens per block (0 -> 7) */
-    float       dflash2_conf_thresh;     /* DF-3/4 cumulative confidence cutoff (0 -> 0.25) */
+    float       dflash2_conf_thresh;     /* DF-3/4 cumulative confidence cutoff (default 0.75; 0=OFF) */
     bool        dflash2_governor;        /* DF-4 roofline miss-risk governor & blk.40 cold fallback */
     bool        dflash2_turbo;           /* DF-4 opt-in tail-slot Q3_S shadow read (default OFF) */
     bool        dflash2_tree;            /* DDTree branching verify (default OFF) */
