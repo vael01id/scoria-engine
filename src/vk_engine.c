@@ -5833,6 +5833,8 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     double host_rt_mib = 128.5;
     if (eng->df2_loaded) {
         host_rt_mib += (double)sc_df2_vk_host_bytes(&eng->df2) / MiB;
+    } else if (eng->ds2_loaded) {
+        host_rt_mib += 24.0; /* emb_core Q8_0 mirror + LRU cache + host tap scratch */
     }
     double vk_fixed_mib = (double)eng->vk.total_allocated_bytes / MiB;
     double non_cache_mib = vk_fixed_mib + host_rt_mib;
@@ -8827,7 +8829,7 @@ static int run_gpu_layer(
     const bool use_q4la = !draft_co && eng->q4la_loaded && !eng->q4la_cb.bypassed &&
                           (il + 1U < eng->n_trunk) && (il + 1U < SC_Q4LA_N_LAYERS) &&
                           eng->q4la_valid[il + 1U] && (eng->layers[il + 1U].ffn_gate_inp.bda != 0ULL);
-    const bool df2_la_boost = !eng->q4la_loaded && eng->df2_loaded && (M >= 4U) && !(getenv("SC_NO_LA") && getenv("SC_NO_LA")[0] == '1');
+    const bool df2_la_boost = !eng->q4la_loaded && (eng->df2_loaded || eng->ds2_loaded) && (M >= 4U) && !(getenv("SC_NO_LA") && getenv("SC_NO_LA")[0] == '1');
     const bool use_la_cfg = !draft_co && !eng->q4la_loaded && eng->markov_active && eng->cfg.lookahead_router && (il + 1U < eng->n_trunk);
     const bool use_cbs = eng->has_phase_a_cbs && (il < SC_N_LAYERS) && (M >= 1U && M <= SC_MAX_BATCH_GPU);
     const bool use_gpu_sched = !draft_co && use_cbs && (eng->cfg.prune_miss_thresh == 0.0f) &&
@@ -11046,7 +11048,7 @@ static int forward_prefill_chunk_gpu(
     if (!ensure_kv_capacity(eng, eng->pos + P)) return -2;
     double t_psync0 = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
     const double df2_pf_t0 = (!eng->draft_cache_only && eng->df2_loaded && P >= 2U && P <= 8U) ? now_ms(eng) : 0.0;
-    if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M) {
+    if (!eng->draft_cache_only && (eng->df2_loaded || eng->ds2_loaded) && P <= SC_SPEC_MAX_VERIFY_M) {
         eng->df2_step_refs_n = 0U;
     }
     const sc_df2_tree_t *tree = eng->active_tree;
@@ -11218,7 +11220,7 @@ static int forward_prefill_chunk_gpu(
                                   (eng->layers[il + 1U].ffn_gate_inp.bda != 0ULL);
         const bool use_la_m8    = use_q4la_m8 || (!eng->draft_cache_only && !eng->q4la_loaded &&
                                   !(getenv("SC_NO_LA") && getenv("SC_NO_LA")[0] == '1') &&
-                                  (eng->markov_active || (eng->df2_loaded && P >= 4U)) &&
+                                  (eng->markov_active || ((eng->df2_loaded || eng->ds2_loaded) && P >= 4U)) &&
                                   (P <= SC_SPEC_MAX_VERIFY_M) &&
                                   (il + 1U < eng->n_trunk) &&
                                   (eng->layers[il + 1U].ffn_gate_inp.bda != 0ULL));
@@ -12029,7 +12031,7 @@ static int forward_prefill_chunk_gpu(
             }
             eng->total_expert_lookups += exps[u].cnt;
             eng->exp_freq[cl][exps[u].eid] += exps[u].cnt;
-            if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M && eng->df2_step_refs_n < 2048U) {
+            if (!eng->draft_cache_only && (eng->df2_loaded || eng->ds2_loaded) && P <= SC_SPEC_MAX_VERIFY_M && eng->df2_step_refs_n < 2048U) {
                 uint8_t m_key = 0U;
                 bool keep_ref = false;
                 if (tree) {
@@ -12182,7 +12184,7 @@ static int forward_prefill_chunk_gpu(
                         uint32_t tm = (uint32_t)e->tok_m[c];
                         float pw = 1.0f;
                         if (tree) pw = tree->node_prob[tm];
-                        else if (eng->df2_loaded) pw = eng->df2_pos_acc_ema[(tm - 1U < 8U) ? (tm - 1U) : 7U];
+                        else if (eng->df2_loaded || eng->ds2_loaded) pw = eng->df2_pos_acc_ema[(tm - 1U < 8U) ? (tm - 1U) : 7U];
                         sc += e->tok_w[c] * pw;
                     }
                     uint32_t ins = n_draft++;
@@ -12593,7 +12595,7 @@ static int forward_prefill_chunk_gpu(
                     bool force_b = eng->pool_b_q3s && (sc_cache_pool_for_layer(cl) == SC_POOL_B);
                     if (P > 16U && e->is_q2k && !force_b) continue;
                     if (e->cnt < 2U && (n_misses + n_pf_match) > 24U) continue;
-                    if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
+                    if (!eng->draft_cache_only && (eng->df2_loaded || eng->ds2_loaded) && P <= SC_SPEC_MAX_VERIFY_M &&
                         e->cnt < 2U && (tree ? tree->depths[e->tok_m[0]] : e->tok_m[0]) >= 4U) continue;
                     sc_pending_promo_t *pr = &pf_promos[n_pf_promos];
                     memset(pr, 0, sizeof(*pr));
@@ -12722,7 +12724,7 @@ static int forward_prefill_chunk_gpu(
                 bool force_b = eng->pool_b_q3s && (sc_cache_pool_for_layer(cl) == SC_POOL_B);
                 if (P > 16U && e->is_q2k && !force_b) continue;
                 if (e->cnt < 2U && n_misses > 24U) continue;
-                if (!eng->draft_cache_only && eng->df2_loaded && P <= SC_SPEC_MAX_VERIFY_M &&
+                if (!eng->draft_cache_only && (eng->df2_loaded || eng->ds2_loaded) && P <= SC_SPEC_MAX_VERIFY_M &&
                     e->cnt < 2U && (tree ? tree->depths[e->tok_m[0]] : e->tok_m[0]) >= 4U) continue;
                 sc_pending_promo_t *pr = &promos[n_promos];
                 memset(pr, 0, sizeof(*pr));
@@ -14890,8 +14892,8 @@ int sc_engine_df2_govern(
     if (!eng || !out_k_cap || !out_use_fallback) return -1;
     *out_use_fallback = false;
     *out_k_cap = req_k;
-    if (eng->ds2_loaded) return 0;
-    if (!eng->df2_loaded || !eng->df2_governor) return 0;
+    if (!eng->df2_loaded && !eng->ds2_loaded) return 0;
+    if (!eng->df2_governor) return 0;
 
     if (eng->has_mtp) {
         if (eng->df2_fallback_left > 0U) {
@@ -15104,18 +15106,20 @@ int sc_engine_df2_draft_block_sp(
         tv.fetch_emb  = ds2_fetch_emb_cb;
         tv.fetch_user = eng;
 
+        uint32_t got_k = 0U;
         char err[192] = {0};
         int rc = sc_ds2_vk_draft_block(&eng->ds2, &tv, anchor_tok, k_max,
-                                       out_draft_ids, out_draft_confs, NULL, err, sizeof(err));
+                                       eng->cfg.dflash2_conf_thresh,
+                                       out_draft_ids, out_draft_confs, &got_k, NULL, err, sizeof(err));
         if (rc != 0) {
             fprintf(stderr, "[scoria] sc_ds2_vk_draft_block failed: %s\n", err);
             return rc;
         }
         if (out_q_n) {
-            for (uint32_t j = 0; j < k_max; ++j) out_q_n[j] = 0U;
+            for (uint32_t j = 0; j < got_k; ++j) out_q_n[j] = 0U;
         }
         (void)sp; (void)pen_bits; (void)rng_state; (void)out_q_ids; (void)out_q_probs;
-        *out_k_drafted = k_max;
+        *out_k_drafted = got_k;
         double elapsed = now_ms(eng) - t0;
         eng->prof_df2_blk_ms += elapsed;
         eng->prof_df2_ms     += elapsed;

@@ -155,7 +155,7 @@ void main() {
     }
 
     if (pc.mode == 4u) {
-        /* cand_argmax: a=cand_sc[K], b=cand_ids[K] I32, c=out_toks[7] I32, d=cur_tok[1] I32 */
+        /* cand_argmax: a=cand_sc[K], b=cand_ids[K] I32, c=out_toks[7] I32 + out_confs[7] F32, d=cur_tok[1] I32 */
         F32Buf SC  = F32Buf(pc.a_bda);
         I32Buf CID = I32Buf(pc.b_bda);
         I32Buf OT  = I32Buf(pc.c_bda);
@@ -169,13 +169,20 @@ void main() {
         uint  gi = subgroupMin((mv == gm) ? mi : 0xFFFFFFFFu);
         if (subgroupElect()) { s_sg[sg_id] = gm; s_idx[sg_id] = gi; }
         barrier();
+        float bm = -1.0e30; uint bi = 0u;
+        for (uint g = 0u; g < 8u; ++g) {
+            if (s_sg[g] > bm || (s_sg[g] == bm && s_idx[g] < bi)) { bm = s_sg[g]; bi = s_idx[g]; }
+        }
+        barrier();
+        float lsum = 0.0;
+        for (uint i = tid; i < pc.DS; i += 256u) {
+            lsum += exp(SC.d[i] - bm);
+        }
+        float tot_l = wg_sum(lsum, sg_id);
         if (tid == 0u) {
-            float bm = -1.0e30; uint bi = 0u;
-            for (uint g = 0u; g < 8u; ++g) {
-                if (s_sg[g] > bm || (s_sg[g] == bm && s_idx[g] < bi)) { bm = s_sg[g]; bi = s_idx[g]; }
-            }
             int tok = CID.d[bi];
             OT.d[pc.step_s] = tok;
+            OT.d[7u + pc.step_s] = floatBitsToInt((tot_l > 0.0) ? (1.0 / tot_l) : 0.0);
             CT.d[0] = tok;
         }
     }

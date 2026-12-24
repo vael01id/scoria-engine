@@ -159,8 +159,8 @@ void main() {
     const float SCALE = 0.0625; /* 1 / sqrt(256) */
 
     F32Vec4Buf Q4  = F32Vec4Buf(pc.q_grp_bda + uint64_t((s * pc.n_hq + qh) * 256u) * 4ul);
-    vec4 q_lo = Q4.d[lane];
-    vec4 q_hi = Q4.d[32u + lane];
+    vec4 q_lo = Q4.d[2u * lane];
+    vec4 q_hi = Q4.d[2u * lane + 1u];
 
     uint n_pre = pc.anc_pos;
     bool use_sel = (pc.sel_cells_bda != 0ul);
@@ -230,8 +230,8 @@ void main() {
     for (uint j = 0u; j <= s; ++j) {
         F32Vec4Buf KB4 = F32Vec4Buf(pc.k_blk_bda + uint64_t((j * pc.n_hkv + kvh) * 256u) * 4ul);
         F32Vec4Buf VB4 = F32Vec4Buf(pc.v_blk_bda + uint64_t((j * pc.n_hkv + kvh) * 256u) * 4ul);
-        vec4 kj_lo = KB4.d[lane], kj_hi = KB4.d[32u + lane];
-        vec4 vj_lo = VB4.d[lane], vj_hi = VB4.d[32u + lane];
+        vec4 kj_lo = KB4.d[2u * lane], kj_hi = KB4.d[2u * lane + 1u];
+        vec4 vj_lo = VB4.d[2u * lane], vj_hi = VB4.d[2u * lane + 1u];
         float sc = subgroupAdd(dot(q_lo, kj_lo) + dot(q_hi, kj_hi)) * SCALE;
         float mn = max(m_blk, sc);
         float a0 = exp(m_blk - mn);
@@ -255,12 +255,12 @@ void main() {
     float w_blk  = exp(lse_blk - lse_all);
 
     F32Vec4Buf G4 = F32Vec4Buf(pc.q_raw_bda + uint64_t((s * pc.n_hq + qh) * 512u + 256u) * 4ul);
-    vec4 g_lo = vec4(sc_sigmoid(G4.d[lane].x), sc_sigmoid(G4.d[lane].y), sc_sigmoid(G4.d[lane].z), sc_sigmoid(G4.d[lane].w));
-    vec4 g_hi = vec4(sc_sigmoid(G4.d[32u + lane].x), sc_sigmoid(G4.d[32u + lane].y), sc_sigmoid(G4.d[32u + lane].z), sc_sigmoid(G4.d[32u + lane].w));
+    vec4 g_lo = vec4(sc_sigmoid(G4.d[2u * lane].x), sc_sigmoid(G4.d[2u * lane].y), sc_sigmoid(G4.d[2u * lane].z), sc_sigmoid(G4.d[2u * lane].w));
+    vec4 g_hi = vec4(sc_sigmoid(G4.d[2u * lane + 1u].x), sc_sigmoid(G4.d[2u * lane + 1u].y), sc_sigmoid(G4.d[2u * lane + 1u].z), sc_sigmoid(G4.d[2u * lane + 1u].w));
 
     F32Vec4Buf AO4 = F32Vec4Buf(pc.ao_out_bda + uint64_t((s * pc.n_hq + qh) * 256u) * 4ul);
-    AO4.d[lane]       = (w_pre * o_pre_lo + w_blk * o_blk_lo) * g_lo;
-    AO4.d[32u + lane] = (w_pre * o_pre_hi + w_blk * o_blk_hi) * g_hi;
+    AO4.d[2u * lane]      = (w_pre * o_pre_lo + w_blk * o_blk_lo) * g_lo;
+    AO4.d[2u * lane + 1u] = (w_pre * o_pre_hi + w_blk * o_blk_hi) * g_hi;
 
     if (lane == 0u) {
         F32Buf ST = F32Buf(pc.stats_out_bda + uint64_t(s * 2u * pc.n_hq) * 4ul);

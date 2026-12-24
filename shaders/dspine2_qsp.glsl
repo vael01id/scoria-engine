@@ -209,14 +209,32 @@ void main() {
         uint b_off  = d_loc >> 5u;
         uint e_off  = d_loc & 31u;
         uint n_blk_row = pc.D >> 5u;
+        F32Vec4Buf PC4 = F32Vec4Buf(pc.a_bda + uint64_t(row * pc.K_core) * 4ul);
+        uint k4_cnt = pc.K_core >> 2u;
         float acc = 0.0;
-        for (uint k = half_k; k < pc.K_core; k += 2u) {
-            float p = PC.d[k];
-            if (p > 1.0e-6) {
-                BlockQ8_0 blk = EC.b[k * n_blk_row + d_blk0 + b_off];
-                uint qw = uint(blk.qs[e_off >> 1u]);
-                int qv = bitfieldExtract(int(qw), int((e_off & 1u) * 8u), 8);
-                acc += p * float(blk.d) * float(qv);
+        for (uint k4 = half_k; k4 < k4_cnt; k4 += 2u) {
+            vec4 pv = PC4.d[k4];
+            if (max(max(pv.x, pv.y), max(pv.z, pv.w)) <= 1.0e-5) continue;
+            uint k_base = k4 << 2u;
+            if (pv.x > 1.0e-5) {
+                BlockQ8_0 blk = EC.b[(k_base + 0u) * n_blk_row + d_blk0 + b_off];
+                int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
+                acc += pv.x * float(blk.d) * float(qv);
+            }
+            if (pv.y > 1.0e-5) {
+                BlockQ8_0 blk = EC.b[(k_base + 1u) * n_blk_row + d_blk0 + b_off];
+                int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
+                acc += pv.y * float(blk.d) * float(qv);
+            }
+            if (pv.z > 1.0e-5) {
+                BlockQ8_0 blk = EC.b[(k_base + 2u) * n_blk_row + d_blk0 + b_off];
+                int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
+                acc += pv.z * float(blk.d) * float(qv);
+            }
+            if (pv.w > 1.0e-5) {
+                BlockQ8_0 blk = EC.b[(k_base + 3u) * n_blk_row + d_blk0 + b_off];
+                int qv = bitfieldExtract(int(uint(blk.qs[e_off >> 1u])), int((e_off & 1u) * 8u), 8);
+                acc += pv.w * float(blk.d) * float(qv);
             }
         }
         s_vals[tid] = acc;

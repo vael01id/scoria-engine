@@ -5,6 +5,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static double ds2_now_ms(void) {
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER c;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+#else
+static double ds2_now_ms(void) { return 0.0; }
+#endif
 
 typedef struct {
     uint64_t src_bda, dst_bda;
@@ -134,6 +147,81 @@ static void quantize_row_q8_0(const float *src, uint8_t *dst, uint32_t K) {
             q[i] = (int8_t)qi;
         }
     }
+}
+
+static void dequant_row_q8_0(const uint8_t *src, float *dst, uint32_t K) {
+    uint32_t nb = K >> 5U;
+    for (uint32_t b = 0; b < nb; ++b) {
+        uint16_t d16;
+        memcpy(&d16, src + b * 34U, 2);
+        float d = f16_bits_to_f32(d16);
+        const int8_t *q = (const int8_t *)(src + b * 34U + 2U);
+        float *o = dst + b * 32U;
+        for (uint32_t i = 0; i < 32U; ++i) o[i] = d * (float)q[i];
+    }
+}
+
+static uint32_t ds2_emb_hash(int32_t id) {
+    uint32_t x = (uint32_t)id * 2654435761U;
+    return (x ^ (x >> 16U)) & 16383U;
+}
+
+static bool ds2_fetch_emb_cached(sc_ds2_vk_t *ds, const sc_ds2_target_view_t *tv,
+                                 const int32_t *ids, uint32_t count, float *out_f32) {
+    const uint32_t H = ds->hdr.hidden_size;
+    const uint32_t rb = (H >> 5U) * 34U;
+    int32_t miss_ids[256];
+    uint32_t miss_pos[256];
+    uint32_t n_miss = 0U;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        int32_t id = ids[i];
+        bool hit = false;
+        if (ds->emb_core_ht_id && ds->emb_core_q8_host) {
+            uint32_t h = ds2_emb_hash(id);
+            for (uint32_t p = 0; p < 16384U; ++p) {
+                uint32_t slot = (h + p) & 16383U;
+                int32_t key = ds->emb_core_ht_id[slot];
+                if (key == id) {
+                    dequant_row_q8_0(ds->emb_core_q8_host + (size_t)ds->emb_core_ht_row[slot] * rb,
+                                     out_f32 + (size_t)i * H, H);
+                    hit = true;
+                    break;
+                }
+                if (key < 0) break;
+            }
+        }
+        if (!hit && ds->emb_lru_id && ds->emb_lru_q8) {
+            uint32_t ls = ((uint32_t)id * 2654435761U >> 22U) & 1023U;
+            if (ds->emb_lru_id[ls] == id) {
+                dequant_row_q8_0(ds->emb_lru_q8 + (size_t)ls * rb, out_f32 + (size_t)i * H, H);
+                hit = true;
+            }
+        }
+        if (!hit) {
+            miss_ids[n_miss] = id;
+            miss_pos[n_miss] = i;
+            n_miss++;
+        }
+    }
+    if (n_miss == 0U) return true;
+    /* Fetch misses into contiguous scratch after checking stack bound */
+    float *tmp = (n_miss == count) ? out_f32 : (float *)malloc((size_t)n_miss * H * sizeof(float));
+    if (!tmp) return false;
+    bool ok = tv->fetch_emb(tv->fetch_user, miss_ids, n_miss, tmp);
+    if (ok) {
+        for (uint32_t m = 0; m < n_miss; ++m) {
+            const float *row = tmp + (size_t)m * H;
+            if (tmp != out_f32) memcpy(out_f32 + (size_t)miss_pos[m] * H, row, (size_t)H * sizeof(float));
+            if (ds->emb_lru_id && ds->emb_lru_q8) {
+                uint32_t ls = ((uint32_t)miss_ids[m] * 2654435761U >> 22U) & 1023U;
+                quantize_row_q8_0(row, ds->emb_lru_q8 + (size_t)ls * rb, H);
+                ds->emb_lru_id[ls] = miss_ids[m];
+            }
+        }
+    }
+    if (tmp != out_f32) free(tmp);
+    return ok;
 }
 
 static bool load_pipe(sc_vk_ctx_t *vk, const char *spv_dir, const char *fname,
@@ -683,6 +771,11 @@ void sc_ds2_vk_free(sc_ds2_vk_t *ds) {
     free(ds->core_ids_host);
     free(ds->cluster_ids_host);
     free(ds->cluster_novel_host);
+    free(ds->emb_core_q8_host);
+    free(ds->emb_core_ht_id);
+    free(ds->emb_core_ht_row);
+    free(ds->emb_lru_id);
+    free(ds->emb_lru_q8);
     memset(ds, 0, sizeof(*ds));
 }
 
@@ -702,10 +795,19 @@ int sc_ds2_vk_load_emb_core(
     const uint32_t row_bytes = (H >> 5U) * 34U;
     const uint32_t batch = 256U;
     float *tmp_f = (float *)malloc((size_t)batch * H * sizeof(float));
-    if (!tmp_f) {
+    ds->emb_core_q8_host = (uint8_t *)malloc((size_t)K_core * row_bytes);
+    ds->emb_core_ht_id   = (int32_t *)malloc(16384U * sizeof(int32_t));
+    ds->emb_core_ht_row  = (uint16_t *)malloc(16384U * sizeof(uint16_t));
+    ds->emb_lru_id       = (int32_t *)malloc(1024U * sizeof(int32_t));
+    ds->emb_lru_q8       = (uint8_t *)malloc((size_t)1024U * row_bytes);
+    if (!tmp_f || !ds->emb_core_q8_host || !ds->emb_core_ht_id || !ds->emb_core_ht_row ||
+        !ds->emb_lru_id || !ds->emb_lru_q8) {
+        free(tmp_f);
         ds2_vk_err(err_buf, err_cap, "OOM in emb_core load");
         return -2;
     }
+    for (uint32_t q = 0; q < 16384U; ++q) ds->emb_core_ht_id[q] = -1;
+    for (uint32_t q = 0; q < 1024U; ++q) ds->emb_lru_id[q] = -1;
     for (uint32_t i0 = 0; i0 < K_core; i0 += batch) {
         uint32_t cnt = K_core - i0;
         if (cnt > batch) cnt = batch;
@@ -715,7 +817,20 @@ int sc_ds2_vk_load_emb_core(
             return -3;
         }
         for (uint32_t r = 0; r < cnt; ++r) {
-            quantize_row_q8_0(tmp_f + (size_t)r * H, ds->io_ptr + (size_t)r * row_bytes, H);
+            uint8_t *dst_r = ds->io_ptr + (size_t)r * row_bytes;
+            quantize_row_q8_0(tmp_f + (size_t)r * H, dst_r, H);
+            memcpy(ds->emb_core_q8_host + (size_t)(i0 + r) * row_bytes, dst_r, row_bytes);
+            int32_t tid = ds->core_ids_host[i0 + r];
+            uint32_t h = ds2_emb_hash(tid);
+            for (uint32_t p = 0; p < 16384U; ++p) {
+                uint32_t slot = (h + p) & 16383U;
+                if (ds->emb_core_ht_id[slot] < 0) {
+                    ds->emb_core_ht_id[slot]  = tid;
+                    ds->emb_core_ht_row[slot] = (uint16_t)(i0 + r);
+                    break;
+                }
+                if (ds->emb_core_ht_id[slot] == tid) break;
+            }
         }
         if (!sc_vk_copy_buffer_sync(ds->vk, ds->io_slab.buffer, 0, ds->emb_core_slab.buffer,
                                     (uint64_t)i0 * row_bytes, (uint64_t)cnt * row_bytes)) {
@@ -738,8 +853,10 @@ int sc_ds2_vk_draft_block(
     const sc_ds2_target_view_t *tv,
     int32_t                     anc_tok,
     uint32_t                    max_k,
+    float                       conf_thresh,
     int32_t                    *out_toks,
     float                      *out_confs,
+    uint32_t                   *out_k,
     sc_ds2_debug_dump_t        *dbg,
     char                       *err_buf,
     size_t                      err_cap
@@ -760,15 +877,20 @@ int sc_ds2_vk_draft_block(
     const float eps = ds->hdr.rms_eps;
     const uint32_t vp = tv->valid_prev ? 1U : 0U;
     const uint32_t lm_idx = lm_type_to_idx(tv->lm_w_type, tv->lm_w_flags);
+    const bool do_prof = (getenv("SCORIA_DS2_PROF") != NULL);
+    double pt0 = do_prof ? ds2_now_ms() : 0.0, pt_a = pt0, pt_b = 0.0, pt_p1 = 0.0, pt_tk = 0.0, pt_tl = 0.0, pt_emb = 0.0;
+    double pt_qsp_sync = 0.0;
 
     if (max_k > B) max_k = B;
 
     /* Fetch anchor embedding */
     float *ea_host = (float *)ds->io_ptr;
-    if (!tv->fetch_emb(tv->fetch_user, &anc_tok, 1U, ea_host)) {
+    double _te0 = do_prof ? ds2_now_ms() : 0.0;
+    if (!ds2_fetch_emb_cached(ds, tv, &anc_tok, 1U, ea_host)) {
         ds2_vk_err(err_buf, err_cap, "anchor fetch_emb failed");
         return -3;
     }
+    if (do_prof) pt_emb += ds2_now_ms() - _te0;
     /* Stage inputs in io_slab: ea | h_prev | aux_prev | bnd34 | bnd38 | bnd_v */
     uint64_t o_ea = 0ULL;
     uint64_t o_hp = o_ea + H * 4ULL;
@@ -1068,13 +1190,13 @@ int sc_ds2_vk_draft_block(
             ds2_prep(ds, cmd, 10U, ds->bda_h_q, ds->bda_qsp_ru, 0, 0, 0, 0, 0, 0, S, S, H, 0U, eps, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
 
-            /* lm_core [6, 8192] & cluster router [6, 1024] */
+            /* lm_core [6, 8192] (mode 2: shared weights across S=6 rows -> 6x less DRAM!) & cluster router [6, 1024] */
             ds2_pc_gd_t gd_core = {
                 .w_bda = tv->lm_w_bda, .x_bda = ds->bda_h_q, .x2_bda = 0ULL,
                 .ids_bda = ds->core_ids_bda, .mask_bda = 0ULL, .out_bda = ds->bda_logits_core,
-                .mode = 0U, .D = H, .K_cnt = K_core, .lm_vocab = tv->lm_vocab, .flags = 1U, .neg_fill = -1.0e9f
+                .mode = 2U, .D = H, .K_cnt = K_core, .lm_vocab = tv->lm_vocab, .flags = S, .neg_fill = -1.0e9f
             };
-            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_core, (K_core + 3U) / 4U, S, 1U);
+            sc_vk_cmd_dispatch(cmd, &ds->p_ds2_gather_dot[lm_idx], &gd_core, (K_core + 3U) / 4U, 1U, 1U);
             ds2_mv(ds, cmd, &hv->router, ds->bda_h_q, 0, ds->bda_c_logits, S, 0U, 1.0f);
             sc_vk_cmd_barrier_compute(cmd);
 
@@ -1116,7 +1238,9 @@ int sc_ds2_vk_draft_block(
                 { ds->off_dyn_ids, (uint64_t)S * K_dyn * 4ULL, (uint64_t)S * K_dyn * 4ULL }
             };
             vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 2U, dy_rb);
+            double _qs0 = do_prof ? ds2_now_ms() : 0.0;
             DS2_SUBMIT_AND_BEGIN();
+            if (do_prof) pt_qsp_sync += ds2_now_ms() - _qs0;
 
             const float *pd_h = (const float *)ds->io_ptr;
             const int32_t *id_h = (const int32_t *)(ds->io_ptr + S * K_dyn * 4U);
@@ -1126,7 +1250,7 @@ int sc_ds2_vk_draft_block(
             memset(e_add, 0, (size_t)S * H * sizeof(float));
             for (uint32_t r = 0; r < S; ++r) {
                 for (uint32_t c = 0; c < K_dyn; ++c) {
-                    if (pd_h[r * K_dyn + c] > 1.0e-5f && n_u < 256U) {
+                    if (pd_h[r * K_dyn + c] > 1.0e-3f && n_u < 256U) {
                         int32_t tid = id_h[r * K_dyn + c];
                         bool seen = false;
                         for (uint32_t q = 0; q < n_u; ++q) if (u_ids[q] == tid) { seen = true; break; }
@@ -1136,11 +1260,14 @@ int sc_ds2_vk_draft_block(
             }
             if (n_u > 0U) {
                 float *embs = (float *)(ds->io_ptr + 131072U);
-                if (tv->fetch_emb(tv->fetch_user, u_ids, n_u, embs)) {
+                double _teq = do_prof ? ds2_now_ms() : 0.0;
+                bool fe_ok = ds2_fetch_emb_cached(ds, tv, u_ids, n_u, embs);
+                if (do_prof) pt_emb += ds2_now_ms() - _teq;
+                if (fe_ok) {
                     for (uint32_t r = 0; r < S; ++r) {
                         for (uint32_t c = 0; c < K_dyn; ++c) {
                             float p = pd_h[r * K_dyn + c];
-                            if (p > 1.0e-5f) {
+                            if (p > 1.0e-3f) {
                                 int32_t tid = id_h[r * K_dyn + c];
                                 for (uint32_t q = 0; q < n_u; ++q) {
                                     if (u_ids[q] == tid) {
@@ -1245,6 +1372,7 @@ int sc_ds2_vk_draft_block(
     }
 
     /* 3. Pass-1 LM-head shortlist */
+    if (do_prof) pt_b = ds2_now_ms();
     const bool use_vt = (tv->vtrim_w_bda != 0ULL && tv->vtrim_n >= 256U && tv->vtrim_ids != NULL);
     const uint32_t V_p1 = use_vt ? tv->vtrim_n : tv->lm_vocab;
     sc_ds2_mat_t lm_mat = {
@@ -1281,11 +1409,16 @@ int sc_ds2_vk_draft_block(
         }
     }
     sc_vk_cmd_barrier_compute(cmd);
-    if (use_vt) {
+    if (use_vt && (ds->vtrim_ids_uploaded != tv->vtrim_ids || ds->vtrim_n_uploaded != V_p1)) {
+        if (do_prof) pt_p1 = ds2_now_ms();
         memcpy(ds->io_ptr, tv->vtrim_ids, (size_t)V_p1 * sizeof(uint32_t));
         VkBufferCopy vcp = { 0ULL, ds->bda_p1_vtrim_ids - ds->scratch_slab.bda, (uint64_t)V_p1 * 4ULL };
         vkCmdCopyBuffer(cmd, ds->io_slab.buffer, ds->scratch_slab.buffer, 1U, &vcp);
         DS2_SUBMIT_AND_BEGIN();
+        ds->vtrim_ids_uploaded = tv->vtrim_ids;
+        ds->vtrim_n_uploaded   = V_p1;
+    } else if (do_prof) {
+        pt_p1 = ds2_now_ms();
     }
     uint32_t n_tiles = 256U;
     uint32_t T_tile = (ds->k_cand <= 512U) ? 4U : 8U;
@@ -1300,14 +1433,19 @@ int sc_ds2_vk_draft_block(
     sc_vk_cmd_dispatch(cmd, &ds->p_ds2_topk, &tk0, max_k, 1U, 1U);
     sc_vk_cmd_barrier_compute(cmd);
 
-    /* 4. 7-step CausalTailCorrector walk */
+    /* 4. CausalTailCorrector walk (early-exit once cum_p < conf_thresh) */
+    if (do_prof) pt_tk = ds2_now_ms();
     int32_t cur_tok = anc_tok;
+    float cum_p = 1.0f;
+    uint32_t produced = 0U;
     for (uint32_t s = 0; s < max_k; ++s) {
-        if (!tv->fetch_emb(tv->fetch_user, &cur_tok, 1U, (float *)ds->io_ptr)) {
+        double _tet = do_prof ? ds2_now_ms() : 0.0;
+        if (!ds2_fetch_emb_cached(ds, tv, &cur_tok, 1U, (float *)ds->io_ptr)) {
             sc_vk_cmd_free_one(ds->vk, false, cmd);
             ds2_vk_err(err_buf, err_cap, "tail fetch_emb failed step %u tok=%d", s, cur_tok);
             return -6;
         }
+        if (do_prof) pt_emb += ds2_now_ms() - _tet;
         memcpy(ds->io_ptr + H * 4U, &cur_tok, 4U);
         VkBufferCopy t_in[2] = {
             { 0ULL, ds->bda_cur_emb - ds->scratch_slab.bda, H * 4ULL },
@@ -1401,22 +1539,37 @@ int sc_ds2_vk_draft_block(
         sc_vk_cmd_dispatch(cmd, &ds->p_ds2_tail, &tp4, 1U, 1U, 1U);
         sc_vk_cmd_barrier_compute_to_transfer(cmd);
 
-        VkBufferCopy ot_rb = { ds->off_out_toks + (uint64_t)s * 4ULL, 0ULL, 4ULL };
-        vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 1U, &ot_rb);
+        VkBufferCopy ot_rb[2] = {
+            { ds->off_out_toks + (uint64_t)s * 4ULL, 0ULL, 4ULL },
+            { ds->off_out_toks + (uint64_t)(7U + s) * 4ULL, 4ULL, 4ULL }
+        };
+        vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 2U, ot_rb);
         if (s == 0U && dbg && dbg->cand_sc_s0) {
             VkBufferCopy cs_rb = { ds->off_cand_sc, 64ULL, (uint64_t)ds->k_cand * 4ULL };
             vkCmdCopyBuffer(cmd, ds->scratch_slab.buffer, ds->io_slab.buffer, 1U, &cs_rb);
         }
         DS2_SUBMIT_AND_BEGIN();
         memcpy(&cur_tok, ds->io_ptr, 4U);
+        float p1 = 0.0f;
+        memcpy(&p1, ds->io_ptr + 4U, 4U);
         out_toks[s] = cur_tok;
-        if (out_confs) out_confs[s] = 0.85f; /* calibrated confidence prior until target verify */
+        if (out_confs) out_confs[s] = p1;
+        produced = s + 1U;
         if (s == 0U && dbg && dbg->cand_sc_s0) {
             memcpy(dbg->cand_sc_s0, ds->io_ptr + 64U, (size_t)ds->k_cand * sizeof(float));
         }
+        cum_p *= (p1 > 0.0f) ? p1 : 0.05f;
+        if (conf_thresh > 0.0f && produced >= 1U && cum_p < conf_thresh) break;
     }
+    if (out_k) *out_k = produced;
 
     sc_vk_cmd_free_one(ds->vk, false, cmd);
+    if (do_prof) {
+        pt_tl = ds2_now_ms();
+        fprintf(stderr, "[ds2_prof] total=%.2fms | 5L+qsp=%.2f (qsp_sync=%.2f) | p1_vt=%.2f | topk+tail=%.2f | emb_io=%.2f\n",
+                pt_tl - pt0, pt_b - pt_a, pt_qsp_sync, pt_p1 - pt_b, pt_tl - pt_p1, pt_emb);
+        (void)pt_tk;
+    }
     return 0;
 #undef DS2_SUBMIT_AND_BEGIN
 }

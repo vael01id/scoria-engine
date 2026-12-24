@@ -154,6 +154,22 @@ def choose_mat_type(name: str, shape: tuple[int, ...], gemm_mode: str) -> int:
             or name.startswith("aux_fusion.")
         ):
             return SC_TYPE_Q8_0
+    if gemm_mode == "q4k_sel":
+        if (
+            name == "context_proj.weight"
+            or name.startswith("layers.0.")
+            or name.startswith("layers.1.")
+            or name.startswith("slot_init.")
+            or name.startswith("mtp_slot0.")
+            or name.startswith("aux_fusion.")
+            or ".qsa_reader." in name
+            or ".gdn_reader." in name
+            or name.startswith("bridge.write_projs.")
+            or name.startswith("bridge.steer_")
+            or name.startswith("bridge.read_")
+        ):
+            return SC_TYPE_Q8_0
+        return SC_TYPE_Q4_K
     if gemm_mode == "q4k_opt":
         if (
             name == "context_proj.weight"
@@ -450,7 +466,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", default=r"C:\models\qwen4-35b-a3b\dspine2")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--gemm", choices=["q4k", "q4k_hybrid", "q4k_opt", "q8_0"], default="q4k")
+    ap.add_argument("--gemm", choices=["q4k", "q4k_hybrid", "q4k_opt", "q4k_sel", "q8_0"], default="q4k")
     args = ap.parse_args()
     return pack_scds2(args.model_dir, args.out, args.gemm)
 

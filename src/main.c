@@ -3567,7 +3567,7 @@ int main(int argc, char **argv) {
     if ((ecfg.dflash2_path && ecfg.dflash2_path[0] != '\0') ||
         (ecfg.dspine2_path && ecfg.dspine2_path[0] != '\0')) {
         scfg.dflash2_max_k       = ecfg.dflash2_max_k ? ecfg.dflash2_max_k : 7U;
-        scfg.dflash2_conf_thresh = (ecfg.dspine2_path && ecfg.dspine2_path[0] != '\0') ? 0.0f : ecfg.dflash2_conf_thresh;
+        scfg.dflash2_conf_thresh = ecfg.dflash2_conf_thresh;
         scfg.dflash2_tree        = (ecfg.dspine2_path && ecfg.dspine2_path[0] != '\0') ? false : ecfg.dflash2_tree;
     } else {
         scfg.dflash2_max_k = 0U;

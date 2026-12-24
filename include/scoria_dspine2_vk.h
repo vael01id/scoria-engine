@@ -112,10 +112,17 @@ typedef struct {
     sc_vk_slab_t      scratch_slab;
     sc_vk_slab_t      io_slab;
 
-    /* Core IDs cached on host for emb_core population */
+    /* Core IDs cached on host for emb_core population & zero-IO embedding cache */
     int32_t          *core_ids_host;
     int32_t          *cluster_ids_host;
     uint8_t          *cluster_novel_host;
+    uint8_t          *emb_core_q8_host;  /* [8192, H/32*34] Q8_0 host mirror (~17.8 MiB) */
+    int32_t          *emb_core_ht_id;    /* [16384] open-addressed hash keys (-1 = empty) */
+    uint16_t         *emb_core_ht_row;   /* [16384] row index into emb_core_q8_host */
+    int32_t          *emb_lru_id;        /* [1024] direct-mapped Q8_0 LRU keys (-1 = empty) */
+    uint8_t          *emb_lru_q8;        /* [1024, H/32*34] (~2.1 MiB) */
+    const uint32_t   *vtrim_ids_uploaded;
+    uint32_t          vtrim_n_uploaded;
     bool              emb_core_ready;
 
     /* Weight handles */
@@ -324,8 +331,10 @@ int sc_ds2_vk_draft_block(
     const sc_ds2_target_view_t *tv,
     int32_t                     anc_tok,
     uint32_t                    max_k,
+    float                       conf_thresh,
     int32_t                    *out_toks,
     float                      *out_confs,
+    uint32_t                   *out_k,
     sc_ds2_debug_dump_t        *dbg,
     char                       *err_buf,
     size_t                      err_cap

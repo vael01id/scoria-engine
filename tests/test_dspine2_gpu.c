@@ -197,7 +197,7 @@ int main(int argc, char **argv) {
     float *o_l4 = (float *)malloc(7 * H * 4);
     sc_ds2_debug_dump_t dbg = { o_hf, o_hi, o_l0, o_l4, NULL };
     int32_t out_toks[7] = {0};
-    if (sc_ds2_vk_draft_block(&ds, &tv, (int32_t)anc_tok, 7U, out_toks, NULL, &dbg, err, sizeof(err)) != 0) {
+    if (sc_ds2_vk_draft_block(&ds, &tv, (int32_t)anc_tok, 7U, 0.0f, out_toks, NULL, NULL, &dbg, err, sizeof(err)) != 0) {
         fprintf(stderr, "draft_block failed: %s\n", err); return 4;
     }
     double c_hf = cosine_sim(o_hf, g_hf, H);
