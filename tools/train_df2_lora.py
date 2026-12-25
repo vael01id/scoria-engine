@@ -719,9 +719,11 @@ def main():
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 step += 1
-                if step == 1 or step % 50 == 0:
+                if step == 1 or step % 10 == 0 or step == total_steps:
                     el = (time.time() - t0) / 60.0
-                    print(f"ep={ep+1}/{args.epochs} step={step}/{total_steps} kl_u={run_u/micro:.4f} kl_s={run_s/micro:.4f} dstill={run_d/micro:.4f} lr={sched.get_last_lr()[0]:.2e} elapsed={el:.1f}m", flush=True)
+                    pct = 100.0 * step / max(total_steps, 1)
+                    eta = (el * (total_steps - step) / step) if step > 0 else 0.0
+                    print(f"[{pct:5.1f}%] ep={ep+1}/{args.epochs} step={step}/{total_steps} kl_u={run_u/micro:.4f} kl_s={run_s/micro:.4f} dstill={run_d/micro:.4f} lr={sched.get_last_lr()[0]:.2e} elapsed={el:.1f}m eta={eta:.1f}m", flush=True)
                 run_u = run_s = run_d = 0.0
                 micro = 0
                 if args.dry_run_steps > 0 and step >= args.dry_run_steps:
