@@ -13370,7 +13370,7 @@ static int forward_prefill_chunk_gpu(
             s_pf_pa_init = 1;
         }
         const uint32_t pa_bank_slots = 16U;
-        if (s_pf_pa_en && P >= 256U && P <= 600U && !use_la_m8 && eng->pf_count == 0U &&
+        if (s_pf_pa_en && P >= 256U && P <= 1024U && !use_la_m8 && eng->pf_count == 0U &&
             eng->has_expert_stripe && !eng->draft_cache_only && eng->cfg.toll_margin <= 0.0f) {
             double t_papf = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
             const uint32_t max_pa_banks = 1U;
