@@ -113,6 +113,16 @@ typedef struct {
 _Static_assert(sizeof(sc_exl3_moe_desc_t) == 96, "sc_exl3_moe_desc_t must be 96B");
 
 typedef struct {
+    uint64_t        exp_bda;
+    uint32_t        eid;
+    uint32_t        off;
+    uint32_t        cnt;
+    uint32_t        out_slot_base;
+    const uint16_t *tok_m;
+    const float    *tok_w;
+} sc_exl3_m64_job_t;
+
+typedef struct {
     uint64_t exp_bda;
     uint64_t x_bda;
     uint64_t a_rec_g_bda;
@@ -934,6 +944,8 @@ struct sc_engine {
     bool               exl3_pf_exact_only;
     uint16_t           exl3_m4_eid[4096];
     uint16_t           exl3_m16_eid[4096];
+    sc_exl3_m64_job_t  exl3_m64_jobs[2048];
+    uint32_t           exl3_m64_cnt;
 
     /* CE-8: Optional rank-1 writer projection overlay (.scovl) */
     bool               has_writer_overlay;
@@ -1007,7 +1019,8 @@ struct sc_engine {
     sc_vk_pipeline_t   p_moe_exl3_g[6][3];   /* OP=2 [BITS2 idx][BATCH_M 1,2,4] */
     sc_vk_pipeline_t   p_moe_exl3_d[6][3];   /* OP=3 [BITS2 idx][BATCH_M 1,2,4] */
     sc_vk_pipeline_t   p_moe_pf_exl3_q[2];   /* OP=0 [STAGE 0,1] */
-    sc_vk_pipeline_t   p_moe_pf_exl3_g[6][2];/* OP=1 [BITS2 idx][STAGE 0,1] */
+    sc_vk_pipeline_t   p_moe_pf_exl3_g[6][2];/* OP=1 [BITS2 idx][STAGE 0,1], TM_CFG=16 */
+    sc_vk_pipeline_t   p_moe_pf_exl3_g64[6][2];/* OP=1 [BITS2 idx][STAGE 0,1], TM_CFG=64 */
 
     /* Command buffers & timeline semaphores */
     VkCommandBuffer    comp_cmd[SC_COMP_CMDS];
@@ -5714,14 +5727,17 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
             }
         }
         for (uint32_t stg = 0U; stg < 2U; ++stg) {
-            VkSpecializationMapEntry pe[3] = { { 0, 0U, 4U }, { 1, 4U, 4U }, { 2, 8U, 4U } };
+            VkSpecializationMapEntry pe[4] = { { 0, 0U, 4U }, { 1, 4U, 4U }, { 2, 8U, 4U }, { 3, 12U, 4U } };
             uint32_t qv[3] = { 0U, 6U, stg };
             VkSpecializationInfo qsi = { 3, pe, sizeof(qv), qv };
             LOAD_PIPE(eng->p_moe_pf_exl3_q[stg], "moe_gemm_prefill_exl3.spv", sizeof(pc_moe_pf_exl3_t), 32U, &qsi);
             for (uint32_t bi = 0U; bi < 6U; ++bi) {
-                uint32_t gv[3] = { 1U, k_exl3_bits2[bi], stg };
-                VkSpecializationInfo gsi = { 3, pe, sizeof(gv), gv };
+                uint32_t gv[4] = { 1U, k_exl3_bits2[bi], stg, 16U };
+                uint32_t gv64[4] = { 1U, k_exl3_bits2[bi], stg, 64U };
+                VkSpecializationInfo gsi = { 4, pe, sizeof(gv), gv };
+                VkSpecializationInfo gsi64 = { 4, pe, sizeof(gv64), gv64 };
                 LOAD_PIPE(eng->p_moe_pf_exl3_g[bi][stg], "moe_gemm_prefill_exl3.spv", sizeof(pc_moe_pf_exl3_t), 32U, &gsi);
+                LOAD_PIPE(eng->p_moe_pf_exl3_g64[bi][stg], "moe_gemm_prefill_exl3.spv", sizeof(pc_moe_pf_exl3_t), 32U, &gsi64);
             }
         }
     }
@@ -8447,6 +8463,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
         }
         for (uint32_t stg = 0; stg < 2U; ++stg) {
             sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_pf_exl3_g[bi][stg]);
+            sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_pf_exl3_g64[bi][stg]);
         }
     }
     for (uint32_t c = 0; c < 7U; ++c)
@@ -11827,6 +11844,19 @@ static void build_pf_exp_descs_split(
     while (off < e->cnt) {
         const uint32_t base_m = (uint32_t)e->tok_m[off];
         uint32_t rem = e->cnt - off;
+        if (eng->has_exl3 && !eng->exl3_pf_exact_only && rem > 16U && eng->exl3_m64_cnt < 2048U) {
+            uint32_t win64 = (rem > 64U) ? 64U : rem;
+            sc_exl3_m64_job_t *jb = &eng->exl3_m64_jobs[eng->exl3_m64_cnt++];
+            jb->exp_bda       = g_b;
+            jb->eid           = e->eid;
+            jb->off           = off;
+            jb->cnt           = win64;
+            jb->out_slot_base = e->out_slot_base;
+            jb->tok_m         = e->tok_m;
+            jb->tok_w         = e->tok_w;
+            off += win64;
+            continue;
+        }
         /* Count how many ascending tokens fit within [base_m .. base_m + 255] for 8-bit relative tok_pack */
         uint32_t win16 = 1U;
         uint32_t lim16 = (rem > 16U) ? 16U : rem;
@@ -12205,6 +12235,124 @@ static void cmd_dispatch_pf_exl3_m16(
     }
 }
 
+static void cmd_dispatch_pf_exl3_m64(
+    sc_engine_t             *eng,
+    VkCommandBuffer          cmd,
+    const sc_exl3_m64_job_t *jobs,
+    uint32_t                 n_jobs
+) {
+    if (n_jobs == 0U) return;
+    const uint32_t H = eng->hp.hidden_size;
+    const uint32_t F = eng->hp.moe_ff_dim;
+    const uint32_t il = eng->exl3_pf_cur_layer;
+    const uint64_t out_tok_stride = (uint64_t)H * 4ULL;
+    const uint32_t a_stride_gu = (16U + H + 15U) & ~15U;
+    const uint32_t a_stride_dn = (16U + F + 15U) & ~15U;
+    const uint64_t work_stride = ((uint64_t)(2U * a_stride_gu + a_stride_dn + 2U * F * 4U) * 64ULL + 255ULL) & ~255ULL;
+    const uint32_t chunk_cap = (eng->exl3_work_size / work_stride < 16ULL)
+                             ? (uint32_t)(eng->exl3_work_size / work_stride) : 16U;
+    if (chunk_cap == 0U) return;
+    for (uint32_t off = 0U; off < n_jobs; off += chunk_cap) {
+        uint32_t cnt = n_jobs - off;
+        if (cnt > chunk_cap) cnt = chunk_cap;
+        if (off > 0U) sc_vk_cmd_barrier_compute(cmd);
+        uint32_t gu_cnt[6] = { 0 }, gu_off[6] = { 0 };
+        uint32_t dn_cnt[6] = { 0 }, dn_off[6] = { 0 };
+        uint32_t max_m_all = 1U;
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            uint8_t b = eng->exl3_bits2[il][jobs[off + k].eid];
+            int ig = exl3_b2_idx((uint32_t)(b >> 4));
+            int id = exl3_b2_idx((uint32_t)(b & 0x0FU));
+            if (jobs[off + k].cnt > max_m_all) max_m_all = jobs[off + k].cnt;
+            if (ig >= 0) gu_cnt[ig]++;
+            if (id >= 0) dn_cnt[id]++;
+        }
+        uint32_t gacc = 0U, dacc = 0U;
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            gu_off[bi] = gacc; gacc += gu_cnt[bi];
+            dn_off[bi] = dacc; dacc += dn_cnt[bi];
+        }
+        VkDeviceAddress d_gu_bda = 0ULL, d_dn_bda = 0ULL, rw_bda0 = 0ULL, ti_bda0 = 0ULL;
+        sc_exl3_pf_desc_t *d_gu = (sc_exl3_pf_desc_t *)exl3_alloc_desc(eng, (uint64_t)cnt * sizeof(sc_exl3_pf_desc_t), &d_gu_bda);
+        sc_exl3_pf_desc_t *d_dn = (sc_exl3_pf_desc_t *)exl3_alloc_desc(eng, (uint64_t)cnt * sizeof(sc_exl3_pf_desc_t), &d_dn_bda);
+        float *rw_ptr    = (float *)exl3_alloc_desc(eng, (uint64_t)cnt * 64ULL * sizeof(float), &rw_bda0);
+        uint32_t *ti_ptr = (uint32_t *)exl3_alloc_desc(eng, (uint64_t)cnt * 64ULL * sizeof(uint32_t), &ti_bda0);
+        if (!d_gu || !d_dn || !rw_ptr || !ti_ptr) return;
+        uint32_t gu_cur[6], dn_cur[6];
+        memcpy(gu_cur, gu_off, sizeof(gu_cur));
+        memcpy(dn_cur, dn_off, sizeof(dn_cur));
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            const sc_exl3_m64_job_t *jb = &jobs[off + k];
+            uint8_t b = eng->exl3_bits2[il][jb->eid];
+            uint32_t b2_gu = (uint32_t)(b >> 4);
+            uint32_t b2_dn = (uint32_t)(b & 0x0FU);
+            int ig = exl3_b2_idx(b2_gu);
+            int id = exl3_b2_idx(b2_dn);
+            if (ig < 0 || id < 0) continue;
+            float *rw_k    = rw_ptr + (size_t)k * 64U;
+            uint32_t *ti_k = ti_ptr + (size_t)k * 64U;
+            for (uint32_t m = 0U; m < jb->cnt; ++m) {
+                ti_k[m] = (uint32_t)jb->tok_m[jb->off + m];
+                rw_k[m] = jb->tok_w[jb->off + m];
+            }
+            VkDeviceAddress tidx_bda = ti_bda0 + (uint64_t)k * 64ULL * sizeof(uint32_t);
+            VkDeviceAddress wb = eng->bda_exl3_work + (uint64_t)k * work_stride;
+            VkDeviceAddress a_g = wb;
+            VkDeviceAddress a_u = a_g + 64ULL * a_stride_gu;
+            VkDeviceAddress a_d = a_u + 64ULL * a_stride_gu;
+            VkDeviceAddress g_o = a_d + 64ULL * a_stride_dn;
+            VkDeviceAddress u_o = g_o + 64ULL * F * 4ULL;
+            sc_exl3_pf_desc_t pd;
+            memset(&pd, 0, sizeof(pd));
+            pd.exp_bda     = jb->exp_bda;
+            pd.x_bda       = eng->bda_exl3_pf_cur;
+            pd.a_rec_g_bda = a_g;
+            pd.a_rec_u_bda = a_u;
+            pd.gate_bda    = g_o;
+            pd.up_bda      = u_o;
+            pd.out_bda     = eng->bda_pf_moe_exp + (uint64_t)(jb->out_slot_base + jb->off) * out_tok_stride;
+            pd.rw_bda      = rw_bda0 + (uint64_t)k * 64ULL * sizeof(float);
+            pd.M           = jb->cnt;
+            pd.b2_gu       = b2_gu;
+            pd.b2_dn       = b2_dn;
+            pd.a_stride    = a_stride_gu;
+            pd.tok_off     = 2U;
+            pd.pad0        = (uint32_t)(tidx_bda & 0xFFFFFFFFULL);
+            pd.pad1        = (uint32_t)(tidx_bda >> 32);
+            d_gu[gu_cur[ig]++] = pd;
+            pd.a_rec_g_bda = a_d;
+            pd.a_rec_u_bda = 0ULL;
+            pd.a_stride    = a_stride_dn;
+            pd.tok_off     = 0U;
+            d_dn[dn_cur[id]++] = pd;
+        }
+        cmd_barrier_host_to_gpu(cmd);
+        pc_moe_pf_exl3_t pq0 = { .desc_bda = d_gu_bda, .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_q[0], &pq0, max_m_all, cnt, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            if (gu_cnt[bi] == 0U) continue;
+            pc_moe_pf_exl3_t pg = {
+                .desc_bda = d_gu_bda + (uint64_t)gu_off[bi] * sizeof(sc_exl3_pf_desc_t),
+                .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_g64[bi][0], &pg, F / 128U, gu_cnt[bi], 2U);
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+        pc_moe_pf_exl3_t pq1 = { .desc_bda = d_dn_bda, .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_q[1], &pq1, max_m_all, cnt, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            if (dn_cnt[bi] == 0U) continue;
+            pc_moe_pf_exl3_t pd = {
+                .desc_bda = d_dn_bda + (uint64_t)dn_off[bi] * sizeof(sc_exl3_pf_desc_t),
+                .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_g64[bi][1], &pd, H / 128U, dn_cnt[bi], 1U);
+        }
+    }
+}
+
 static void dispatch_pf_descs_classes(
     sc_engine_t       *eng,
     VkCommandBuffer    cmd,
@@ -12227,6 +12375,12 @@ static void dispatch_pf_descs_classes(
         if (m16_cnt[0] > 0U) {
             if (prev) sc_vk_cmd_barrier_compute(cmd);
             cmd_dispatch_pf_exl3_m16(eng, cmd, gdescs_base + m16_off[0], m16_off[0], m16_cnt[0]);
+            prev = true;
+        }
+        if (eng->exl3_m64_cnt > 0U) {
+            if (prev) sc_vk_cmd_barrier_compute(cmd);
+            cmd_dispatch_pf_exl3_m64(eng, cmd, eng->exl3_m64_jobs, eng->exl3_m64_cnt);
+            eng->exl3_m64_cnt = 0U;
         }
         return;
     }
@@ -13502,6 +13656,7 @@ static int forward_prefill_chunk_gpu(
         uint32_t df2_refs_start = eng->df2_step_refs_n;
         eng->exl3_pf_cur_layer = il;
         eng->exl3_pf_exact_only = (P <= SC_SPEC_MAX_VERIFY_M);
+        eng->exl3_m64_cnt = 0U;
         for (uint32_t u = 0U; u < n_exps; ++u) {
             exps[u].out_slot_base = cur_slot;
             cur_slot += exps[u].cnt;
@@ -13929,7 +14084,7 @@ static int forward_prefill_chunk_gpu(
         uint64_t wave_a_val  = 0ULL;
         uint64_t t2_last_val = 0ULL;
         uint64_t comp_tail   = 0ULL;
-        if (wa_cnt[0] > 0U || gwa_cnt[0] > 0U || wa_cnt[1] > 0U || gwa_cnt[1] > 0U || shexp_fused) {
+        if (wa_cnt[0] > 0U || gwa_cnt[0] > 0U || wa_cnt[1] > 0U || gwa_cnt[1] > 0U || eng->exl3_m64_cnt > 0U || shexp_fused) {
             cmd = comp_begin(eng);
             if (shexp_fused) {
                 const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (hp->moe_ff_dim > 512U ? hp->moe_ff_dim : 512U) * 4ULL;
@@ -14275,7 +14430,7 @@ static int forward_prefill_chunk_gpu(
                 wb_cnt[q2p]  = desc_used  - wb_off[q2p];
                 gwb_cnt[q2p] = gdesc_used - gwb_off[q2p];
             }
-            bool bank_has_work = (wb_cnt[0] > 0U || gwb_cnt[0] > 0U || wb_cnt[1] > 0U || gwb_cnt[1] > 0U);
+            bool bank_has_work = (wb_cnt[0] > 0U || gwb_cnt[0] > 0U || wb_cnt[1] > 0U || gwb_cnt[1] > 0U || eng->exl3_m64_cnt > 0U);
             sc_pending_promo_t promos[PF_MAX_PER_BANK];
             uint32_t n_promos = 0U;
             if (bank_has_work) {

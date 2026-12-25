@@ -203,7 +203,13 @@ void main() {
         uint nblk = K >> 7u; /* 16 for 2048, 4 for 512 */
         vec4 xbuf[4];
         if (STAGE == 0u) {
-            uint xtok = (desc.tok_off != 0u) ? ((desc.tok_pack[tok >> 2u] >> ((tok & 3u) * 8u)) & 0xFFu) : tok;
+            uint xtok = tok;
+            if (desc.tok_off == 1u) {
+                xtok = (desc.tok_pack[tok >> 2u] >> ((tok & 3u) * 8u)) & 0xFFu;
+            } else if (desc.tok_off == 2u) {
+                uint64_t tidx_bda = uint64_t(desc.pad0) | (uint64_t(desc.pad1) << 32ul);
+                xtok = U32Buf(tidx_bda).d[tok];
+            }
             F32Vec4Buf X = F32Vec4Buf(desc.x_bda + uint64_t(xtok) * uint64_t(K) * 4ul);
             for (uint i = 0u; i < 4u; ++i) {
                 uint blk = sg + i * 8u;
@@ -406,35 +412,29 @@ void main() {
                 acc[0][0][6] += dotPacked4x8EXT(aq03, wq00); acc[0][0][7] += dotPacked4x8EXT(aq03, wq01);
             }
         } else {
-            [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
-                int wq00 = int(Wp[(cBase +  0u) * KP_U32 + kk]);
-                int wq01 = int(Wp[(cBase +  1u) * KP_U32 + kk]);
-                int wq10 = int(Wp[(cBase + 16u) * KP_U32 + kk]);
-                int wq11 = int(Wp[(cBase + 17u) * KP_U32 + kk]);
-                int aq00 = int(Ap[(tBaseSt +  0u) * KP_U32 + kk]);
-                int aq01 = int(Ap[(tBaseSt +  1u) * KP_U32 + kk]);
-                int aq02 = int(Ap[(tBaseSt +  2u) * KP_U32 + kk]);
-                int aq03 = int(Ap[(tBaseSt +  3u) * KP_U32 + kk]);
-                int aq10 = int(Ap[(tBaseSt + 16u) * KP_U32 + kk]);
-                int aq11 = int(Ap[(tBaseSt + 17u) * KP_U32 + kk]);
-                int aq12 = int(Ap[(tBaseSt + 18u) * KP_U32 + kk]);
-                int aq13 = int(Ap[(tBaseSt + 19u) * KP_U32 + kk]);
-                acc[0][0][0] += dotPacked4x8EXT(aq00, wq00); acc[0][0][1] += dotPacked4x8EXT(aq00, wq01);
-                acc[0][0][2] += dotPacked4x8EXT(aq01, wq00); acc[0][0][3] += dotPacked4x8EXT(aq01, wq01);
-                acc[0][0][4] += dotPacked4x8EXT(aq02, wq00); acc[0][0][5] += dotPacked4x8EXT(aq02, wq01);
-                acc[0][0][6] += dotPacked4x8EXT(aq03, wq00); acc[0][0][7] += dotPacked4x8EXT(aq03, wq01);
-                acc[1][0][0] += dotPacked4x8EXT(aq00, wq10); acc[1][0][1] += dotPacked4x8EXT(aq00, wq11);
-                acc[1][0][2] += dotPacked4x8EXT(aq01, wq10); acc[1][0][3] += dotPacked4x8EXT(aq01, wq11);
-                acc[1][0][4] += dotPacked4x8EXT(aq02, wq10); acc[1][0][5] += dotPacked4x8EXT(aq02, wq11);
-                acc[1][0][6] += dotPacked4x8EXT(aq03, wq10); acc[1][0][7] += dotPacked4x8EXT(aq03, wq11);
-                acc[0][1][0] += dotPacked4x8EXT(aq10, wq00); acc[0][1][1] += dotPacked4x8EXT(aq10, wq01);
-                acc[0][1][2] += dotPacked4x8EXT(aq11, wq00); acc[0][1][3] += dotPacked4x8EXT(aq11, wq01);
-                acc[0][1][4] += dotPacked4x8EXT(aq12, wq00); acc[0][1][5] += dotPacked4x8EXT(aq12, wq01);
-                acc[0][1][6] += dotPacked4x8EXT(aq13, wq00); acc[0][1][7] += dotPacked4x8EXT(aq13, wq01);
-                acc[1][1][0] += dotPacked4x8EXT(aq10, wq10); acc[1][1][1] += dotPacked4x8EXT(aq10, wq11);
-                acc[1][1][2] += dotPacked4x8EXT(aq11, wq10); acc[1][1][3] += dotPacked4x8EXT(aq11, wq11);
-                acc[1][1][4] += dotPacked4x8EXT(aq12, wq10); acc[1][1][5] += dotPacked4x8EXT(aq12, wq11);
-                acc[1][1][6] += dotPacked4x8EXT(aq13, wq10); acc[1][1][7] += dotPacked4x8EXT(aq13, wq11);
+            [[unroll]] for (uint kk = 0u; kk < 16u; kk += 4u) {
+                uvec4 wq00 = uvec4(Wp[(cBase+ 0u)*KP_U32+kk], Wp[(cBase+ 0u)*KP_U32+kk+1u], Wp[(cBase+ 0u)*KP_U32+kk+2u], Wp[(cBase+ 0u)*KP_U32+kk+3u]);
+                uvec4 wq01 = uvec4(Wp[(cBase+ 1u)*KP_U32+kk], Wp[(cBase+ 1u)*KP_U32+kk+1u], Wp[(cBase+ 1u)*KP_U32+kk+2u], Wp[(cBase+ 1u)*KP_U32+kk+3u]);
+                uvec4 wq10 = uvec4(Wp[(cBase+16u)*KP_U32+kk], Wp[(cBase+16u)*KP_U32+kk+1u], Wp[(cBase+16u)*KP_U32+kk+2u], Wp[(cBase+16u)*KP_U32+kk+3u]);
+                uvec4 wq11 = uvec4(Wp[(cBase+17u)*KP_U32+kk], Wp[(cBase+17u)*KP_U32+kk+1u], Wp[(cBase+17u)*KP_U32+kk+2u], Wp[(cBase+17u)*KP_U32+kk+3u]);
+                uvec4 aq00 = uvec4(Ap[(tBaseSt+ 0u)*KP_U32+kk], Ap[(tBaseSt+ 0u)*KP_U32+kk+1u], Ap[(tBaseSt+ 0u)*KP_U32+kk+2u], Ap[(tBaseSt+ 0u)*KP_U32+kk+3u]);
+                uvec4 aq01 = uvec4(Ap[(tBaseSt+ 1u)*KP_U32+kk], Ap[(tBaseSt+ 1u)*KP_U32+kk+1u], Ap[(tBaseSt+ 1u)*KP_U32+kk+2u], Ap[(tBaseSt+ 1u)*KP_U32+kk+3u]);
+                uvec4 aq02 = uvec4(Ap[(tBaseSt+ 2u)*KP_U32+kk], Ap[(tBaseSt+ 2u)*KP_U32+kk+1u], Ap[(tBaseSt+ 2u)*KP_U32+kk+2u], Ap[(tBaseSt+ 2u)*KP_U32+kk+3u]);
+                uvec4 aq03 = uvec4(Ap[(tBaseSt+ 3u)*KP_U32+kk], Ap[(tBaseSt+ 3u)*KP_U32+kk+1u], Ap[(tBaseSt+ 3u)*KP_U32+kk+2u], Ap[(tBaseSt+ 3u)*KP_U32+kk+3u]);
+                uvec4 aq10 = uvec4(Ap[(tBaseSt+16u)*KP_U32+kk], Ap[(tBaseSt+16u)*KP_U32+kk+1u], Ap[(tBaseSt+16u)*KP_U32+kk+2u], Ap[(tBaseSt+16u)*KP_U32+kk+3u]);
+                uvec4 aq11 = uvec4(Ap[(tBaseSt+17u)*KP_U32+kk], Ap[(tBaseSt+17u)*KP_U32+kk+1u], Ap[(tBaseSt+17u)*KP_U32+kk+2u], Ap[(tBaseSt+17u)*KP_U32+kk+3u]);
+                uvec4 aq12 = uvec4(Ap[(tBaseSt+18u)*KP_U32+kk], Ap[(tBaseSt+18u)*KP_U32+kk+1u], Ap[(tBaseSt+18u)*KP_U32+kk+2u], Ap[(tBaseSt+18u)*KP_U32+kk+3u]);
+                uvec4 aq13 = uvec4(Ap[(tBaseSt+19u)*KP_U32+kk], Ap[(tBaseSt+19u)*KP_U32+kk+1u], Ap[(tBaseSt+19u)*KP_U32+kk+2u], Ap[(tBaseSt+19u)*KP_U32+kk+3u]);
+                #define D4(a,b) (dotPacked4x8EXT(int((a).x),int((b).x))+dotPacked4x8EXT(int((a).y),int((b).y))+dotPacked4x8EXT(int((a).z),int((b).z))+dotPacked4x8EXT(int((a).w),int((b).w)))
+                acc[0][0][0]+=D4(aq00,wq00); acc[0][0][1]+=D4(aq00,wq01); acc[0][0][2]+=D4(aq01,wq00); acc[0][0][3]+=D4(aq01,wq01);
+                acc[0][0][4]+=D4(aq02,wq00); acc[0][0][5]+=D4(aq02,wq01); acc[0][0][6]+=D4(aq03,wq00); acc[0][0][7]+=D4(aq03,wq01);
+                acc[1][0][0]+=D4(aq00,wq10); acc[1][0][1]+=D4(aq00,wq11); acc[1][0][2]+=D4(aq01,wq10); acc[1][0][3]+=D4(aq01,wq11);
+                acc[1][0][4]+=D4(aq02,wq10); acc[1][0][5]+=D4(aq02,wq11); acc[1][0][6]+=D4(aq03,wq10); acc[1][0][7]+=D4(aq03,wq11);
+                acc[0][1][0]+=D4(aq10,wq00); acc[0][1][1]+=D4(aq10,wq01); acc[0][1][2]+=D4(aq11,wq00); acc[0][1][3]+=D4(aq11,wq01);
+                acc[0][1][4]+=D4(aq12,wq00); acc[0][1][5]+=D4(aq12,wq01); acc[0][1][6]+=D4(aq13,wq00); acc[0][1][7]+=D4(aq13,wq01);
+                acc[1][1][0]+=D4(aq10,wq10); acc[1][1][1]+=D4(aq10,wq11); acc[1][1][2]+=D4(aq11,wq10); acc[1][1][3]+=D4(aq11,wq11);
+                acc[1][1][4]+=D4(aq12,wq10); acc[1][1][5]+=D4(aq12,wq11); acc[1][1][6]+=D4(aq13,wq10); acc[1][1][7]+=D4(aq13,wq11);
+                #undef D4
             }
         }
     }

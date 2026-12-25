@@ -410,6 +410,83 @@ int main(int argc, char **argv) {
         free(xg); free(ref);
     }
 
+    /* 3b. moe_gemm_prefill_exl3.spv TM_CFG=64 (M=64 & M=47, tok_off=2, all 6 bitrates) */
+    {
+        const uint32_t H = 2048U, F = 512U;
+        static const uint32_t b2s[6] = { 4U, 5U, 6U, 7U, 8U, 10U };
+        static const uint32_t ms[2]  = { 64U, 47U };
+        uint32_t a_gu = (16U + H + 15U) & ~15U, a_dn = (16U + F + 15U) & ~15U;
+        uint8_t *x_pool = base + 0x900000;
+        uint8_t *blob   = base + 0xB00000;
+        uint8_t *out_b  = base + 0x1000000;
+        float   *rw_b   = (float *)(base + 0x1100000);
+        uint32_t *tidx  = (uint32_t *)(base + 0x1100800);
+        exl3_pf_desc_t *d0 = (exl3_pf_desc_t *)(base + 0x1101000);
+        exl3_pf_desc_t *d1 = (exl3_pf_desc_t *)(base + 0x1102000);
+        float *xg  = (float *)malloc(64U * H * sizeof(float));
+        float *ref = (float *)malloc(64U * H * sizeof(float));
+        for (uint32_t i = 0U; i < 256U * H; ++i) ((float *)x_pool)[i] = rng_f32() * 0.2f;
+        snprintf(spv, sizeof(spv), "%s/moe_gemm_prefill_exl3.spv", spv_dir);
+        VkSpecializationMapEntry e3[3] = { {0,0,4},{1,4,4},{2,8,4} };
+        VkSpecializationMapEntry e4[4] = { {0,0,4},{1,4,4},{2,8,4},{3,12,4} };
+        uint32_t qv0[3] = {0,6,0}, qv1[3] = {0,6,1};
+        VkSpecializationInfo sq0 = {3,e3,12,qv0}, sq1 = {3,e3,12,qv1};
+        sc_vk_pipeline_t pq0, pq1;
+        sc_vk_pipeline_create_file(&ctx, spv, sizeof(pc_moe_pf_exl3_t), 32U, &sq0, &pq0);
+        sc_vk_pipeline_create_file(&ctx, spv, sizeof(pc_moe_pf_exl3_t), 32U, &sq1, &pq1);
+        for (uint32_t mi = 0U; mi < 2U; ++mi) {
+            uint32_t M = ms[mi];
+            for (uint32_t m = 0U; m < M; ++m) {
+                uint32_t src = (m * 3U + 5U) & 255U;
+                tidx[m] = src;
+                rw_b[m] = 0.04f + 0.007f * (float)m;
+                memcpy(xg + (size_t)m * H, (float *)x_pool + (size_t)src * H, H * sizeof(float));
+            }
+            for (uint32_t bi = 0U; bi < 6U; ++bi) {
+                uint32_t b2 = b2s[bi];
+                uint32_t sz_gu = b2 * 65536U, sz_dn = b2 * 65536U;
+                fill_rand_f16((uint16_t *)(blob + 0), H, 0.05f); fill_rand_f16((uint16_t *)(blob + 4096), F, 0.50f);
+                fill_rand_f16((uint16_t *)(blob + 5120), H, 0.05f); fill_rand_f16((uint16_t *)(blob + 9216), F, 0.50f);
+                fill_rand_f16((uint16_t *)(blob + 10240), F, 0.05f); fill_rand_f16((uint16_t *)(blob + 11264), H, 0.50f);
+                fill_rand_u32((uint32_t *)(blob + 16384), (2ULL * sz_gu + sz_dn) / 4ULL);
+                memset(d0, 0, sizeof(*d0)); memset(d1, 0, sizeof(*d1));
+                uint64_t tidx_bda = bda + 0x1100800ULL;
+                d0->exp_bda = bda + 0xB00000; d0->x_bda = bda + 0x900000;
+                d0->a_rec_g_bda = bda + 0xD80000; d0->a_rec_u_bda = bda + 0xD80000 + 64ULL * a_gu;
+                d0->gate_bda = bda + 0xE00000; d0->up_bda = bda + 0xE40000;
+                d0->out_bda = bda + 0x1000000; d0->rw_bda = bda + 0x1100000;
+                d0->M = M; d0->b2_gu = b2; d0->b2_dn = b2; d0->a_stride = a_gu; d0->tok_off = 2U;
+                d0->pad0 = (uint32_t)(tidx_bda & 0xFFFFFFFFULL);
+                d0->pad1 = (uint32_t)(tidx_bda >> 32);
+                *d1 = *d0; d1->a_rec_g_bda = bda + 0xDD0000; d1->a_rec_u_bda = 0ULL; d1->a_stride = a_dn; d1->tok_off = 0U;
+                uint32_t g0[4] = {1,b2,0,64}, g1[4] = {1,b2,1,64};
+                VkSpecializationInfo sg0 = {4,e4,16,g0}, sg1 = {4,e4,16,g1};
+                sc_vk_pipeline_t pg0, pg1;
+                sc_vk_pipeline_create_file(&ctx, spv, sizeof(pc_moe_pf_exl3_t), 32U, &sg0, &pg0);
+                sc_vk_pipeline_create_file(&ctx, spv, sizeof(pc_moe_pf_exl3_t), 32U, &sg1, &pg1);
+                pc_moe_pf_exl3_t pc0 = { bda + 0x1101000, H, F, 0U, 0U }, pc1 = { bda + 0x1102000, H, F, 0U, 0U };
+                vkResetCommandBuffer(cmd, 0); sc_vk_cmd_begin_one_time(cmd);
+                sc_vk_cmd_dispatch(cmd, &pq0, &pc0, M, 1U, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
+                sc_vk_cmd_dispatch(cmd, &pg0, &pc0, F / 128U, 1U, 2U);
+                sc_vk_cmd_barrier_compute(cmd);
+                sc_vk_cmd_dispatch(cmd, &pq1, &pc1, M, 1U, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
+                sc_vk_cmd_dispatch(cmd, &pg1, &pc1, H / 128U, 1U, 1U);
+                submit_and_wait(&ctx, cmd);
+                cpu_exl3_expert_ref(xg, blob, M, H, F, b2, b2, rw_b, ref);
+                double mx = 0.0, rel = 0.0;
+                err_metrics(ref, (float *)out_b, M * H, &mx, &rel);
+                bool ok = (rel < 2e-2);
+                printf("[moe_pf_exl3_64]  b2=%2u M=%u max_abs=%.3e rel_rmse=%.3e %s\n", b2, M, mx, rel, ok ? "PASS" : "FAIL");
+                if (!ok) fails++;
+                sc_vk_pipeline_destroy(&ctx, &pg0); sc_vk_pipeline_destroy(&ctx, &pg1);
+            }
+        }
+        sc_vk_pipeline_destroy(&ctx, &pq0); sc_vk_pipeline_destroy(&ctx, &pq1);
+        free(xg); free(ref);
+    }
+
     /* 4. writer_overlay.spv (D=2048, M=4, scale=1.8) */
     {
         const uint32_t D = 2048U, M = 4U;
