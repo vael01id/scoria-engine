@@ -19,9 +19,10 @@
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(constant_id = 0) const uint OP    = 1u;
-layout(constant_id = 1) const uint BITS2 = 6u;
-layout(constant_id = 2) const uint STAGE = 0u;
+layout(constant_id = 0) const uint OP     = 1u;
+layout(constant_id = 1) const uint BITS2  = 6u;
+layout(constant_id = 2) const uint STAGE  = 0u;
+layout(constant_id = 3) const uint TM_CFG = 16u; /* 16 (M<=16 packed) or 64 */
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16Buf {
     uint16_t d[];
@@ -249,7 +250,8 @@ void main() {
     uint64_t svBda = desc.exp_bda + (is_down ? OFF_D_SVH : (is_up ? OFF_U_SVH : OFF_G_SVH));
     uint64_t yBda  = is_down ? desc.out_bda : (is_up ? desc.up_bda : desc.gate_bda);
 
-    if (tid < TM) {
+    uint tm_lim = (TM_CFG == 16u) ? 16u : TM;
+    if (tid < tm_lim) {
         uint gTok = t0 + min(tid, nt - 1u);
         uint64_t ab = aBase + uint64_t(gTok) * uint64_t(desc.a_stride);
         tokSc[tid]   = (tid < nt) ? (F32Buf(ab).d[0] * MUL1_I8_SCALE) : 0.0;
@@ -257,10 +259,10 @@ void main() {
         tokRw[tid]   = (tid < nt && is_down) ? F32Buf(desc.rw_bda).d[gTok] : 1.0;
     }
 
-    uint sgN     = sg & 3u;
-    uint sgM     = sg >> 2u;
+    uint sgN     = (TM_CFG == 16u) ? sg : (sg & 3u);
+    uint sgM     = (TM_CFG == 16u) ? 0u : (sg >> 2u);
     uint cLoc    = (lane & 7u) * 2u;
-    uint cBase   = sgN * 32u + cLoc;
+    uint cBase   = (TM_CFG == 16u) ? (sg * 16u + cLoc) : (sgN * 32u + cLoc);
     uint tLoc    = (lane >> 3u) * 4u;
     uint tBaseSt = sgM * 32u + tLoc;
 
@@ -326,9 +328,11 @@ void main() {
 
     for (uint kt = 0u; kt < KT; kt += 4u) {
         if (kt > 0u) barrier();
-        uvec4 xa0 = ok0 ? U32Vec4Buf(xBase0 + uint64_t(kt * 16u)).d[0] : uvec4(0u);
-        uint d0 = lr * KP_U32 + lq * 4u;
-        Ap[d0 + 0u] = xa0.x; Ap[d0 + 1u] = xa0.y; Ap[d0 + 2u] = xa0.z; Ap[d0 + 3u] = xa0.w;
+        if (TM_CFG != 16u || lr < 16u) {
+            uvec4 xa0 = ok0 ? U32Vec4Buf(xBase0 + uint64_t(kt * 16u)).d[0] : uvec4(0u);
+            uint d0 = lr * KP_U32 + lq * 4u;
+            Ap[d0 + 0u] = xa0.x; Ap[d0 + 1u] = xa0.y; Ap[d0 + 2u] = xa0.z; Ap[d0 + 3u] = xa0.w;
+        }
 
         [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
             U32Buf Tbuf = U32Buf(wTileBase + uint64_t(kt + kti) * kTileStepBytes);
@@ -388,35 +392,50 @@ void main() {
         }
         barrier();
 
-        [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
-            int wq00 = int(Wp[(cBase +  0u) * KP_U32 + kk]);
-            int wq01 = int(Wp[(cBase +  1u) * KP_U32 + kk]);
-            int wq10 = int(Wp[(cBase + 16u) * KP_U32 + kk]);
-            int wq11 = int(Wp[(cBase + 17u) * KP_U32 + kk]);
-            int aq00 = int(Ap[(tBaseSt +  0u) * KP_U32 + kk]);
-            int aq01 = int(Ap[(tBaseSt +  1u) * KP_U32 + kk]);
-            int aq02 = int(Ap[(tBaseSt +  2u) * KP_U32 + kk]);
-            int aq03 = int(Ap[(tBaseSt +  3u) * KP_U32 + kk]);
-            int aq10 = int(Ap[(tBaseSt + 16u) * KP_U32 + kk]);
-            int aq11 = int(Ap[(tBaseSt + 17u) * KP_U32 + kk]);
-            int aq12 = int(Ap[(tBaseSt + 18u) * KP_U32 + kk]);
-            int aq13 = int(Ap[(tBaseSt + 19u) * KP_U32 + kk]);
-            acc[0][0][0] += dotPacked4x8EXT(aq00, wq00); acc[0][0][1] += dotPacked4x8EXT(aq00, wq01);
-            acc[0][0][2] += dotPacked4x8EXT(aq01, wq00); acc[0][0][3] += dotPacked4x8EXT(aq01, wq01);
-            acc[0][0][4] += dotPacked4x8EXT(aq02, wq00); acc[0][0][5] += dotPacked4x8EXT(aq02, wq01);
-            acc[0][0][6] += dotPacked4x8EXT(aq03, wq00); acc[0][0][7] += dotPacked4x8EXT(aq03, wq01);
-            acc[1][0][0] += dotPacked4x8EXT(aq00, wq10); acc[1][0][1] += dotPacked4x8EXT(aq00, wq11);
-            acc[1][0][2] += dotPacked4x8EXT(aq01, wq10); acc[1][0][3] += dotPacked4x8EXT(aq01, wq11);
-            acc[1][0][4] += dotPacked4x8EXT(aq02, wq10); acc[1][0][5] += dotPacked4x8EXT(aq02, wq11);
-            acc[1][0][6] += dotPacked4x8EXT(aq03, wq10); acc[1][0][7] += dotPacked4x8EXT(aq03, wq11);
-            acc[0][1][0] += dotPacked4x8EXT(aq10, wq00); acc[0][1][1] += dotPacked4x8EXT(aq10, wq01);
-            acc[0][1][2] += dotPacked4x8EXT(aq11, wq00); acc[0][1][3] += dotPacked4x8EXT(aq11, wq01);
-            acc[0][1][4] += dotPacked4x8EXT(aq12, wq00); acc[0][1][5] += dotPacked4x8EXT(aq12, wq01);
-            acc[0][1][6] += dotPacked4x8EXT(aq13, wq00); acc[0][1][7] += dotPacked4x8EXT(aq13, wq01);
-            acc[1][1][0] += dotPacked4x8EXT(aq10, wq10); acc[1][1][1] += dotPacked4x8EXT(aq10, wq11);
-            acc[1][1][2] += dotPacked4x8EXT(aq11, wq10); acc[1][1][3] += dotPacked4x8EXT(aq11, wq11);
-            acc[1][1][4] += dotPacked4x8EXT(aq12, wq10); acc[1][1][5] += dotPacked4x8EXT(aq12, wq11);
-            acc[1][1][6] += dotPacked4x8EXT(aq13, wq10); acc[1][1][7] += dotPacked4x8EXT(aq13, wq11);
+        if (TM_CFG == 16u) {
+            [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+                int wq00 = int(Wp[(cBase +  0u) * KP_U32 + kk]);
+                int wq01 = int(Wp[(cBase +  1u) * KP_U32 + kk]);
+                int aq00 = int(Ap[(tBaseSt +  0u) * KP_U32 + kk]);
+                int aq01 = int(Ap[(tBaseSt +  1u) * KP_U32 + kk]);
+                int aq02 = int(Ap[(tBaseSt +  2u) * KP_U32 + kk]);
+                int aq03 = int(Ap[(tBaseSt +  3u) * KP_U32 + kk]);
+                acc[0][0][0] += dotPacked4x8EXT(aq00, wq00); acc[0][0][1] += dotPacked4x8EXT(aq00, wq01);
+                acc[0][0][2] += dotPacked4x8EXT(aq01, wq00); acc[0][0][3] += dotPacked4x8EXT(aq01, wq01);
+                acc[0][0][4] += dotPacked4x8EXT(aq02, wq00); acc[0][0][5] += dotPacked4x8EXT(aq02, wq01);
+                acc[0][0][6] += dotPacked4x8EXT(aq03, wq00); acc[0][0][7] += dotPacked4x8EXT(aq03, wq01);
+            }
+        } else {
+            [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+                int wq00 = int(Wp[(cBase +  0u) * KP_U32 + kk]);
+                int wq01 = int(Wp[(cBase +  1u) * KP_U32 + kk]);
+                int wq10 = int(Wp[(cBase + 16u) * KP_U32 + kk]);
+                int wq11 = int(Wp[(cBase + 17u) * KP_U32 + kk]);
+                int aq00 = int(Ap[(tBaseSt +  0u) * KP_U32 + kk]);
+                int aq01 = int(Ap[(tBaseSt +  1u) * KP_U32 + kk]);
+                int aq02 = int(Ap[(tBaseSt +  2u) * KP_U32 + kk]);
+                int aq03 = int(Ap[(tBaseSt +  3u) * KP_U32 + kk]);
+                int aq10 = int(Ap[(tBaseSt + 16u) * KP_U32 + kk]);
+                int aq11 = int(Ap[(tBaseSt + 17u) * KP_U32 + kk]);
+                int aq12 = int(Ap[(tBaseSt + 18u) * KP_U32 + kk]);
+                int aq13 = int(Ap[(tBaseSt + 19u) * KP_U32 + kk]);
+                acc[0][0][0] += dotPacked4x8EXT(aq00, wq00); acc[0][0][1] += dotPacked4x8EXT(aq00, wq01);
+                acc[0][0][2] += dotPacked4x8EXT(aq01, wq00); acc[0][0][3] += dotPacked4x8EXT(aq01, wq01);
+                acc[0][0][4] += dotPacked4x8EXT(aq02, wq00); acc[0][0][5] += dotPacked4x8EXT(aq02, wq01);
+                acc[0][0][6] += dotPacked4x8EXT(aq03, wq00); acc[0][0][7] += dotPacked4x8EXT(aq03, wq01);
+                acc[1][0][0] += dotPacked4x8EXT(aq00, wq10); acc[1][0][1] += dotPacked4x8EXT(aq00, wq11);
+                acc[1][0][2] += dotPacked4x8EXT(aq01, wq10); acc[1][0][3] += dotPacked4x8EXT(aq01, wq11);
+                acc[1][0][4] += dotPacked4x8EXT(aq02, wq10); acc[1][0][5] += dotPacked4x8EXT(aq02, wq11);
+                acc[1][0][6] += dotPacked4x8EXT(aq03, wq10); acc[1][0][7] += dotPacked4x8EXT(aq03, wq11);
+                acc[0][1][0] += dotPacked4x8EXT(aq10, wq00); acc[0][1][1] += dotPacked4x8EXT(aq10, wq01);
+                acc[0][1][2] += dotPacked4x8EXT(aq11, wq00); acc[0][1][3] += dotPacked4x8EXT(aq11, wq01);
+                acc[0][1][4] += dotPacked4x8EXT(aq12, wq00); acc[0][1][5] += dotPacked4x8EXT(aq12, wq01);
+                acc[0][1][6] += dotPacked4x8EXT(aq13, wq00); acc[0][1][7] += dotPacked4x8EXT(aq13, wq01);
+                acc[1][1][0] += dotPacked4x8EXT(aq10, wq10); acc[1][1][1] += dotPacked4x8EXT(aq10, wq11);
+                acc[1][1][2] += dotPacked4x8EXT(aq11, wq10); acc[1][1][3] += dotPacked4x8EXT(aq11, wq11);
+                acc[1][1][4] += dotPacked4x8EXT(aq12, wq10); acc[1][1][5] += dotPacked4x8EXT(aq12, wq11);
+                acc[1][1][6] += dotPacked4x8EXT(aq13, wq10); acc[1][1][7] += dotPacked4x8EXT(aq13, wq11);
+            }
         }
     }
 
@@ -425,11 +444,17 @@ void main() {
     vec4 sv = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
 
     [[unroll]] for (uint sm = 0u; sm < 2u; ++sm) {
-        if (sm * 32u >= nt) break;
+        if (sm * 32u >= nt || (TM_CFG == 16u && sm > 0u)) break;
         [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-            if (sm * 32u + i * 16u >= nt) break;
+            if (sm * 32u + i * 16u >= nt || (TM_CFG == 16u && i > 0u)) break;
             barrier();
-            if (sgM == sm) {
+            if (TM_CFG == 16u) {
+                [[unroll]] for (uint q = 0u; q < 4u; ++q)
+                    [[unroll]] for (uint pp = 0u; pp < 2u; ++pp) {
+                        uint row = (tLoc + q) * 128u + sg * 16u + cLoc + pp;
+                        Wp[row] = uint(acc[0][0][q * 2u + pp]);
+                    }
+            } else if (sgM == sm) {
                 [[unroll]] for (uint q = 0u; q < 4u; ++q)
                     [[unroll]] for (uint pp = 0u; pp < 2u; ++pp) {
                         uint row = (tLoc + q) * 128u + sgN * 32u + cLoc + pp;
