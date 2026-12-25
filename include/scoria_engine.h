@@ -439,6 +439,9 @@ int sc_engine_prefix_save_file(sc_engine_t *eng, const char *path);
 int sc_engine_prefix_load_file(sc_engine_t *eng, const char *path,
                                const int32_t *prompt_tokens, uint32_t n_prompt,
                                uint32_t *out_restored_pos);
+int sc_engine_prefix_load_best(sc_engine_t *eng, const char *base_path,
+                               const int32_t *prompt_tokens, uint32_t n_prompt,
+                               uint32_t min_pos, uint32_t *out_restored_pos);
 
 /* Telemetry & profiler */
 void sc_engine_get_telemetry(const sc_engine_t *eng, sc_engine_telemetry_t *out);

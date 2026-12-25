@@ -1704,6 +1704,45 @@ static int run_self_test(bool validate) {
         CHECK(sc_engine_prefix_load_file(ep, pfx_path, seq, 540U, &rpos) < 0 && sc_engine_pos(ep) == 0U,
               "P8-7C corrupt reject");
         DeleteFileA(pfx_path);
+        /* INF-3: Multi-checkpoint rolling LPM + corrupt fallback (exact bit-for-bit) */
+        {
+            const char *b_base = "scoria_test_inf3.pfx";
+            const char *b0 = "scoria_test_inf3.pfx.b0";
+            const char *b1 = "scoria_test_inf3.pfx.b1";
+            sc_engine_reset_state(ep);
+            CHECK(sc_engine_prefill(ep, seq, 200U, NULL, NULL) == 0 &&
+                  sc_engine_prefix_save_file(ep, b0) == 0, "INF-3 save b0");
+            CHECK(sc_engine_prefill(ep, seq + 200U, 200U, NULL, NULL) == 0 &&
+                  sc_engine_prefix_save_file(ep, b1) == 0, "INF-3 save b1");
+            CHECK(sc_engine_prefill(ep, seq + 400U, 130U, NULL, NULL) == 0 &&
+                  sc_engine_prefix_save_file(ep, b_base) == 0, "INF-3 save base");
+            /* Case 1: edit token at 420 -> LPM skips base(530), hits b1(400) exact! */
+            int32_t saved_420 = seq[420];
+            seq[420] = saved_420 ^ 3;
+            uint32_t br = 0U;
+            sc_engine_reset_state(ep);
+            CHECK(sc_engine_prefix_load_best(ep, b_base, seq, 540U, 0U, &br) == 0 && br == 400U,
+                  "INF-3 edit fallback expected 400 got %u", br);
+            seq[420] = saved_420;
+            /* Case 2: min_pos=450 skips b1(400), loads base(530) -> exact parity vs uncached! */
+            sc_engine_reset_state(ep);
+            CHECK(sc_engine_prefix_load_best(ep, b_base, seq, 540U, 450U, &br) == 0 && br == 530U,
+                  "INF-3 min_pos expected 530 got %u", br);
+            CHECK(sc_engine_prefill(ep, seq + 530U, 10U, p87_got, NULL) == 0, "INF-3 suffix");
+            float d_inf3 = max_abs_err(p87_ref, p87_got, SYNTH_VOCAB);
+            CHECK(d_inf3 < 1e-4f, "INF-3 diff=%.6e", d_inf3);
+            /* Case 3: corrupt b1 + edit at 420 -> skips corrupt b1, cleanly falls back to b0(200)! */
+            FILE *bfp = fopen(b1, "r+b");
+            CHECK(bfp != NULL, "INF-3 corrupt open");
+            fseek(bfp, -1, SEEK_END); int bb = fgetc(bfp); fseek(bfp, -1, SEEK_END); fputc(bb ^ 0xFF, bfp); fclose(bfp);
+            seq[420] = saved_420 ^ 3;
+            sc_engine_reset_state(ep);
+            CHECK(sc_engine_prefix_load_best(ep, b_base, seq, 540U, 0U, &br) == 0 && br == 200U,
+                  "INF-3 corrupt fallback expected 200 got %u", br);
+            seq[420] = saved_420;
+            DeleteFileA(b_base); DeleteFileA(b0); DeleteFileA(b1);
+            printf("PASS [INF-3]: rolling LPM (edit->400, min_pos->530 diff=%.2e, corrupt->200)\n", d_inf3);
+        }
         free(p87_ref); free(p87_got);
 
         sc_engine_get_telemetry(ep, &tp);

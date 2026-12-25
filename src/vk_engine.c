@@ -15986,6 +15986,80 @@ done:
     return rc;
 }
 
+static uint32_t prefix_probe_match_pos(const sc_engine_t *eng, const char *path,
+                                       const int32_t *prompt_tokens, uint32_t n_prompt) {
+    HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0U;
+    sc_prefix_file_hdr_t hdr;
+    DWORD rd = 0;
+    const sc_hparams_t *hp = &eng->hp;
+    uint32_t match_pos = 0U;
+    if (!ReadFile(hf, &hdr, sizeof(hdr), &rd, NULL) || rd != sizeof(hdr)) goto p_done;
+    if (hdr.magic != SC_PREFIX_MAGIC || hdr.version != SC_PREFIX_VERSION) goto p_done;
+    if (hdr.pos == 0U || hdr.pos >= n_prompt || hdr.pos > eng->max_ctx) goto p_done;
+    if (hdr.n_qsa != eng->n_qsa || hdr.n_recr != eng->n_recr ||
+        hdr.n_heads_kv != hp->n_heads_kv || hdr.key_length != hp->key_length ||
+        hdr.idx_key_length != hp->idx_key_length ||
+        hdr.kv_f16 != (eng->cfg.kv_f16 ? 1U : 0U) ||
+        hdr.idx_raw_ring != SC_IDX_RAW_RING ||
+        hdr.state_bytes != eng->state_slab.size ||
+        hdr.kv_tok_bytes != (uint64_t)hdr.pos * sizeof(int32_t) ||
+        hdr.n_pools != hdr.pos / 4U ||
+        hdr.idx_raw_bytes != (uint64_t)SC_IDX_RAW_RING * hp->idx_key_length * 4ULL ||
+        hdr.idx_pool_bytes != (uint64_t)hdr.n_pools * hp->idx_key_length * 2ULL) {
+        goto p_done;
+    }
+    if (eng->n_qsa > 0U && hdr.kv_head_bytes != eng->qsa[0].kv_head_bytes) goto p_done;
+    int32_t *toks = (int32_t *)malloc((size_t)hdr.kv_tok_bytes);
+    if (!toks) goto p_done;
+    uint64_t fnv = 14695981039346656037ULL;
+    if (prefix_read_all(hf, toks, hdr.kv_tok_bytes, &fnv) &&
+        memcmp(toks, prompt_tokens, (size_t)hdr.kv_tok_bytes) == 0) {
+        match_pos = hdr.pos;
+    }
+    free(toks);
+p_done:
+    CloseHandle(hf);
+    return match_pos;
+}
+
+int sc_engine_prefix_load_best(sc_engine_t *eng, const char *base_path,
+                               const int32_t *prompt_tokens, uint32_t n_prompt,
+                               uint32_t min_pos, uint32_t *out_restored_pos) {
+    if (out_restored_pos) *out_restored_pos = 0U;
+    if (!eng || !base_path || !base_path[0] || !prompt_tokens || n_prompt < 2U) return -1;
+    static const char *k_ext[4] = { "", ".b2", ".b1", ".b0" };
+    char paths[4][600];
+    uint32_t pos[4] = { 0U, 0U, 0U, 0U };
+    uint32_t order[4] = { 0U, 1U, 2U, 3U };
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        int nw = snprintf(paths[i], sizeof(paths[i]), "%s%s", base_path, k_ext[i]);
+        if (nw <= 0 || (size_t)nw >= sizeof(paths[i])) continue;
+        uint32_t p = prefix_probe_match_pos(eng, paths[i], prompt_tokens, n_prompt);
+        if (p > min_pos) pos[i] = p;
+    }
+    /* Sort descending by match position so longest valid checkpoint wins, falling back on corrupt files */
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        for (uint32_t j = i + 1U; j < 4U; ++j) {
+            if (pos[order[j]] > pos[order[i]]) {
+                uint32_t tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+            }
+        }
+    }
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint32_t idx = order[i];
+        if (pos[idx] <= min_pos) break;
+        uint32_t restored = 0U;
+        if (sc_engine_prefix_load_file(eng, paths[idx], prompt_tokens, n_prompt, &restored) == 0 &&
+            restored > min_pos) {
+            if (out_restored_pos) *out_restored_pos = restored;
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* ---- Accessors & Telemetry ---- */
 
 const sc_hparams_t *sc_engine_hparams(const sc_engine_t *eng) { return eng ? &eng->hp : NULL; }

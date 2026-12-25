@@ -445,29 +445,35 @@ static int run_generation(
         avail = (avail > SC_SPEC_MAX_K + 2U) ? (avail - (SC_SPEC_MAX_K + 2U)) : 1U;
         if (max_tokens > 0 && (size_t)max_tokens > avail) max_tokens = (int32_t)avail;
     }
+    bool restored_from_ram = false;
     if (prefix_hit_len > 0 && prefix_hit_len < n_prompt && prefix_snap != NULL) {
-        if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) != 0) {
-            sc_engine_reset_state(app->eng);
-            prefix_hit_len = 0;
-        }
-    } else if (app->prefix_cache_path && n_prompt > 1U) {
-        uint32_t restored = 0U;
-        LARGE_INTEGER pc_f, pc_t0, pc_t1;
-        QueryPerformanceFrequency(&pc_f);
-        QueryPerformanceCounter(&pc_t0);
-        int prc = sc_engine_prefix_load_file(app->eng, app->prefix_cache_path,
-                                             prompt_tokens, (uint32_t)n_prompt, &restored);
-        QueryPerformanceCounter(&pc_t1);
-        if (prc == 0 && restored > 0U && restored < n_prompt) {
-            prefix_hit_len = (size_t)restored;
-            double ms = 1000.0 * (double)(pc_t1.QuadPart - pc_t0.QuadPart) / (double)pc_f.QuadPart;
-            fprintf(stderr, "[scoria prefix] restored %u/%zu tok from %s (%.1f ms)\n",
-                    restored, n_prompt, app->prefix_cache_path, ms);
+        if (sc_engine_state_snap_restore(app->eng, (const sc_engine_state_snap_t *)prefix_snap) == 0) {
+            restored_from_ram = true;
         } else {
             sc_engine_reset_state(app->eng);
             prefix_hit_len = 0;
         }
-    } else {
+    }
+    if (app->prefix_cache_path && n_prompt > 1U && prefix_hit_len + 128U < n_prompt) {
+        uint32_t restored = 0U;
+        LARGE_INTEGER pc_f, pc_t0, pc_t1;
+        QueryPerformanceFrequency(&pc_f);
+        QueryPerformanceCounter(&pc_t0);
+        int prc = sc_engine_prefix_load_best(app->eng, app->prefix_cache_path,
+                                             prompt_tokens, (uint32_t)n_prompt,
+                                             (uint32_t)prefix_hit_len, &restored);
+        QueryPerformanceCounter(&pc_t1);
+        if (prc == 0 && restored > prefix_hit_len && restored < n_prompt) {
+            prefix_hit_len = (size_t)restored;
+            restored_from_ram = false;
+            double ms = 1000.0 * (double)(pc_t1.QuadPart - pc_t0.QuadPart) / (double)pc_f.QuadPart;
+            fprintf(stderr, "[scoria prefix] restored %u/%zu tok from %s (%.1f ms)\n",
+                    restored, n_prompt, app->prefix_cache_path, ms);
+        } else if (!restored_from_ram) {
+            sc_engine_reset_state(app->eng);
+            prefix_hit_len = 0;
+        }
+    } else if (!restored_from_ram) {
         sc_engine_reset_state(app->eng);
         prefix_hit_len = 0;
     }
@@ -475,6 +481,30 @@ static int run_generation(
     if (n_prompt > 1U) {
         const size_t snap_len = n_prompt - 1U;
         if (snap_len > prefix_hit_len) {
+            /* INF-3: collect up to 3 <|im_end|> structural boundaries (system, turn N-2, turn N-1) */
+            size_t bnd_pos[3] = { 0U, 0U, 0U };
+            const char *bnd_ext[3] = { NULL, NULL, NULL };
+            uint32_t n_bnd = 0U;
+            if (app->prefix_cache_path && app->im_end_id >= 0 && snap_len >= 128U) {
+                size_t first_e = 0U, prev_e = 0U, last_e = 0U;
+                for (size_t ti = 0U; ti + 16U < snap_len; ++ti) {
+                    if (prompt_tokens[ti] == app->im_end_id) {
+                        if (first_e == 0U) first_e = ti + 1U;
+                        prev_e = last_e;
+                        last_e = ti + 1U;
+                    }
+                }
+                if (first_e > prefix_hit_len + 64U && first_e < snap_len) {
+                    bnd_pos[n_bnd] = first_e; bnd_ext[n_bnd++] = ".b0";
+                }
+                if (prev_e > prefix_hit_len + 64U && prev_e > first_e + 64U && prev_e < snap_len) {
+                    bnd_pos[n_bnd] = prev_e;  bnd_ext[n_bnd++] = ".b2";
+                }
+                if (last_e > prefix_hit_len + 64U && last_e > prev_e + 64U && last_e > first_e + 64U && last_e < snap_len) {
+                    bnd_pos[n_bnd] = last_e;  bnd_ext[n_bnd++] = ".b1";
+                }
+            }
+            uint32_t next_bnd = 0U;
             size_t done = 0U;
             const size_t todo = snap_len - prefix_hit_len;
             bool aborted = false;
@@ -492,11 +522,27 @@ static int run_generation(
                 }
                 size_t chunk = todo - done;
                 if (chunk > (size_t)SC_PREFILL_MAX_P) chunk = (size_t)SC_PREFILL_MAX_P;
-                if (sc_engine_prefill(app->eng, prompt_tokens + prefix_hit_len + done,
+                size_t cur_pos = prefix_hit_len + done;
+                while (next_bnd < n_bnd && bnd_pos[next_bnd] <= cur_pos) next_bnd++;
+                bool save_bnd = false;
+                uint32_t bnd_idx = 0U;
+                if (next_bnd < n_bnd && cur_pos + chunk >= bnd_pos[next_bnd]) {
+                    chunk = bnd_pos[next_bnd] - cur_pos;
+                    bnd_idx = next_bnd++;
+                    save_bnd = true;
+                }
+                if (sc_engine_prefill(app->eng, prompt_tokens + cur_pos,
                                       (uint32_t)chunk, NULL, NULL) != 0) {
                     return -3;
                 }
                 done += chunk;
+                if (save_bnd && app->prefix_cache_path) {
+                    char bp[600];
+                    int nw = snprintf(bp, sizeof(bp), "%s%s", app->prefix_cache_path, bnd_ext[bnd_idx]);
+                    if (nw > 0 && (size_t)nw < sizeof(bp)) {
+                        (void)sc_engine_prefix_save_file(app->eng, bp);
+                    }
+                }
                 if (todo >= 256U) {
                     QueryPerformanceCounter(&pf_now);
                     double sec = (double)(pf_now.QuadPart - pf_t0.QuadPart) / (double)pf_freq.QuadPart;
