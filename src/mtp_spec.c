@@ -2256,7 +2256,6 @@ int sc_spec_step(
             uint32_t keep = 0U;
             if (ctx->be.dflash2_select_k) {
                 keep = ctx->be.dflash2_select_k(ctx->be.ctx, df2_confs, df2_got, cthresh);
-                if (keep < 1U) keep = 1U;
                 if (keep > df2_got) keep = df2_got;
             } else {
                 float cum_p = 1.0f;

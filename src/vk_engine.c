@@ -16497,6 +16497,8 @@ uint32_t sc_engine_df2_select_k(
     if (!eng || !p_sel || k_drafted == 0U) return 0U;
     if (!eng->df2_loaded || !eng->df2_governor) {
         if (conf_thresh <= 0.0f) return k_drafted;
+        float bail_tau = (conf_thresh < 0.35f) ? conf_thresh : 0.35f;
+        if (p_sel[0] < bail_tau) return 0U;
         float cum_p = 1.0f;
         uint32_t keep = 0U;
         for (uint32_t j = 0U; j < k_drafted; ++j) {
