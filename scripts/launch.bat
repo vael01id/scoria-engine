@@ -112,7 +112,7 @@ if "%SHADOW_PACK%"=="none" (
 )
 :shadow_done
 
-if not defined SCORIA_DF2_CONF set "SCORIA_DF2_CONF=0.35"
+if not defined SCORIA_DF2_CONF set "SCORIA_DF2_CONF=0.60"
 set "DFLASH2_PACK=none"
 if "%SCORIA_USE_DFLASH2%"=="0" goto :df2_done
 if /I "%SCORIA_USE_DFLASH2%"=="id" if exist "%MODEL_DIR%\dflash2_id_v2_q4k.scdf2" (
