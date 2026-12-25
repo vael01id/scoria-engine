@@ -494,6 +494,10 @@ def find_file(root: str, name: str) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default="/kaggle/input")
+    ap.add_argument("--scdt", default="df2_taps_150k.scdt", help="SCDT filename under --data-dir or absolute path")
+    ap.add_argument("--sctk", default="df2_topk_150k.sctk", help="SCTK filename under --data-dir or absolute path")
+    ap.add_argument("--base-model", default="model.safetensors", help="Base DF2 safetensors filename or path")
+    ap.add_argument("--target-embed", default="target_q8_embed_lm.safetensors", help="Target Q8_0 embed/lm_head filename or path")
     ap.add_argument("--out", default="/kaggle/working/model_id_v2.safetensors")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=8)
@@ -506,22 +510,30 @@ def main():
     ap.add_argument("--kl-temp", type=float, default=0.6)
     ap.add_argument("--sel-weight", type=float, default=0.35)
     ap.add_argument("--ce-mix", type=float, default=0.05)
+    ap.add_argument("--dstill-w", type=float, default=0.0, help="DR-7 DStill trajectory consistency weight (recommend 0.30)")
+    ap.add_argument("--dstill-k-max", type=int, default=5, help="Max revealed prefix slots for DStill teacher trajectory (1..6)")
+    ap.add_argument("--dstill-temp", type=float, default=1.0, help="Temperature for DStill sparse top-K logit consistency KL")
     ap.add_argument("--vocab-chunk", type=int, default=16384)
     ap.add_argument("--amp-fp16", action="store_true", help="Enable FP16 autocast (off by default to prevent DF2 overflow)")
+    ap.add_argument("--amp-bf16", action="store_true", help="Enable BF16 autocast (recommended on L4/A100 Colab GPUs)")
+    ap.add_argument("--dry-run-steps", type=int, default=0, help="Stop after N optimizer steps (for quick CPU/GPU sanity)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = bool(args.amp_fp16 and device.type == "cuda")
-    amp_dtype = torch.float16 if use_amp else torch.float32
-    print(f"Device={device} amp_dtype={amp_dtype} lora_r={args.lora_r} ctx={args.ctx_len} kl_temp={args.kl_temp} sel_w={args.sel_weight} ce_mix={args.ce_mix}")
+    use_amp = bool((args.amp_fp16 or args.amp_bf16) and device.type == "cuda")
+    amp_dtype = torch.bfloat16 if (args.amp_bf16 and device.type == "cuda") else (torch.float16 if use_amp else torch.float32)
+    print(f"Device={device} amp_dtype={amp_dtype} lora_r={args.lora_r} ctx={args.ctx_len} kl_temp={args.kl_temp} sel_w={args.sel_weight} ce_mix={args.ce_mix} dstill_w={args.dstill_w} kmax={args.dstill_k_max}")
 
-    base_st = find_file(args.data_dir, "model.safetensors")
-    tgt_st = find_file(args.data_dir, "target_q8_embed_lm.safetensors")
-    scdt_p = find_file(args.data_dir, "df2_taps_150k.scdt")
-    sctk_p = find_file(args.data_dir, "df2_topk_150k.sctk")
+    def resolve_inp(spec: str) -> str:
+        return spec if os.path.isfile(spec) else find_file(args.data_dir, spec)
+
+    base_st = resolve_inp(args.base_model)
+    tgt_st = resolve_inp(args.target_embed)
+    scdt_p = resolve_inp(args.scdt)
+    sctk_p = resolve_inp(args.sctk)
 
     with safe_open(tgt_st, framework="numpy") as f:
         emb_q8 = f.get_tensor("token_embd_q8")
@@ -603,7 +615,16 @@ def main():
             torch.from_numpy(tk_ids).to(device=device).reshape(-1, K_tk),
             torch.from_numpy(tk_lgs).to(device=device).reshape(-1, K_tk),
             slot_w.unsqueeze(0).expand(B, BLOCK_SIZE - 1).reshape(-1),
+            targets,
         )
+
+    def build_dstill_teacher_emb(blk_emb: torch.Tensor, targets_np: np.ndarray, k_rev: int) -> torch.Tensor:
+        """Reveal slots 1..k_rev (ground-truth tokens) so tail slots k_rev+1..7 form a clean denoising trajectory target."""
+        t_emb = blk_emb.clone()
+        rev_ids = torch.from_numpy(targets_np[:, :k_rev].copy())  # [B, k_rev]
+        rev_vec = dequant_q8_0_rows(emb_q8_t[rev_ids]).to(device=blk_emb.device, dtype=blk_emb.dtype)
+        t_emb[:, 1 : 1 + k_rev, :] = rev_vec
+        return t_emb
 
     @torch.no_grad()
     def eval_val(tag: str) -> float:
@@ -612,7 +633,7 @@ def main():
         nb = 0
         for v0 in range(0, len(val_anchors), args.batch_size):
             batch = make_batch(val_anchors[v0 : v0 + args.batch_size])
-            t_ctx, t_cpos, t_cmask, blk_emb, t_bpos, prev_f, tgt_f, tk_i, tk_l, w_f = batch
+            t_ctx, t_cpos, t_cmask, blk_emb, t_bpos, prev_f, tgt_f, tk_i, tk_l, w_f, _ = batch
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 pred_h = model.forward_blocks(t_ctx, t_cpos, blk_emb, t_bpos, t_cmask)
             ph_f = pred_h.reshape(-1, HIDDEN).float()
@@ -638,11 +659,11 @@ def main():
     for ep in range(args.epochs):
         perm = np.random.permutation(len(train_anchors))
         opt.zero_grad(set_to_none=True)
-        run_u = run_s = 0.0
+        run_u = run_s = run_d = 0.0
         micro = 0
         for b0 in range(0, len(perm) - args.batch_size + 1, args.batch_size):
             idxs = [train_anchors[int(ai)] for ai in perm[b0 : b0 + args.batch_size]]
-            t_ctx, t_cpos, t_cmask, blk_emb, t_bpos, prev_f, tgt_f, tk_i, tk_l, w_f = make_batch(idxs)
+            t_ctx, t_cpos, t_cmask, blk_emb, t_bpos, prev_f, tgt_f, tk_i, tk_l, w_f, tgt_np = make_batch(idxs)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 pred_h = model.forward_blocks(t_ctx, t_cpos, blk_emb, t_bpos, t_cmask)
             if ep == 0 and step == 0 and micro == 0:
@@ -659,11 +680,37 @@ def main():
             _, pure_probs = build_mixed_targets(tk_i, tk_l, tgt_f, args.kl_temp, ce_mix=0.0)
             kl_s, _, _ = model.selector_kl_loss(ph_f, prev_f, tk_i, pure_probs, u_top16, lm_head, w_f, temp=args.kl_temp)
             loss = (1.0 - args.sel_weight) * kl_u + args.sel_weight * kl_s
+
+            loss_d = torch.zeros((), device=device, dtype=torch.float32)
+            if args.dstill_w > 0.0:
+                k_max = max(1, min(BLOCK_SIZE - 2, int(args.dstill_k_max)))
+                k_rev = int(np.random.randint(1, k_max + 1))
+                with torch.no_grad():
+                    t_emb = build_dstill_teacher_emb(blk_emb, tgt_np, k_rev)
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        teach_h = model.forward_blocks(t_ctx, t_cpos, t_emb, t_bpos, t_cmask)
+                # Tail masked slots j in [k_rev .. BLOCK_SIZE-2] have causal sight of clean prefix 1..k_rev
+                sh_tail = pred_h[:, k_rev:, :].reshape(-1, HIDDEN).float()
+                th_tail = teach_h[:, k_rev:, :].reshape(-1, HIDDEN).float()
+                cos_l = (1.0 - F.cosine_similarity(sh_tail, th_tail, dim=-1, eps=1e-6)).mean()
+                tk_tail = tk_i.view(args.batch_size, BLOCK_SIZE - 1, -1)[:, k_rev:, :].reshape(-1, tk_i.shape[1])
+                w_cand = lm_head.rows_dequant(tk_tail)
+                inv_td = 1.0 / max(float(args.dstill_temp), 0.1)
+                with torch.no_grad():
+                    tz = torch.einsum("nh,nch->nc", th_tail, w_cand) * inv_td
+                    tp = F.softmax(tz, dim=-1)
+                    tent = (tp * torch.log(tp.clamp_min(1e-12))).sum(dim=-1)
+                sz = torch.einsum("nh,nch->nc", sh_tail, w_cand) * inv_td
+                tkl_l = (tent - (tp * F.log_softmax(sz, dim=-1)).sum(dim=-1)).clamp_min(0.0).mean()
+                loss_d = 0.5 * cos_l + 0.5 * tkl_l
+                loss = loss + args.dstill_w * loss_d
+
             if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss at ep={ep+1} step={step} micro={micro} (kl_u={kl_u.item()} kl_s={kl_s.item()})")
+                raise RuntimeError(f"Non-finite loss at ep={ep+1} step={step} micro={micro} (kl_u={kl_u.item()} kl_s={kl_s.item()} d={loss_d.item()})")
             (loss / args.grad_accum).backward()
             run_u += float(kl_u.item())
             run_s += float(kl_s.item())
+            run_d += float(loss_d.item())
             micro += 1
 
             if micro >= args.grad_accum:
@@ -674,9 +721,13 @@ def main():
                 step += 1
                 if step == 1 or step % 50 == 0:
                     el = (time.time() - t0) / 60.0
-                    print(f"ep={ep+1}/{args.epochs} step={step}/{total_steps} kl_u={run_u/micro:.4f} kl_s={run_s/micro:.4f} lr={sched.get_last_lr()[0]:.2e} elapsed={el:.1f}m", flush=True)
-                run_u = run_s = 0.0
+                    print(f"ep={ep+1}/{args.epochs} step={step}/{total_steps} kl_u={run_u/micro:.4f} kl_s={run_s/micro:.4f} dstill={run_d/micro:.4f} lr={sched.get_last_lr()[0]:.2e} elapsed={el:.1f}m", flush=True)
+                run_u = run_s = run_d = 0.0
                 micro = 0
+                if args.dry_run_steps > 0 and step >= args.dry_run_steps:
+                    model.export_safetensors(args.out)
+                    print(f"DRY RUN COMPLETE at step={step} -> {args.out}")
+                    return
 
         acc_ep = eval_val(f"ep{ep+1}")
         if acc_ep >= best_acc:
