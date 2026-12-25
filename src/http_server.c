@@ -970,6 +970,17 @@ static bool parse_chat_request(const char *body, size_t body_len,
             } else {
                 goto done;
             }
+        } else if (key.data && strcmp(key.data, "reasoning_effort") == 0) {
+            if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
+                c.p += 4;
+            } else if (j_parse_string(&c, &val)) {
+                const char *ev = val.data ? val.data : "";
+                if (strcmp(ev, "xhigh") != 0 && strcmp(ev, "high") != 0 &&
+                    strcmp(ev, "low") != 0 && strcmp(ev, "off") != 0) goto done;
+                snprintf(r->reasoning_effort, sizeof(r->reasoning_effort), "%s", ev);
+            } else {
+                goto done;
+            }
         } else if (key.data && strcmp(key.data, "chat_template_kwargs") == 0) {
             if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
                 c.p += 4;

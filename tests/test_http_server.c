@@ -853,6 +853,15 @@ int main(void) {
         CHECK(strstr(mock.last_prompt_text, "<think></think>") != NULL,
               "effort off should close <think></think>");
 
+        const char *req_top =
+            "{\"stream\":false,\"reasoning_effort\":\"high\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", req_top, &r), "top-level effort high failed");
+        CHECK(r.status_code == 200, "top-level effort high status %d", r.status_code);
+        http_resp_free(&r);
+        CHECK(strstr(mock.last_prompt_text, "Reasoning effort is set to high.<|im_end|>\n") != NULL,
+              "top-level effort high prompt mismatch: %s", mock.last_prompt_text);
+
         const char *req_bad =
             "{\"stream\":false,\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"xhigh\"},"
             "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
