@@ -38,6 +38,7 @@ typedef struct {
     uint32_t    n_threads;          /* 0 -> auto CPU threads for startup requant */
     const char *warm_cache_path;         /* optional ~42 KB hot-expert frequency file to pre-warm at startup */
     int32_t     max_ckpt_slots;          /* <0 -> SC_MTP_MAX_CKPTS (8), 0 -> disabled, 1..8 -> exact cap */
+    bool        slim_ckpt;               /* INF-2: 1 full state_slab slot + dn_replay(ssm+conv) + ple_extra */
     const char *expert_stripe_even_path; /* LL9 optional: even-eid contiguous .scpack (C:) */
     const char *expert_stripe_odd_path;  /* LL9 optional: odd-eid contiguous .scpack (D:) */
     const char *hobbit_even_path;        /* P4-5b opt-in: even-eid Q2_K shadow .scpack (C:) */

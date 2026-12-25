@@ -1061,8 +1061,10 @@ struct sc_engine {
     sc_vk_slab_t       kv_extra_slabs[SC_KV_MAX_CHUNKS];
     sc_vk_slab_t       state_slab;     /* heap[0]: DeltaNet ssm + conv + PLE conv_hist */
     sc_vk_slab_t       ckpt_slab;      /* GPU checkpoint ring for zero-replay MTP rollback */
-    sc_vk_slab_t       dn_replay_slab; /* [n_recr, 8, 8256] F32 for CKS4-free DeltaNet Reject-Replay */
+    sc_vk_slab_t       dn_replay_slab; /* [n_recr, 8, 16448] F32 for SSM+Conv Reject-Replay */
     uint64_t           dn_replay_layer_stride;
+    uint64_t           ckpt_ple_extra_off;
+    bool               slim_ckpt;
     bool               dn_replay_valid;
     uint32_t           dn_replay_n_save;
     uint64_t           state_ssm_bytes;
@@ -5898,7 +5900,34 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     } else {
         eng->ckpt_cap = (uint32_t)eng->cfg.max_ckpt_slots;
     }
-    if (eng->ckpt_cap > 0U) {
+    eng->slim_ckpt = false;
+    eng->ckpt_ple_extra_off = 0ULL;
+    eng->dn_replay_valid = false;
+    eng->dn_replay_n_save = 0U;
+    if (eng->n_recr > 0U && eng->ckpt_cap > 0U) {
+        eng->dn_replay_layer_stride = 8ULL * 16448ULL * 4ULL;
+        uint64_t rp_total = ((uint64_t)eng->n_recr * eng->dn_replay_layer_stride + 4095ULL) & ~4095ULL;
+        (void)sc_vk_slab_alloc(&eng->vk, rp_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->dn_replay_slab);
+    }
+    if (eng->ckpt_cap > 1U && eng->cfg.slim_ckpt && !eng->cfg.dflash2_tree &&
+        eng->n_recr > 0U && eng->dn_replay_slab.buffer != VK_NULL_HANDLE) {
+        const uint32_t orig_cap = eng->ckpt_cap;
+        const uint64_t ple_extra = ((uint64_t)(SC_MTP_MAX_CKPTS - 1U) * eng->state_ple_bytes + 4095ULL) & ~4095ULL;
+        const uint64_t ckpt_total = eng->state_slab.size + ple_extra;
+        if (sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->ckpt_slab) ||
+            sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_HOST_CACHED, 0, &eng->ckpt_slab)) {
+            eng->ckpt_cap = 1U;
+            eng->slim_ckpt = true;
+            eng->ckpt_ple_extra_off = eng->state_slab.size;
+            double old_mib = (double)((uint64_t)orig_cap * eng->state_slab.size) / (1024.0 * 1024.0);
+            double new_mib = (double)ckpt_total / (1024.0 * 1024.0);
+            double rp_add  = (double)(eng->n_recr * 8ULL * 8192ULL * 4ULL) / (1024.0 * 1024.0);
+            fprintf(stderr, "[scoria] INF-2 slim ckpt_slab ON: 1/%u slots (%.1f vs %.1f MiB, net +%.1f MiB -> T1A)\n",
+                    orig_cap, new_mib, old_mib, old_mib - new_mib - rp_add);
+        } else {
+            eng->ckpt_cap = 0U;
+        }
+    } else if (eng->ckpt_cap > 0U) {
         uint64_t ckpt_total = (uint64_t)eng->ckpt_cap * eng->state_slab.size;
         if (!sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->ckpt_slab)) {
             if (!sc_vk_slab_alloc(&eng->vk, ckpt_total, SC_VK_MEM_HOST_CACHED, 0, &eng->ckpt_slab)) {
@@ -5907,13 +5936,6 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         }
     }
     eng->live_state_slot = eng->ckpt_cap;
-    eng->dn_replay_valid = false;
-    eng->dn_replay_n_save = 0U;
-    if (eng->n_recr > 0U && eng->ckpt_cap > 0U) {
-        eng->dn_replay_layer_stride = 8ULL * 8256ULL * 4ULL;
-        uint64_t rp_total = ((uint64_t)eng->n_recr * eng->dn_replay_layer_stride + 4095ULL) & ~4095ULL;
-        (void)sc_vk_slab_alloc(&eng->vk, rp_total, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->dn_replay_slab);
-    }
 
     /* 4. Allocate Compute Scratch slab (heap[0], dynamically sized for SC_PREFILL_MAX_P + SC_PF_MAX_CONC=64) */
     uint64_t max_act   = (uint64_t)SC_MAX_BATCH_GPU * 16384ULL * 4ULL; /* 256 KiB */
@@ -6794,6 +6816,7 @@ sc_engine_config_t sc_engine_default_config(void) {
     c.dflash2_governor       = false;
     c.dflash2_turbo          = false;
     c.dflash2_adapt_k        = true;
+    c.slim_ckpt              = false;
     c.moe_spec_budget        = 0U;
     c.cache_ceil_mb          = 0U;
     c.no_mtp_load            = false;
@@ -9816,9 +9839,12 @@ static int run_gpu_layer(
                     uint64_t live_off = 0ULL;
                     VkBuffer live_buf = state_slot_buf(eng, eng->live_state_slot, &live_off, NULL);
                     sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                    const uint64_t ple_dst_off = (eng->slim_ckpt && m >= 1U)
+                        ? (eng->ckpt_ple_extra_off + (uint64_t)(m - 1U) * eng->state_ple_bytes)
+                        : ((uint64_t)(ckpt_base + m) * eng->state_slab.size + eng->ple_hist_off);
                     VkBufferCopy cc = {
                         live_off + eng->ple_hist_off,
-                        (uint64_t)(ckpt_base + m) * eng->state_slab.size + eng->ple_hist_off,
+                        ple_dst_off,
                         eng->state_ple_bytes
                     };
                     vkCmdCopyBuffer(cmd, live_buf, eng->ckpt_slab.buffer, 1U, &cc);
@@ -9902,6 +9928,10 @@ static int run_gpu_layer(
                                   (hp->ssm_group_count == 16U) && (hp->ssm_time_step_rank == 32U) &&
                                   (hp->ssm_state_size == 128U) && (hp->ssm_conv_kernel == 4U);
         if (use_dn_fused) {
+            const bool do_rp = (eng->slim_ckpt && eng->dn_replay_slab.buffer != VK_NULL_HANDLE &&
+                                ckpt_base == 0U && dn_save >= 2U && M <= 4U && eng->conv_parity[il] <= 1U);
+            uint64_t rp_bda = do_rp
+                ? (eng->dn_replay_slab.bda + (uint64_t)eng->recr_slot[il] * eng->dn_replay_layer_stride) : 0ULL;
             pc_deltanet_ckpt_t dn2 = {
                 .qkv_in_bda   = eng->bda_b0,
                 .qkv_out_bda  = ssm_q8 ? eng->bda_tmp_q8 : eng->bda_b4,
@@ -9918,8 +9948,10 @@ static int run_gpu_layer(
                 .out_q8       = ssm_q8 ? 1U : 0U,
                 .conv_alt_bda = rs->conv_alt_bda,
                 .conv_rel_off = (int32_t)((int64_t)rs->conv_off - (int64_t)rs->ssm_off),
-                .conv_parity  = eng->conv_parity[il]
+                .conv_parity  = eng->conv_parity[il] | (do_rp ? 0x80000000U : 0U),
+                .replay_bda   = rp_bda
             };
+            if (do_rp) { eng->dn_replay_valid = true; eng->dn_replay_n_save = dn_save; }
             sc_vk_cmd_dispatch(cmd, &eng->p_deltanet_ckpt, &dn2, hp->ssm_time_step_rank, 1U, 1U);
             sc_vk_cmd_barrier_compute(cmd);
             eng->conv_parity[il] ^= 1U;
@@ -11170,7 +11202,7 @@ static int forward_chunk_gpu(
             eng->ple_prev_tok[0] = tokens[m];
             if (save_ckpts && m < n_save) {
                 eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
-                eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_phys_base + m;
+                eng->ckpt_ring_slot[ckpt_base + m]   = eng->slim_ckpt ? 0U : (ckpt_phys_base + m);
                 eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
                 eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
             }
@@ -11194,7 +11226,7 @@ static int forward_chunk_gpu(
     } else if (save_ckpts && n_save > 0U) {
         for (uint32_t m = 0; m < n_save; ++m) {
             eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
-            eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_phys_base + m;
+            eng->ckpt_ring_slot[ckpt_base + m]   = eng->slim_ckpt ? 0U : (ckpt_phys_base + m);
             eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
             eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
         }
@@ -11466,7 +11498,17 @@ static int forward_tokens_impl(
         uint32_t ck_base = 0U, n_save = 0U;
         bool save_pre0 = false;
         if (save_ckpts) {
-            if (n_tokens <= eng->ckpt_cap + 1U) {
+            if (eng->slim_ckpt) {
+                if (n_tokens <= SC_MTP_MAX_CKPTS) {
+                    if (!ensure_live_in_state_slab(eng)) return -2;
+                    n_save = n_tokens - 1U;
+                } else {
+                    if (!ensure_live_in_state_slab(eng)) return -2;
+                    save_pre0 = true;
+                    ck_base   = 1U;
+                    n_save    = 0U;
+                }
+            } else if (n_tokens <= eng->ckpt_cap + 1U) {
                 n_save = n_tokens - 1U;
             } else if (eng->ckpt_cap >= 1U) {
                 save_pre0 = true;
@@ -11487,7 +11529,13 @@ static int forward_tokens_impl(
             if (chunk > SC_MAX_BATCH_GPU) chunk = SC_MAX_BATCH_GPU;
             uint32_t n_save = 0U;
             uint32_t ck_phys_base = 0U;
-            if (save_ckpts && done < eng->ckpt_cap) {
+            if (save_ckpts && eng->slim_ckpt) {
+                if (done == 0U && n_tokens <= SC_MTP_MAX_CKPTS) {
+                    if (!ensure_live_in_state_slab(eng)) return -2;
+                    ck_phys_base = 0U;
+                    n_save = n_tokens - 1U;
+                }
+            } else if (save_ckpts && done < eng->ckpt_cap) {
                 uint32_t want  = (done + chunk < n_tokens) ? chunk : (chunk - 1U);
                 uint32_t avail = eng->ckpt_cap - done;
                 n_save = (want < avail) ? want : avail;
@@ -12277,7 +12325,7 @@ static int forward_prefill_chunk_gpu(
                 eng->ple_prev_tok[0] = tokens[m];
                 if (save_ckpts && m < n_save) {
                     eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
-                    eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_base + m;
+                    eng->ckpt_ring_slot[ckpt_base + m]   = eng->slim_ckpt ? 0U : (ckpt_base + m);
                     eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
                     eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
                 }
@@ -12286,7 +12334,7 @@ static int forward_prefill_chunk_gpu(
     } else if (save_ckpts && n_save > 0U) {
         for (uint32_t m = 0U; m < n_save; ++m) {
             eng->ckpt_pos[ckpt_base + m]         = pos0 + m + 1U;
-            eng->ckpt_ring_slot[ckpt_base + m]   = ckpt_base + m;
+            eng->ckpt_ring_slot[ckpt_base + m]   = eng->slim_ckpt ? 0U : (ckpt_base + m);
             eng->ckpt_ple_prev[ckpt_base + m][0] = eng->ple_prev_tok[0];
             eng->ckpt_ple_prev[ckpt_base + m][1] = eng->ple_prev_tok[1];
         }
@@ -12643,7 +12691,9 @@ static int forward_prefill_chunk_gpu(
                             uint64_t m_off = (uint64_t)m * hc * D * 4ULL;
                             uint64_t ck_off = eng->burst_cap_active
                                 ? (eng->burst_ple_off + (uint64_t)(bsub + k + m) * eng->state_ple_bytes)
-                                : ((uint64_t)(ckpt_base + bsub + k + m) * eng->state_slab.size + eng->ple_hist_off);
+                                : ((eng->slim_ckpt && (bsub + k + m) >= 1U)
+                                    ? (eng->ckpt_ple_extra_off + (uint64_t)(bsub + k + m - 1U) * eng->state_ple_bytes)
+                                    : ((uint64_t)(ckpt_base + bsub + k + m) * eng->state_slab.size + eng->ple_hist_off));
                             VkDeviceAddress hist_bda = eng->ple_hist_bda;
                             if (!eng->burst_cap_active && tree && (bsub + k + m) < n_save) {
                                 int32_t par = tree->parents[bsub + k + m];
@@ -12898,7 +12948,8 @@ static int forward_prefill_chunk_gpu(
                     const bool do_rp = (!tree && eng->dn_replay_slab.buffer != VK_NULL_HANDLE &&
                                         !(getenv("SC_NO_RP") && getenv("SC_NO_RP")[0] == '1') &&
                                         sub == 0U && !save_pre_ckpt0 && ckpt_base == 0U &&
-                                        dn_save >= 3U && sm <= 8U && eng->conv_parity[il] <= 1U);
+                                        (dn_save >= 3U || (eng->slim_ckpt && dn_save >= 2U)) &&
+                                        sm <= 8U && eng->conv_parity[il] <= 1U);
                     uint64_t rp_bda = do_rp
                         ? (eng->dn_replay_slab.bda + (uint64_t)eng->recr_slot[il] * eng->dn_replay_layer_stride) : 0ULL;
                     pc_deltanet_ckpt_t dn2 = {
@@ -15552,26 +15603,44 @@ int sc_engine_state_truncate(sc_engine_t *eng, uint32_t new_pos) {
             if (eng->ckpt_pos[c] == new_pos) { found = c; break; }
         }
         if (found != UINT32_MAX && eng->ckpt_slab.buffer != VK_NULL_HANDLE) {
-            /* Zero-copy O(1) slot swap: promote ckpt_ring_slot[found] directly as live state! */
-            set_live_state_slot(eng, eng->ckpt_ring_slot[found]);
-            if (eng->dn_replay_valid && found >= 1U && found < eng->dn_replay_n_save &&
-                eng->dn_replay_slab.buffer != VK_NULL_HANDLE && eng->n_recr > 0U) {
+            const bool need_rp = (eng->dn_replay_valid && found >= 1U && found < eng->dn_replay_n_save &&
+                                  eng->dn_replay_slab.buffer != VK_NULL_HANDLE && eng->n_recr > 0U);
+            if (eng->slim_ckpt && need_rp) {
+                /* INF-2: replay directly ckpt[0] -> state_slab to skip next-step 63 MiB restore copy */
+                set_live_state_slot(eng, eng->ckpt_cap);
+            } else {
+                /* Zero-copy O(1) slot swap: promote ckpt_ring_slot[found] directly as live state! */
+                set_live_state_slot(eng, eng->ckpt_ring_slot[found]);
+            }
+            if (need_rp) {
                 VkDeviceAddress ck0_bda = 0ULL;
                 (void)state_slot_buf(eng, 0U, NULL, &ck0_bda);
                 VkCommandBuffer rcmd = comp_begin(eng);
+                if (eng->slim_ckpt && eng->state_ple_bytes > 0U) {
+                    VkBufferCopy c_ple = {
+                        eng->ckpt_ple_extra_off + (uint64_t)(found - 1U) * eng->state_ple_bytes,
+                        eng->ple_hist_off,
+                        eng->state_ple_bytes
+                    };
+                    vkCmdCopyBuffer(rcmd, eng->ckpt_slab.buffer, eng->state_slab.buffer, 1U, &c_ple);
+                }
                 for (uint32_t r = 0U; r < eng->n_recr; ++r) {
                     const sc_gpu_recr_t *rs = &eng->recr[r];
                     pc_deltanet_ckpt_t rp = {
-                        .state_bda  = rs->ssm_bda,
-                        .M          = found,
-                        .mode       = 3U,
-                        .eps        = eng->hp.rms_eps,
-                        .n_k_heads  = eng->hp.ssm_group_count,
-                        .ckpt_bda   = ck0_bda + rs->ssm_off,
-                        .n_save     = 1U,
-                        .replay_bda = eng->dn_replay_slab.bda + (uint64_t)r * eng->dn_replay_layer_stride
+                        .state_bda    = rs->ssm_bda,
+                        .M            = found,
+                        .mode         = 3U,
+                        .eps          = eng->hp.rms_eps,
+                        .n_k_heads    = eng->hp.ssm_group_count,
+                        .ckpt_bda     = ck0_bda + rs->ssm_off,
+                        .n_save       = 1U,
+                        .conv_rel_off = (int32_t)((int64_t)rs->conv_off - (int64_t)rs->ssm_off),
+                        .replay_bda   = eng->dn_replay_slab.bda + (uint64_t)r * eng->dn_replay_layer_stride
                     };
                     sc_vk_cmd_dispatch(rcmd, &eng->p_deltanet_ckpt_m8, &rp, eng->hp.ssm_time_step_rank, 1U, 1U);
+                }
+                if (eng->slim_ckpt && eng->state_ple_bytes > 0U) {
+                    sc_vk_cmd_barrier_transfer_to_compute(rcmd);
                 }
                 sc_vk_cmd_barrier_compute(rcmd);
                 uint64_t rv = comp_submit(eng, rcmd, VK_NULL_HANDLE, 0);

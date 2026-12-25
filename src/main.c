@@ -3685,6 +3685,11 @@ int main(int argc, char **argv) {
     if (scfg.burst_edit && max_ck < 4U) max_ck = 4U;
     if (max_ck > 0U && max_ck < 3U) max_ck = 3U; /* P6-5 Token Recycling extends k_drafted up to 3 (M <= 4) */
     ecfg.max_ckpt_slots = (int32_t)max_ck;
+    {
+        const char *no_slim = getenv("SC_NO_SLIM_CKPT");
+        ecfg.slim_ckpt = (max_ck > 1U && !scfg.dflash2_tree && !scfg.burst_edit &&
+                          !(no_slim && no_slim[0] == '1'));
+    }
 
     char auto_s1[512], auto_s2[512];
     if (!ecfg.shard1_path || !ecfg.shard2_path) {

@@ -31,7 +31,7 @@ layout(push_constant) uniform Push {
     uint64_t conv_alt_bda; /* mode 2: Q/K ping-pong conv buffer [3, 4096] F32 */
     int      conv_rel_off; /* mode 2: byte delta (conv_off - ssm_off) inside state_slab & ckpt_slab */
     uint     conv_parity;  /* mode 2: bit0=parity, bit1=tree, bit31=save_replay (skip CKS4[1..]) */
-    uint64_t replay_bda;   /* mode 2 save / mode 3 replay: [M<=8, 8256] F32 (q,k,v,beta,decay) */
+    uint64_t replay_bda;   /* mode 2 save / mode 3 replay: [M<=8, 16448] F32 (q,k,v,beta,decay,conv_in[8192]) */
 } pc;
 
 #ifndef DN_MAX_M
@@ -139,9 +139,10 @@ void main() {
     float norm_w  = NORM.d[local_t];
     uint  h_base  = h * 128u * 32u;
 
-    /* mode == 3: Exact bit-identical SSM Reject-Replay from ckpt[0] -> state_bda for tokens [n_save .. n_save+M-1] */
+    /* mode == 3: Exact bit-identical SSM + Conv Reject-Replay from ckpt[0] -> state_bda for tokens [n_save .. n_save+M-1] */
     if (pc.mode == 3u) {
-        const uint RP_STRIDE = 8256u;
+        const uint RP_STRIDE = 16448u;
+        const uint RP_CONV_OFF = 8256u;
         uint h  = gl_WorkGroupID.x;
         uint kh = h % pc.n_k_heads;
         uint h_base = h * 128u * 32u;
@@ -172,6 +173,37 @@ void main() {
                 sv += delta_j * kv;
             }
             SDST.d[s_idx] = sv;
+        }
+        uint64_t conv_dst_bda = (pc.conv_rel_off >= 0)
+            ? (pc.state_bda + uint64_t(pc.conv_rel_off))
+            : (pc.state_bda - uint64_t(-pc.conv_rel_off));
+        uint64_t conv_ck0_bda = (pc.conv_rel_off >= 0)
+            ? (pc.ckpt_bda + uint64_t(pc.conv_rel_off))
+            : (pc.ckpt_bda - uint64_t(-pc.conv_rel_off));
+        F32Buf CDST = F32Buf(conv_dst_bda);
+        F32Buf CCK0 = F32Buf(conv_ck0_bda);
+        int last_t = int(pc.n_save + pc.M - 1u);
+        if (h < pc.n_k_heads) {
+            uint qc = half_id * K_OFF + kh * 128u + local_t;
+            for (uint sl = 0u; sl < 3u; ++sl) {
+                int idx = last_t - (2 - int(sl));
+                if (idx <= 0) {
+                    CDST.d[sl * CONV_CH + qc] = CCK0.d[uint(clamp(idx + 2, 0, 2)) * CONV_CH + qc];
+                } else {
+                    CDST.d[sl * CONV_CH + qc] = RP.d[uint(max(idx, 1)) * RP_STRIDE + RP_CONV_OFF + qc];
+                }
+            }
+        }
+        if (half_id == 0u) {
+            uint vc = V_OFF + h * 128u + local_t;
+            for (uint sl = 0u; sl < 3u; ++sl) {
+                int idx = last_t - (2 - int(sl));
+                if (idx <= 0) {
+                    CDST.d[sl * CONV_CH + vc] = CCK0.d[uint(clamp(idx + 2, 0, 2)) * CONV_CH + vc];
+                } else {
+                    CDST.d[sl * CONV_CH + vc] = RP.d[uint(max(idx, 1)) * RP_STRIDE + RP_CONV_OFF + vc];
+                }
+            }
         }
         return;
     }
@@ -238,11 +270,14 @@ void main() {
                 if (half_id == 0u) s_q[m][vi] = vec4(val, v1, v2, v3);
                 else               s_k[m][vi] = vec4(val, v1, v2, v3);
             }
-            if (m < pc.n_save && h < pc.n_k_heads) {
+            if (m < pc.n_save && h < pc.n_k_heads && (!save_replay || m == 0u)) {
                 F32Buf CKC = F32Buf(ck_conv_bda + uint64_t(m) * pc.ckpt_stride);
                 CKC.d[0u * CONV_CH + qc] = s1;
                 CKC.d[1u * CONV_CH + qc] = s2;
                 CKC.d[2u * CONV_CH + qc] = s3;
+            }
+            if (save_replay && h < pc.n_k_heads) {
+                F32Buf(pc.replay_bda).d[m * 16448u + 8256u + qc] = s3;
             }
 #if DN_MAX_M >= 8
             if (is_tree_2) { qk_h0[m] = s1; qk_h1[m] = s2; qk_h2[m] = s3; }
@@ -277,11 +312,14 @@ void main() {
 #endif
                 float vs3 = QKV_IN.d[m * IN_STRIDE + vc];
                 s_v[m][local_t] = sc_silu(vcw.x * vs0 + vcw.y * vs1 + vcw.z * vs2 + vcw.w * vs3);
-                if (m < pc.n_save) {
+                if (m < pc.n_save && (!save_replay || m == 0u)) {
                     F32Buf CKC = F32Buf(ck_conv_bda + uint64_t(m) * pc.ckpt_stride);
                     CKC.d[0u * CONV_CH + vc] = vs1;
                     CKC.d[1u * CONV_CH + vc] = vs2;
                     CKC.d[2u * CONV_CH + vc] = vs3;
+                }
+                if (save_replay) {
+                    F32Buf(pc.replay_bda).d[m * 16448u + 8256u + vc] = vs3;
                 }
 #if DN_MAX_M >= 8
                 if (is_tree_2) { v_h0[m] = vs1; v_h1[m] = vs2; v_h2[m] = vs3; }
@@ -330,7 +368,7 @@ void main() {
     bool is_tree = (pc.mode == 1u) && ((parity_raw & 2u) != 0u);
 #endif
     if (save_replay) {
-        const uint RP_STRIDE = 8256u;
+        const uint RP_STRIDE = 16448u;
         F32Buf     RP  = F32Buf(pc.replay_bda);
         F32Vec4Buf RP4 = F32Vec4Buf(pc.replay_bda);
         for (uint m = 0u; m < pc.M; ++m) {
