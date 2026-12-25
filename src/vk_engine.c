@@ -15113,6 +15113,7 @@ static int prefill_layer_major_exl3(
     float         *out_last_h_nextn
 ) {
     if (!eng || !tokens || P == 0U || P > 65535U || !eng->has_exl3) return -1;
+    if (!ensure_kv_capacity(eng, eng->pos + P)) return -2;
     if (!ensure_live_in_state_slab(eng)) return -2;
 
     const sc_hparams_t *hp = &eng->hp;
