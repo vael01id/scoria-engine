@@ -973,7 +973,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_gemm_q4_k_lds, p_gemm_q4_k_lds_w64;         /* M = 5..64 LDS-streaming Q4_K AoS */
     sc_vk_pipeline_t   p_gemm_q4_k_soa_lds, p_gemm_q4_k_soa_lds_w64; /* M = 5..64 LDS-streaming Q4_K SOA */
     sc_vk_pipeline_t   p_gemm_q8_0_lds_w64;                          /* M = 5..64 LDS-streaming Q8_0 (W64) */
-    sc_vk_pipeline_t   p_gemm_dp4a[3];                               /* OP=0 Q8_0_SOA, 1 Q4_K_SOA, 2 Q8_0_INT (TN=TM=64 KS=128) */
+    sc_vk_pipeline_t   p_gemm_dp4a[4];                               /* OP=0 Q8_0_SOA, 1 Q4_K_SOA, 2 Q8_0_INT, 3 Q4_K_INT */
     sc_vk_pipeline_t   p_gemm_f32_m64, p_gemm_f32_m8;                /* M = 5..64 / 1..8 F32 */
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
@@ -2648,9 +2648,9 @@ static void cmd_matvec_rows(
     }
     if (M > SC_MAX_BATCH_GPU) {
         if (!eng->burst_cap_active && !eng->eval_logits_cb && M >= 130U && M <= SC_PF_SUB && (mat->ne0 & 127U) == 0U &&
-            ((mat->type == SC_TYPE_Q8_0) || (mat->type == SC_TYPE_Q4_K && mat->is_q4k_soa)) &&
+            (mat->type == SC_TYPE_Q8_0 || mat->type == SC_TYPE_Q4_K) &&
             !(getenv("SC_NO_DP4A_GEMM") && getenv("SC_NO_DP4A_GEMM")[0] == '1')) {
-            uint32_t op = (mat->type == SC_TYPE_Q4_K) ? 1U : (mat->is_q8_soa ? 0U : 2U);
+            uint32_t op = (mat->type == SC_TYPE_Q4_K) ? (mat->is_q4k_soa ? 1U : 3U) : (mat->is_q8_soa ? 0U : 2U);
             pc_matvec_t pc = {
                 .w_bda = w_bda,
                 .x_bda = x_use,
@@ -5649,7 +5649,7 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         LOAD_PIPE(eng->p_gemm_q4_k_soa, "gemm_q4_k.spv", sizeof(pc_matvec_t),      32U, &si_soa);
         LOAD_PIPE(eng->p_gemm_q4_k_lds,     "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 32U, NULL);
         LOAD_PIPE(eng->p_gemm_q4_k_soa_lds, "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 32U, &si_soa);
-        for (uint32_t op = 0U; op < 3U; ++op) {
+        for (uint32_t op = 0U; op < 4U; ++op) {
             VkSpecializationMapEntry de = { 0, 0, sizeof(uint32_t) };
             VkSpecializationInfo dsi = { 1, &de, sizeof(uint32_t), &op };
             LOAD_PIPE(eng->p_gemm_dp4a[op], "gemm_q4k_q80_dp4a.spv", sizeof(pc_matvec_t), 32U, &dsi);
@@ -6596,7 +6596,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
      * Keep native Q8_0 for tiny synthetic self-tests so MTP matches exact Q8_0 CPU reference. */
     if (eng->has_exl3) {
         const uint64_t pf_cur_bytes = (uint64_t)SC_PREFILL_MAX_P * D * 4ULL;
-        const uint64_t work_bytes   = 12ULL * 1024ULL * 1024ULL;
+        const uint64_t work_bytes   = 28ULL * 1024ULL * 1024ULL;
         if (!sc_vk_slab_alloc(&eng->vk, pf_cur_bytes + work_bytes, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->exl3_act_slab)) {
             set_err(err_buf, err_cap, "exl3_act_slab DEVICE_LOCAL alloc failed");
             return -7;
@@ -8453,7 +8453,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_lds_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_lds_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_lds_w64);
-    for (uint32_t op = 0U; op < 3U; ++op) sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_dp4a[op]);
+    for (uint32_t op = 0U; op < 4U; ++op) sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_dp4a[op]);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_f32_m64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_f32_m8);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
@@ -12277,8 +12277,8 @@ static void cmd_dispatch_pf_exl3_m64(
     const uint32_t a_stride_gu = (16U + H + 15U) & ~15U;
     const uint32_t a_stride_dn = (16U + F + 15U) & ~15U;
     const uint64_t work_stride = ((uint64_t)(2U * a_stride_gu + a_stride_dn + 2U * F * 4U) * 64ULL + 255ULL) & ~255ULL;
-    const uint32_t chunk_cap = (eng->exl3_work_size / work_stride < 16ULL)
-                             ? (uint32_t)(eng->exl3_work_size / work_stride) : 16U;
+    const uint32_t chunk_cap = (eng->exl3_work_size / work_stride < 48ULL)
+                             ? (uint32_t)(eng->exl3_work_size / work_stride) : 48U;
     if (chunk_cap == 0U) return;
     for (uint32_t off = 0U; off < n_jobs; off += chunk_cap) {
         uint32_t cnt = n_jobs - off;
@@ -14975,25 +14975,29 @@ static void lm_record_csr_reduce(
     uint32_t *coff   = ctx->csr_off[bank];
     uint32_t *cslots = ctx->csr_slots[bank];
     uint32_t n_touch = 0U;
+    uint32_t min_tid = ctx->P, max_tid = 0U;
     for (uint32_t s = 0U; s < slot_cur; ++s) {
         uint32_t tid = (uint32_t)ctx->pend_tok[s];
         if (ctx->tok_gen[tid] != g) {
             ctx->tok_gen[tid]  = g;
             ctx->tok_head[tid] = -1;
-            ctoks[n_touch++]   = tid;
+            if (tid < min_tid) min_tid = tid;
+            if (tid > max_tid) max_tid = tid;
         }
         ctx->slot_next[s]  = (uint32_t)ctx->tok_head[tid];
         ctx->tok_head[tid] = (int32_t)s;
     }
     uint32_t w = 0U;
-    for (uint32_t ti = 0U; ti < n_touch; ++ti) {
-        coff[ti] = w;
-        uint32_t tid = ctoks[ti];
+    for (uint32_t tid = min_tid; tid <= max_tid; ++tid) {
+        if (ctx->tok_gen[tid] != g) continue;
+        ctoks[n_touch] = tid;
+        coff[n_touch]  = w;
         int32_t cur = ctx->tok_head[tid];
         while (cur >= 0) {
             cslots[w++] = (uint32_t)cur;
             cur = (int32_t)ctx->slot_next[(uint32_t)cur];
         }
+        n_touch++;
     }
     coff[n_touch] = w;
     sc_vk_cmd_barrier_compute(cmd);
@@ -15231,7 +15235,7 @@ static int prefill_layer_major_exl3(
         const uint32_t cl       = cache_layer_id(eng, il);
         const bool is_recr      = (hp->recurrent_layers[il] != 0U);
 
-        /* Optional PLE pass (Layer 1 only): double-buffered IoRing directly into lm_res_hc */
+        /* Optional PLE pass (Layer 1 only): double-buffered IoRing + batched M=32 p0/key/val/p1 */
         if (L->has_ple && ple_rows) {
             double t_ple = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
             sc_io_info_t io_info;
@@ -15287,32 +15291,32 @@ static int prefill_layer_major_exl3(
                 cmd_barrier_host_to_gpu(cmd);
                 if (!first_pb) sc_vk_cmd_barrier_compute(cmd);
                 first_pb = false;
-                for (uint32_t k = 0U; k < bcnt; k += SC_MAX_BATCH_GPU) {
-                    uint32_t sm = bcnt - k; if (sm > SC_MAX_BATCH_GPU) sm = SC_MAX_BATCH_GPU;
-                    if (k > 0U) sc_vk_cmd_barrier_compute(cmd);
-                    VkDeviceAddress st_sub   = staging_slot_bda(eng, ple_slot[cur_pb]);
-                    VkDeviceAddress ctrl_sub = eng->bar_ctrl_bda + (uint64_t)cur_pb * 2048ULL + (uint64_t)k * ple_nh * 4ULL;
-                    VkDeviceAddress res_sub  = bda_lm_res + (uint64_t)(bsub + k) * hc_dim * 4ULL;
-                    pc_ple_t p0 = { .a_bda = st_sub, .b_bda = eng->bda_ple_emb, .c_bda = ctrl_sub, .M = sm, .mode = 0U, .eps = hp->rms_eps, .D = D };
-                    sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p0, SC_PLE_N_HEADS, sm, 1U);
+                VkDeviceAddress st_sub   = staging_slot_bda(eng, ple_slot[cur_pb]);
+                VkDeviceAddress ctrl_sub = eng->bar_ctrl_bda + (uint64_t)cur_pb * 2048ULL;
+                VkDeviceAddress res_blk  = bda_lm_res + (uint64_t)bsub * hc_dim * 4ULL;
+                pc_ple_t p0 = { .a_bda = st_sub, .b_bda = eng->bda_b4, .c_bda = ctrl_sub, .M = bcnt, .mode = 0U, .eps = hp->rms_eps, .D = D };
+                sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p0, SC_PLE_N_HEADS, bcnt, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
+                VkDeviceAddress ple_q8 = 0ULL;
+                if (mat_needs_q8_1(L->ple_key.type) || mat_needs_q8_1(L->ple_value.type)) {
+                    cmd_quant_q8_1(eng, cmd, eng->bda_b4, eng->bda_tmp_q8, L->ple_key.ne0, bcnt);
                     sc_vk_cmd_barrier_compute(cmd);
-                    VkDeviceAddress ple_q8 = 0ULL;
-                    if (mat_needs_q8_1(L->ple_key.type) || mat_needs_q8_1(L->ple_value.type)) {
-                        cmd_quant_q8_1(eng, cmd, eng->bda_ple_emb, eng->bda_tmp_q8, L->ple_key.ne0, sm);
-                        sc_vk_cmd_barrier_compute(cmd);
-                        ple_q8 = eng->bda_tmp_q8;
-                    }
-                    cmd_matvec(eng, cmd, &L->ple_key,   eng->bda_ple_emb, ple_q8, eng->bda_b0, sm, 0U, 1.0f);
-                    cmd_matvec(eng, cmd, &L->ple_value, eng->bda_ple_emb, ple_q8, eng->bda_b1, sm, 0U, 1.0f);
-                    if (eng->has_writer_overlay && L->ple_value.ne1 == eng->writer_ovl_dim) {
-                        sc_vk_cmd_barrier_compute(cmd);
-                        cmd_writer_overlay(eng, cmd, eng->bda_b1, sm);
-                    }
+                    ple_q8 = eng->bda_tmp_q8;
+                }
+                cmd_matvec(eng, cmd, &L->ple_key,   eng->bda_b4, ple_q8, eng->bda_b0, bcnt, 0U, 1.0f);
+                cmd_matvec(eng, cmd, &L->ple_value, eng->bda_b4, ple_q8, eng->bda_b1, bcnt, 0U, 1.0f);
+                if (eng->has_writer_overlay && L->ple_value.ne1 == eng->writer_ovl_dim) {
                     sc_vk_cmd_barrier_compute(cmd);
-                    pc_ple_t p1 = { .a_bda = eng->bda_b0, .b_bda = eng->bda_b1, .c_bda = res_sub, .d_bda = L->ple_norm_key, .e_bda = L->ple_norm_query, .f_bda = L->ple_norm_conv, .g_bda = eng->bda_b2, .h_bda = eng->bda_b3, .M = sm, .mode = 1U, .eps = hp->rms_eps, .D = D };
-                    sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p1, hc, sm, 1U);
-                    sc_vk_cmd_barrier_compute(cmd);
-                    pc_ple_t p2 = { .a_bda = eng->bda_b3, .b_bda = eng->ple_hist_bda, .c_bda = L->ple_conv1d, .d_bda = res_sub, .e_bda = eng->bda_b2, .f_bda = res_sub, .M = sm, .mode = 2U, .eps = hp->rms_eps, .D = D };
+                    cmd_writer_overlay(eng, cmd, eng->bda_b1, bcnt);
+                }
+                sc_vk_cmd_barrier_compute(cmd);
+                pc_ple_t p1 = { .a_bda = eng->bda_b0, .b_bda = eng->bda_b1, .c_bda = res_blk, .d_bda = L->ple_norm_key, .e_bda = L->ple_norm_query, .f_bda = L->ple_norm_conv, .g_bda = eng->bda_b2, .h_bda = eng->bda_b3, .M = bcnt, .mode = 1U, .eps = hp->rms_eps, .D = D };
+                sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p1, hc, bcnt, 1U);
+                sc_vk_cmd_barrier_compute(cmd);
+                for (uint32_t m0 = 0U; m0 < bcnt; m0 += SC_MAX_BATCH_GPU) {
+                    uint32_t cm = bcnt - m0; if (cm > SC_MAX_BATCH_GPU) cm = SC_MAX_BATCH_GPU;
+                    uint64_t moff = (uint64_t)m0 * hc_dim * 4ULL;
+                    pc_ple_t p2 = { .a_bda = eng->bda_b3 + moff, .b_bda = eng->ple_hist_bda, .c_bda = L->ple_conv1d, .d_bda = res_blk + moff, .e_bda = eng->bda_b2 + moff, .f_bda = res_blk + moff, .M = cm, .mode = 2U, .eps = hp->rms_eps, .D = D };
                     sc_vk_cmd_dispatch(cmd, &eng->p_ple, &p2, (hc * D + 127U) / 128U, 1U, 1U);
                     sc_vk_cmd_barrier_compute(cmd);
                 }

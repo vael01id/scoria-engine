@@ -10,7 +10,7 @@
  * Dispatch: gx = ceil(N / 64), gy = ceil(M / 64), gz = 1.
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-layout(constant_id = 0) const uint OP = 1u; /* 0 = Q8_0_SOA, 1 = Q4_K_SOA, 2 = Q8_0_INT */
+layout(constant_id = 0) const uint OP = 1u; /* 0=Q8_0_SOA, 1=Q4_K_SOA, 2=Q8_0_INT, 3=Q4_K_INT */
 
 layout(push_constant) uniform Push {
     uint64_t w_bda;
@@ -57,6 +57,7 @@ void main() {
 
     U32Vec4Buf      W4  = U32Vec4Buf(pc.w_bda);
     BlockQ4_KHdrBuf WH  = BlockQ4_KHdrBuf(pc.w_bda + uint64_t(pc.pad) * uint64_t(n_blk) * 16ul);
+    BlockQ4_KBuf    WKI = BlockQ4_KBuf(pc.w_bda);
     U32Buf          XU  = U32Buf(pc.x_bda);
     F16Buf          W8D = F16Buf(pc.w_bda + uint64_t(pc.pad) * uint64_t(n_sb) * 2ul);
     BlockQ8_0Buf    W8I = BlockQ8_0Buf(pc.w_bda);
@@ -71,22 +72,32 @@ void main() {
         if (sb0 > 0u) barrier();
         uint dst = l_row * KS_P + l_sb * 9u;
         if (ok_r) {
-            if (OP == 1u) {
+            if (OP == 1u || OP == 3u) {
                 uint cur_sb = sb0 + l_sb;
                 uint blk = cur_sb >> 3u;
                 uint is  = cur_sb & 7u;
                 uint qp  = is >> 1u;
-                uint qbase = (r_g * n_blk + blk) * 8u + qp * 2u;
-                uvec4 q0 = W4.d[qbase];
-                uvec4 q1 = W4.d[qbase + 1u];
-                if ((is & 1u) == 0u) { q0 &= uvec4(0x0F0F0F0Fu); q1 &= uvec4(0x0F0F0F0Fu); }
-                else                 { q0 = (q0 >> 4u) & uvec4(0x0F0F0F0Fu); q1 = (q1 >> 4u) & uvec4(0x0F0F0F0Fu); }
-                Wp[dst+0u]=q0.x; Wp[dst+1u]=q0.y; Wp[dst+2u]=q0.z; Wp[dst+3u]=q0.w;
-                Wp[dst+4u]=q1.x; Wp[dst+5u]=q1.y; Wp[dst+6u]=q1.z; Wp[dst+7u]=q1.w;
-                BlockQ4_KHdr h = WH.b[r_g * n_blk + blk];
-                uint sc, mn; sc_get_scale_min_k4(is, h.scales, sc, mn);
-                Wd[l_row * 4u + l_sb] = float(h.d) * float(sc);
-                Wm[l_row * 4u + l_sb] = float(h.dmin) * float(mn);
+                if (OP == 1u) {
+                    uint qbase = (r_g * n_blk + blk) * 8u + qp * 2u;
+                    uvec4 q0 = W4.d[qbase];
+                    uvec4 q1 = W4.d[qbase + 1u];
+                    if ((is & 1u) == 0u) { q0 &= uvec4(0x0F0F0F0Fu); q1 &= uvec4(0x0F0F0F0Fu); }
+                    else                 { q0 = (q0 >> 4u) & uvec4(0x0F0F0F0Fu); q1 = (q1 >> 4u) & uvec4(0x0F0F0F0Fu); }
+                    Wp[dst+0u]=q0.x; Wp[dst+1u]=q0.y; Wp[dst+2u]=q0.z; Wp[dst+3u]=q0.w;
+                    Wp[dst+4u]=q1.x; Wp[dst+5u]=q1.y; Wp[dst+6u]=q1.z; Wp[dst+7u]=q1.w;
+                    BlockQ4_KHdr h = WH.b[r_g * n_blk + blk];
+                    uint sc, mn; sc_get_scale_min_k4(is, h.scales, sc, mn);
+                    Wd[l_row * 4u + l_sb] = float(h.d) * float(sc);
+                    Wm[l_row * 4u + l_sb] = float(h.dmin) * float(mn);
+                } else {
+                    uint qb = r_g * n_blk + blk;
+                    uint qs_off = qp * 8u;
+                    uint sh = (is & 1u) * 4u;
+                    [[unroll]] for (uint k = 0u; k < 8u; ++k) Wp[dst + k] = (WKI.b[qb].qs[qs_off + k] >> sh) & 0x0F0F0F0Fu;
+                    uint sc, mn; sc_get_scale_min_k4(is, WKI.b[qb].scales, sc, mn);
+                    Wd[l_row * 4u + l_sb] = float(WKI.b[qb].d) * float(sc);
+                    Wm[l_row * 4u + l_sb] = float(WKI.b[qb].dmin) * float(mn);
+                }
             } else if (OP == 0u) {
                 uint idx = r_g * n_sb + sb0 + l_sb;
                 uvec4 q0 = W4.d[idx * 2u];
@@ -103,18 +114,18 @@ void main() {
         } else {
             [[unroll]] for (uint k = 0u; k < 8u; ++k) Wp[dst + k] = 0u;
             Wd[l_row * 4u + l_sb] = 0.0;
-            if (OP == 1u) Wm[l_row * 4u + l_sb] = 0.0;
+            if (OP == 1u || OP == 3u) Wm[l_row * 4u + l_sb] = 0.0;
         }
         if (ok_m) {
             uint bu = ((m0 + l_row) * n_sb + sb0 + l_sb) * 9u;
             vec2 ds = unpackHalf2x16(XU.d[bu]);
             Ad[l_row * 4u + l_sb] = ds.x;
-            if (OP == 1u) As[l_row * 4u + l_sb] = ds.y;
+            if (OP == 1u || OP == 3u) As[l_row * 4u + l_sb] = ds.y;
             [[unroll]] for (uint k = 0u; k < 8u; ++k) Ap[dst + k] = XU.d[bu + 1u + k];
         } else {
             [[unroll]] for (uint k = 0u; k < 8u; ++k) Ap[dst + k] = 0u;
             Ad[l_row * 4u + l_sb] = 0.0;
-            if (OP == 1u) As[l_row * 4u + l_sb] = 0.0;
+            if (OP == 1u || OP == 3u) As[l_row * 4u + l_sb] = 0.0;
         }
         barrier();
 
@@ -140,16 +151,16 @@ void main() {
             }
             float wd[4] = float[4](Wd[(cBase+0u)*4u+sb], Wd[(cBase+1u)*4u+sb], Wd[(cBase+16u)*4u+sb], Wd[(cBase+17u)*4u+sb]);
             float wm[4] = float[4](0.0, 0.0, 0.0, 0.0);
-            if (OP == 1u) {
+            if (OP == 1u || OP == 3u) {
                 wm[0] = Wm[(cBase+0u)*4u+sb]; wm[1] = Wm[(cBase+1u)*4u+sb];
                 wm[2] = Wm[(cBase+16u)*4u+sb]; wm[3] = Wm[(cBase+17u)*4u+sb];
             }
             [[unroll]] for (uint m = 0u; m < 4u; ++m) {
                 float ad = Ad[(tBase+m)*4u+sb];
-                float as = (OP == 1u) ? As[(tBase+m)*4u+sb] : 0.0;
+                float as = (OP == 1u || OP == 3u) ? As[(tBase+m)*4u+sb] : 0.0;
                 [[unroll]] for (uint n = 0u; n < 4u; ++n) {
-                    if (OP == 1u) facc[m][n] += wd[n]*ad*float(a[m][n]) - wm[n]*as;
-                    else          facc[m][n] += wd[n]*ad*float(a[m][n]);
+                    if (OP == 1u || OP == 3u) facc[m][n] += wd[n]*ad*float(a[m][n]) - wm[n]*as;
+                    else                      facc[m][n] += wd[n]*ad*float(a[m][n]);
                 }
             }
         }
