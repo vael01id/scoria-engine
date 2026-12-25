@@ -67,9 +67,12 @@ typedef struct sc_io sc_io_t;
 #define SC_SCPACK_VERSION_KBVQ 3U          /* P6-4 KBVQ-MoE 2.50-bpw 9-bit codebook VQ shadow pack */
 #define SC_SCPACK_VERSION_Q3S  4U          /* P7-5 Q3_S 3.50-bpw signed 3-bit shadow pack */
 #define SC_SCPACK_VERSION_SOA  5U          /* P9-5 lossless pre-repacked IQ4_XS 16B-SoA gate/up */
+#define SC_SCPACK_VERSION_EXL3 6U          /* CE-5 EXL3-KFC mixed-bpw contiguous 16KB-header blobs */
 #define SC_SCPACK_KBVQ_CB_OFF  126976ULL   /* 124 KiB, 4KB-aligned codebook offset inside header pad */
 #define SC_KBVQ_CB_ENTRIES     1024U       /* 2 codebooks x 512 x uint32_t (4096 B) */
 #define SC_SCPACK_DATA_OFF     131072ULL   /* 128 KiB, 4KB-aligned start of expert payloads */
+#define SC_SCPACK_EXL3_META_OFF 131072ULL  /* 128 KiB: uint8_t bits2[41][256] (10,496 B) */
+#define SC_SCPACK_EXL3_DATA_OFF 143360ULL  /* 140 KiB, 4KB-aligned start of EXL3 expert payloads */
 
 typedef struct {
     uint32_t magic;

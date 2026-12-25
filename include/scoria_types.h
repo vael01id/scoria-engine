@@ -62,6 +62,13 @@
 #define SC_EXP_CLASS_B_BYTES    2162688U /* 2,112 KiB: L0..2, L33..39 (Q5_K*3)   */
 #define SC_EXP_CLASS_C_BYTES    3342336U /* 3,264 KiB: L40 MTP (Q8_0*3)          */
 
+#define SC_EXL3_EXP_MAGIC       0x33584353U /* "SCX3" */
+#define SC_EXL3_EXP_HDR_BYTES   16384U      /* 16 KiB: suh/svh + 1KB meta/pad */
+#define SC_EXP_EXL3_S_BYTES     1064960U    /* 1,040 KiB: EXL3-KFC small bucket */
+#define SC_EXP_EXL3_M_BYTES     1327104U    /* 1,296 KiB: EXL3-KFC med bucket   */
+#define SC_EXP_EXL3_L_BYTES     1720320U    /* 1,680 KiB: EXL3-KFC large bucket */
+#define SC_EXP_EXL3_MTP_BYTES   802816U     /* 784 KiB:   EXL3-KFC MTP 2.0 bpw  */
+
 /* GGML tensor quantization types (binary IDs per ggml/GGUF v3 spec) */
 typedef enum {
     SC_TYPE_F32    = 0,
@@ -81,7 +88,8 @@ typedef enum {
     SC_TYPE_BF16   = 30,
     SC_TYPE_KBVQ   = 31,
     SC_TYPE_Q3_S   = 32,
-    SC_TYPE_COUNT  = 33
+    SC_TYPE_EXL3   = 33,
+    SC_TYPE_COUNT  = 34
 } sc_ggml_type_t;
 
 /* Packed quantization block layouts for the 5 quantized active types */
@@ -171,6 +179,7 @@ static inline sc_type_traits_t sc_ggml_type_traits(uint32_t type) {
         case SC_TYPE_BF16:   return (sc_type_traits_t){ 1U,   2U,   "BF16"   };
         case SC_TYPE_KBVQ:   return (sc_type_traits_t){ 256U, 80U,  "KBVQ"   };
         case SC_TYPE_Q3_S:   return (sc_type_traits_t){ 256U, 112U, "Q3_S"   };
+        case SC_TYPE_EXL3:   return (sc_type_traits_t){ 256U, 0U,   "EXL3"   };
         default:             return (sc_type_traits_t){ 0U,   0U,   "UNKNOWN"};
     }
 }

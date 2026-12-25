@@ -63,6 +63,7 @@ typedef struct {
     uint32_t bos_token_id;
     uint32_t eos_token_id;
     uint32_t pad_token_id;
+    bool     is_exl3;
 } sc_hparams_t;
 
 typedef struct {

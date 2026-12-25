@@ -68,6 +68,70 @@
 #define SC_MTP_MAX_CKPTS        8U
 #define SC_DF2_PF_CHUNK         256U
 #define SC_MAX_ACTIVE_EXPS      40U
+#define SC_OVL_MAGIC            0x4C564F53U /* "SOVL" */
+
+typedef struct {
+    uint64_t y_bda;
+    uint64_t r_bda;
+    uint32_t D;
+    uint32_t M;
+    float    scale;
+    uint32_t pad0;
+} pc_writer_overlay_t;
+
+typedef struct {
+    uint64_t desc_bda;
+    uint32_t hidden;
+    uint32_t ff_dim;
+    uint32_t flags;
+    uint32_t pad0;
+} pc_moe_exl3_t;
+
+typedef struct {
+    uint64_t desc_bda;
+    uint32_t hidden;
+    uint32_t ff_dim;
+    uint32_t t0;
+    uint32_t pad0;
+} pc_moe_pf_exl3_t;
+
+typedef struct {
+    uint64_t exp_bda;
+    uint64_t x_bda;
+    uint64_t xh_g_bda;
+    uint64_t xh_u_bda;
+    uint64_t xh_d_bda;
+    uint64_t gate_bda;
+    uint64_t up_bda;
+    uint64_t out_bda;
+    uint32_t M;
+    uint32_t b2_gu;
+    uint32_t b2_dn;
+    uint32_t pad0;
+    float    rw[4];
+} sc_exl3_moe_desc_t;
+_Static_assert(sizeof(sc_exl3_moe_desc_t) == 96, "sc_exl3_moe_desc_t must be 96B");
+
+typedef struct {
+    uint64_t exp_bda;
+    uint64_t x_bda;
+    uint64_t a_rec_g_bda;
+    uint64_t a_rec_u_bda;
+    uint64_t gate_bda;
+    uint64_t up_bda;
+    uint64_t out_bda;
+    uint64_t rw_bda;
+    uint32_t M;
+    uint32_t b2_gu;
+    uint32_t b2_dn;
+    uint32_t a_stride;
+    uint32_t tok_off;
+    uint32_t tok_pack[4];
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+} sc_exl3_pf_desc_t;
+_Static_assert(sizeof(sc_exl3_pf_desc_t) == 112, "sc_exl3_pf_desc_t must be 112B");
 
 typedef struct {
     uint64_t exp_bda;
@@ -854,6 +918,30 @@ struct sc_engine {
     uint64_t           hobbit_q2k_loads;
     uint64_t           hobbit_saved_bytes;
 
+    /* CE-5: Pure-Vulkan EXL3-KFC trellis backend */
+    bool               has_exl3;
+    uint8_t            exl3_bits2[SC_N_LAYERS][SC_N_EXPERTS];
+    uint8_t            exl3_pool_map[SC_N_LAYERS][SC_N_EXPERTS];
+    sc_vk_slab_t       exl3_act_slab;
+    uint64_t           off_exl3_pf_cur;
+    VkDeviceAddress    bda_exl3_pf_cur;
+    VkDeviceAddress    bda_exl3_work;
+    uint64_t           exl3_work_size;
+    sc_vk_slab_t       exl3_desc_slab;
+    uint64_t           exl3_desc_cur;
+    uint32_t           exl3_pf_cur_layer;
+    bool               exl3_pf_exact_only;
+    uint16_t           exl3_m4_eid[4096];
+    uint16_t           exl3_m16_eid[4096];
+
+    /* CE-8: Optional rank-1 writer projection overlay (.scovl) */
+    bool               has_writer_overlay;
+    sc_vk_slab_t       writer_ovl_slab;
+    VkDeviceAddress    writer_ovl_bda;
+    float             *writer_ovl_host;
+    float              writer_ovl_scale;
+    uint32_t           writer_ovl_dim;
+
     /* Pipelines */
     sc_vk_pipeline_t   p_quant_q8_1;
     sc_vk_pipeline_t   p_mv_f32, p_mv_f16, p_mv_iq4_xs;
@@ -913,6 +1001,12 @@ struct sc_engine {
     sc_vk_pipeline_t   p_lm_topk_q5k_lora[3], p_lm_topk_q5k_w64_lora[3];
     sc_vk_pipeline_t   p_topk_reduce;
     sc_vk_pipeline_t   p_requant_q4k;
+    sc_vk_pipeline_t   p_writer_overlay;
+    sc_vk_pipeline_t   p_moe_exl3_xf[2];     /* OP=0 xform_gu, OP=1 swiglu_xform_d */
+    sc_vk_pipeline_t   p_moe_exl3_g[6][3];   /* OP=2 [BITS2 idx][BATCH_M 1,2,4] */
+    sc_vk_pipeline_t   p_moe_exl3_d[6][3];   /* OP=3 [BITS2 idx][BATCH_M 1,2,4] */
+    sc_vk_pipeline_t   p_moe_pf_exl3_q[2];   /* OP=0 [STAGE 0,1] */
+    sc_vk_pipeline_t   p_moe_pf_exl3_g[6][2];/* OP=1 [BITS2 idx][STAGE 0,1] */
 
     /* Command buffers & timeline semaphores */
     VkCommandBuffer    comp_cmd[SC_COMP_CMDS];
@@ -2024,6 +2118,48 @@ static uint32_t exp_class_for_types(uint32_t gate_type, uint32_t down_type) {
     if (gate_type == SC_TYPE_IQ4_XS && down_type == SC_TYPE_Q4_K) return 0U;
     if (gate_type == SC_TYPE_Q5_K   && down_type == SC_TYPE_Q5_K) return 1U;
     return 2U; /* Q8_0 */
+}
+
+static const uint32_t k_exl3_bits2[6] = { 4U, 5U, 6U, 7U, 8U, 10U };
+
+static inline int exl3_b2_idx(uint32_t b2) {
+    switch (b2) {
+        case 4U:  return 0;
+        case 5U:  return 1;
+        case 6U:  return 2;
+        case 7U:  return 3;
+        case 8U:  return 4;
+        case 10U: return 5;
+        default:  return -1;
+    }
+}
+
+static inline sc_pool_id_t eng_pool_for(const sc_engine_t *eng, uint32_t cl, uint32_t eid) {
+    if (eng && eng->has_exl3 && cl < SC_N_LAYERS && eid < SC_N_EXPERTS) {
+        return (sc_pool_id_t)eng->exl3_pool_map[cl][eid];
+    }
+    return sc_cache_pool_for_layer(cl);
+}
+
+static uint8_t *exl3_alloc_desc(sc_engine_t *eng, uint64_t bytes, VkDeviceAddress *out_bda) {
+    uint64_t aligned = (bytes + 255ULL) & ~255ULL;
+    if (!eng->exl3_desc_slab.mapped || aligned > eng->exl3_desc_slab.size) return NULL;
+    if (eng->exl3_desc_cur + aligned > (eng->exl3_desc_slab.size - (512ULL * 1024ULL))) {
+        eng->exl3_desc_cur = 0ULL;
+    }
+    uint64_t off = eng->exl3_desc_cur;
+    eng->exl3_desc_cur += aligned;
+    if (out_bda) *out_bda = eng->exl3_desc_slab.bda + off;
+    return (uint8_t *)eng->exl3_desc_slab.mapped + off;
+}
+
+static inline void cmd_writer_overlay(const sc_engine_t *eng, VkCommandBuffer cmd, VkDeviceAddress y_bda, uint32_t M) {
+    if (!eng->has_writer_overlay || M == 0U || !eng->p_writer_overlay.pipeline) return;
+    pc_writer_overlay_t p = {
+        .y_bda = y_bda, .r_bda = eng->writer_ovl_bda,
+        .D = eng->writer_ovl_dim, .M = M, .scale = eng->writer_ovl_scale, .pad0 = 0U
+    };
+    sc_vk_cmd_dispatch(cmd, &eng->p_writer_overlay, &p, M, 1U, 1U);
 }
 
 /* ---- Command Buffer / Sync Helpers ---- */
@@ -3489,7 +3625,7 @@ static inline int eng_submit_expert_io_split(
     bool           *out_split
 ) {
     if (out_split) *out_split = false;
-    if (eng->cfg.split_proj_io && layer < eng->n_trunk && eid < SC_N_EXPERTS) {
+    if (!eng->has_exl3 && eng->cfg.split_proj_io && layer < eng->n_trunk && eid < SC_N_EXPERTS) {
         uint32_t parity = eid & 1U;
         bool is_hob = use_q2k && eng->has_hobbit && eng->hobbit_off[parity][layer][eid] != UINT64_MAX;
         bool is_str = !is_hob && eng->has_expert_stripe && eng->stripe_off[parity][layer][eid] != UINT64_MAX;
@@ -4487,6 +4623,17 @@ static bool fetch_token_embeddings(sc_engine_t *eng, const int32_t *tokens, uint
             if (use_ec) sc_embd_cache_insert(eng->embd_cache, (uint32_t)tokens[m], row_p);
         }
     }
+    if (eng->has_writer_overlay && eng->writer_ovl_host && D == eng->writer_ovl_dim) {
+        const float *rv = eng->writer_ovl_host;
+        const float sc = eng->writer_ovl_scale;
+        for (uint32_t m = 0; m < M; ++m) {
+            float *yv = dst_emb + (size_t)m * D;
+            float dot = 0.0f;
+            for (uint32_t i = 0; i < D; ++i) dot += rv[i] * yv[i];
+            float alpha = sc * dot;
+            for (uint32_t i = 0; i < D; ++i) yv[i] -= alpha * rv[i];
+        }
+    }
     return true;
 }
 
@@ -5305,6 +5452,43 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         fprintf(stderr, "[scoria] lora loaded: %s (entries=%u max_r=%u scale=%.4f, %.2f MiB)\n",
                 lp, n_ent, max_rank, (double)eff_scale, (double)tot_sz / 1048576.0);
     }
+    if (eng->cfg.writer_overlay_path && eng->cfg.writer_overlay_path[0] != '\0') {
+        const char *op = eng->cfg.writer_overlay_path;
+        FILE *of = fopen(op, "rb");
+        uint32_t hdr[8] = { 0 };
+        if (!of || fread(hdr, sizeof(hdr), 1U, of) != 1U ||
+            hdr[0] != SC_OVL_MAGIC || hdr[1] != 1U || hdr[2] != eng->hp.hidden_size) {
+            if (of) fclose(of);
+            set_err(err_buf, err_cap, "writer overlay invalid header: %s", op);
+            return -21;
+        }
+        float hscale = 0.0f;
+        memcpy(&hscale, &hdr[3], sizeof(float));
+        float eff_scale = (eng->cfg.writer_overlay_scale > 0.0f) ? eng->cfg.writer_overlay_scale : hscale;
+        const uint32_t odim = hdr[2];
+        const size_t vbytes = (size_t)odim * sizeof(float);
+        float *hv = (float *)malloc(vbytes);
+        if (!hv || fread(hv, 1U, vbytes, of) != vbytes || !isfinite(eff_scale)) {
+            free(hv);
+            fclose(of);
+            set_err(err_buf, err_cap, "writer overlay read failed: %s", op);
+            return -21;
+        }
+        fclose(of);
+        if (!sc_vk_slab_alloc(&eng->vk, 16384ULL, SC_VK_MEM_HOST_CACHED, 0, &eng->writer_ovl_slab)) {
+            free(hv);
+            set_err(err_buf, err_cap, "writer overlay slab alloc failed");
+            return -21;
+        }
+        memcpy(eng->writer_ovl_slab.mapped, hv, vbytes);
+        eng->writer_ovl_host    = hv;
+        eng->writer_ovl_bda     = eng->writer_ovl_slab.bda;
+        eng->writer_ovl_dim     = odim;
+        eng->writer_ovl_scale   = eff_scale;
+        eng->has_writer_overlay = true;
+        fprintf(stderr, "[scoria] writer overlay loaded: %s (dim=%u scale=%.4f)\n",
+                op, odim, (double)eff_scale);
+    }
     return 0;
 }
 
@@ -5498,6 +5682,43 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
     LOAD_PIPE(eng->p_argmax,      "argmax_vocab.spv",   sizeof(pc_argmax_t),       32U, NULL);
     LOAD_PIPE(eng->p_topk_reduce, "topk_vocab_reduce.spv", sizeof(pc_topk_reduce_t), 32U, NULL);
     LOAD_PIPE(eng->p_requant_q4k, "requant_q8_to_q4k.spv", sizeof(pc_requant_q4k_t), 32U, NULL);
+    if (eng->cfg.writer_overlay_path && eng->cfg.writer_overlay_path[0] != '\0') {
+        LOAD_PIPE(eng->p_writer_overlay, "writer_overlay.spv", sizeof(pc_writer_overlay_t), 32U, NULL);
+    }
+    if (eng->hp.is_exl3) {
+        for (uint32_t op = 0U; op < 2U; ++op) {
+            uint32_t xfv[4] = { op, 6U, 1U, 1U };
+            VkSpecializationMapEntry xfe[4] = {
+                { 0, 0U, 4U }, { 1, 4U, 4U }, { 2, 8U, 4U }, { 3, 12U, 4U }
+            };
+            VkSpecializationInfo xfsi = { 4, xfe, sizeof(xfv), xfv };
+            LOAD_PIPE(eng->p_moe_exl3_xf[op], "moe_expert_exl3.spv", sizeof(pc_moe_exl3_t), 32U, &xfsi);
+        }
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            for (uint32_t ms = 0U; ms < 3U; ++ms) {
+                VkSpecializationMapEntry me[4] = {
+                    { 0, 0U, 4U }, { 1, 4U, 4U }, { 2, 8U, 4U }, { 3, 12U, 4U }
+                };
+                uint32_t vg[4] = { 2U, k_exl3_bits2[bi], k_max_m[ms], 1U };
+                uint32_t vd[4] = { 3U, k_exl3_bits2[bi], k_max_m[ms], 1U };
+                VkSpecializationInfo sig = { 4, me, sizeof(vg), vg };
+                VkSpecializationInfo sid = { 4, me, sizeof(vd), vd };
+                LOAD_PIPE(eng->p_moe_exl3_g[bi][ms], "moe_expert_exl3.spv", sizeof(pc_moe_exl3_t), 32U, &sig);
+                LOAD_PIPE(eng->p_moe_exl3_d[bi][ms], "moe_expert_exl3.spv", sizeof(pc_moe_exl3_t), 32U, &sid);
+            }
+        }
+        for (uint32_t stg = 0U; stg < 2U; ++stg) {
+            VkSpecializationMapEntry pe[3] = { { 0, 0U, 4U }, { 1, 4U, 4U }, { 2, 8U, 4U } };
+            uint32_t qv[3] = { 0U, 6U, stg };
+            VkSpecializationInfo qsi = { 3, pe, sizeof(qv), qv };
+            LOAD_PIPE(eng->p_moe_pf_exl3_q[stg], "moe_gemm_prefill_exl3.spv", sizeof(pc_moe_pf_exl3_t), 32U, &qsi);
+            for (uint32_t bi = 0U; bi < 6U; ++bi) {
+                uint32_t gv[3] = { 1U, k_exl3_bits2[bi], stg };
+                VkSpecializationInfo gsi = { 3, pe, sizeof(gv), gv };
+                LOAD_PIPE(eng->p_moe_pf_exl3_g[bi][stg], "moe_gemm_prefill_exl3.spv", sizeof(pc_moe_pf_exl3_t), 32U, &gsi);
+            }
+        }
+    }
 
     for (uint32_t kv_mode = 0; kv_mode < 2U; ++kv_mode) {
         uint32_t qv0[2] = { kv_mode, 0U };
@@ -6304,8 +6525,25 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
 
     /* LL3: GPU Q8_0->Q4_K requant for blk.40 Pool C ONLY (2x MTP cache coverage, 0% trunk loss).
      * Keep native Q8_0 for tiny synthetic self-tests so MTP matches exact Q8_0 CPU reference. */
-    eng->mtp_pool_c_q4k = (eng->has_mtp && !tiny_test_cap);
-    eng->pool_b_q3s     = (eng->cfg.pool_b_q3s && eng->has_q3s && !tiny_test_cap);
+    if (eng->has_exl3) {
+        const uint64_t pf_cur_bytes = (uint64_t)SC_PREFILL_MAX_P * D * 4ULL;
+        const uint64_t work_bytes   = 12ULL * 1024ULL * 1024ULL;
+        if (!sc_vk_slab_alloc(&eng->vk, pf_cur_bytes + work_bytes, SC_VK_MEM_DEVICE_LOCAL, 0, &eng->exl3_act_slab)) {
+            set_err(err_buf, err_cap, "exl3_act_slab DEVICE_LOCAL alloc failed");
+            return -7;
+        }
+        eng->off_exl3_pf_cur = 0ULL;
+        eng->bda_exl3_pf_cur = eng->exl3_act_slab.bda;
+        eng->bda_exl3_work   = eng->exl3_act_slab.bda + pf_cur_bytes;
+        eng->exl3_work_size  = work_bytes;
+        if (!sc_vk_slab_alloc(&eng->vk, 4ULL * 1024ULL * 1024ULL, SC_VK_MEM_HOST_CACHED, 0, &eng->exl3_desc_slab)) {
+            set_err(err_buf, err_cap, "exl3_desc_slab HOST_CACHED alloc failed");
+            return -7;
+        }
+        eng->exl3_desc_cur = 0ULL;
+    }
+    eng->mtp_pool_c_q4k = (!eng->has_exl3 && eng->has_mtp && !tiny_test_cap);
+    eng->pool_b_q3s     = (!eng->has_exl3 && eng->cfg.pool_b_q3s && eng->has_q3s && !tiny_test_cap);
 
     /* Adaptive WDDM backoff loop: Radeon 680M heap[0]+heap[1] share a combined ~7.0 GiB WDDM
      * commit pool; on slab OOM, back off 256 MiB from the failing GPU tier into Tier-2 Host RAM
@@ -6314,11 +6552,20 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
     for (int attempt = 0; attempt < 8; ++attempt) {
         sc_cache_config_t ccfg = sc_cache_config_budgets(
             t1a_mib, t1b_mib, t2_mib, non_cache_mib, cache_ceil_mb);
-        if (eng->mtp_pool_c_q4k) {
-            ccfg.pool_slot_bytes_override[SC_POOL_C] = 3U * 589824U;
-        }
-        if (eng->pool_b_q3s) {
-            ccfg.pool_slot_bytes_override[SC_POOL_B] = 3U * 458752U;
+        if (eng->has_exl3) {
+            ccfg.pool_slot_bytes_override[SC_POOL_A] = SC_EXP_EXL3_S_BYTES;
+            ccfg.pool_slot_bytes_override[SC_POOL_B] = SC_EXP_EXL3_M_BYTES;
+            ccfg.pool_slot_bytes_override[SC_POOL_C] = SC_EXP_EXL3_MTP_BYTES;
+            ccfg.pool_slot_bytes_override[SC_POOL_D] = SC_EXP_EXL3_L_BYTES;
+            ccfg.has_expert_pool = true;
+            memcpy(ccfg.expert_pool, eng->exl3_pool_map, sizeof(eng->exl3_pool_map));
+        } else {
+            if (eng->mtp_pool_c_q4k) {
+                ccfg.pool_slot_bytes_override[SC_POOL_C] = 3U * 589824U;
+            }
+            if (eng->pool_b_q3s) {
+                ccfg.pool_slot_bytes_override[SC_POOL_B] = 3U * 458752U;
+            }
         }
         if (tiny_test_cap && attempt == 0) {
             ccfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = 6U;
@@ -6330,6 +6577,31 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_A]  = 6U;
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_B]  = 6U;
             ccfg.explicit_slots[SC_TIER_2][SC_POOL_C]  = 4U;
+        } else if (eng->has_exl3 && !tiny_test_cap) {
+            const uint32_t c_nexp = (eng->hp.n_layers > 0U) ? layer_n_experts(eng, eng->hp.n_layers - 1U) : eng->hp.n_experts;
+            const double sb_a = (double)SC_EXP_EXL3_S_BYTES / MiB;
+            const double sb_b = (double)SC_EXP_EXL3_M_BYTES / MiB;
+            const double sb_c = (double)SC_EXP_EXL3_MTP_BYTES / MiB;
+            const double sb_d = (double)SC_EXP_EXL3_L_BYTES / MiB;
+            uint32_t c1b = 0U;
+            if (eng->has_mtp && t1b_mib >= 220.0) {
+                c1b = (c_nexp < 256U) ? c_nexp : 256U;
+                if ((double)c1b * sb_c > t1b_mib * 0.72) c1b = (uint32_t)((t1b_mib * 0.72) / sb_c);
+            }
+            double r1b = t1b_mib - (double)c1b * sb_c;
+            if (r1b < 0.0) r1b = 0.0;
+            ccfg.explicit_slots[SC_TIER_1A][SC_POOL_A] = (uint32_t)((t1a_mib * 0.28) / sb_a);
+            ccfg.explicit_slots[SC_TIER_1A][SC_POOL_B] = (uint32_t)((t1a_mib * 0.41) / sb_b);
+            ccfg.explicit_slots[SC_TIER_1A][SC_POOL_C] = 0U;
+            ccfg.explicit_slots[SC_TIER_1A][SC_POOL_D] = (uint32_t)((t1a_mib * 0.31) / sb_d);
+            ccfg.explicit_slots[SC_TIER_1B][SC_POOL_A] = (uint32_t)((r1b * 0.28) / sb_a);
+            ccfg.explicit_slots[SC_TIER_1B][SC_POOL_B] = (uint32_t)((r1b * 0.41) / sb_b);
+            ccfg.explicit_slots[SC_TIER_1B][SC_POOL_C] = c1b;
+            ccfg.explicit_slots[SC_TIER_1B][SC_POOL_D] = (uint32_t)((r1b * 0.31) / sb_d);
+            ccfg.explicit_slots[SC_TIER_2][SC_POOL_A]  = (uint32_t)((t2_mib * 0.28) / sb_a);
+            ccfg.explicit_slots[SC_TIER_2][SC_POOL_B]  = (uint32_t)((t2_mib * 0.41) / sb_b);
+            ccfg.explicit_slots[SC_TIER_2][SC_POOL_C]  = 0U;
+            ccfg.explicit_slots[SC_TIER_2][SC_POOL_D]  = (uint32_t)((t2_mib * 0.31) / sb_d);
         } else if (!tiny_test_cap && ((eng->has_mtp && t1b_mib >= 260.0) || eng->cfg.no_mtp_load)) {
             /* Give Pool C (1-layer MTP blk.40) high Zipfian coverage, or 0 slots under --no-mtp-load */
             const uint32_t c_nexp = (eng->hp.n_layers > 0U) ? layer_n_experts(eng, eng->hp.n_layers - 1U) : eng->hp.n_experts;
@@ -6377,7 +6649,7 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
         ccfg.session_affinity     = eng->cfg.session_affinity;
 
         uint32_t want_borrow = (eng->n_kv_chunks > eng->kv_init_chunks) ? (eng->n_kv_chunks - eng->kv_init_chunks) : 0U;
-        uint32_t slot_a = sc_cache_pool_slot_bytes(SC_POOL_A);
+        uint32_t slot_a = eng->has_exl3 ? SC_EXP_EXL3_S_BYTES : sc_cache_pool_slot_bytes(SC_POOL_A);
         uint32_t borrow_sps = slot_a ? (uint32_t)((eng->kv_chunk_bytes + slot_a - 1ULL) / slot_a) : 0U;
         if (want_borrow > 0U && borrow_sps > 0U && !tiny_test_cap) {
             ccfg.borrow_slabs[SC_TIER_1A][SC_POOL_A]      = want_borrow;
@@ -6571,7 +6843,7 @@ static void set_live_state_slot(sc_engine_t *eng, uint32_t slot) {
 }
 
 static bool is_iq4xs_class_a(const sc_engine_t *eng, uint32_t il, uint32_t eid, bool is_q2k) {
-    if (is_q2k || !eng || !eng->gguf || il >= eng->hp.n_layers || eid >= SC_N_EXPERTS) return false;
+    if (is_q2k || !eng || eng->has_exl3 || !eng->gguf || il >= eng->hp.n_layers || eid >= SC_N_EXPERTS) return false;
     if (eng->p_iq4xs_repack.pipeline == VK_NULL_HANDLE) return false;
     const sc_slice_loc_t *lg = &eng->gguf->expert_loc[il][eid][SC_EXP_GATE];
     const sc_slice_loc_t *lu = &eng->gguf->expert_loc[il][eid][SC_EXP_UP];
@@ -6583,7 +6855,7 @@ static bool is_iq4xs_class_a(const sc_engine_t *eng, uint32_t il, uint32_t eid, 
 }
 
 static bool eng_expert_is_soa_stripe(const sc_engine_t *eng, uint32_t il, uint32_t eid, bool is_q2k) {
-    if (is_q2k || !eng || !eng->stripe_is_soa || !eng->has_expert_stripe) return false;
+    if (is_q2k || !eng || eng->has_exl3 || !eng->stripe_is_soa || !eng->has_expert_stripe) return false;
     if (il >= SC_N_LAYERS || eid >= SC_N_EXPERTS) return false;
     if (eng->stripe_off[eid & 1U][il][eid] == UINT64_MAX) return false;
     return is_iq4xs_class_a(eng, il, eid, false);
@@ -7023,9 +7295,9 @@ static void prewarm_hot_experts(sc_engine_t *eng, const char *path) {
         uint32_t nc = 0U;
         for (uint32_t il = 0U; il < eng->hp.n_layers; ++il) {
             uint32_t cl = cache_layer_id(eng, il);
-            if ((uint32_t)sc_cache_pool_for_layer(cl) != p) continue;
             uint32_t l_nexp = layer_n_experts(eng, il);
             for (uint32_t eid = 0U; eid < l_nexp; ++eid) {
+                if ((uint32_t)eng_pool_for(eng, cl, eid) != p) continue;
                 uint32_t fr = hf->freq[cl][eid];
                 if (fr == 0U && !(p == SC_POOL_C && eng->has_mtp && eng->cfg.max_ckpt_slots != 0 &&
                                   cap >= l_nexp)) continue;
@@ -7300,13 +7572,18 @@ static bool load_scpack_stripes(
         if (ver_ok) {
             if (!is_shadow) {
                 if (want_version == SC_SCPACK_VERSION &&
-                    (shdr->version == SC_SCPACK_VERSION || shdr->version == SC_SCPACK_VERSION_SOA)) {
+                    (shdr->version == SC_SCPACK_VERSION || shdr->version == SC_SCPACK_VERSION_SOA ||
+                     shdr->version == SC_SCPACK_VERSION_EXL3)) {
                     if (shdr->version == SC_SCPACK_VERSION_SOA &&
                         shdr->reserved[0] != 0ULL && shdr->reserved[0] != (uint64_t)SC_TYPE_IQ4_XS) {
                         ver_ok = false;
+                    } else if (shdr->version == SC_SCPACK_VERSION_EXL3 &&
+                               shdr->reserved[1] != SC_SCPACK_EXL3_META_OFF) {
+                        ver_ok = false;
                     } else if (p == 0U) {
                         detected_ver = shdr->version;
-                        if (shdr->version == SC_SCPACK_VERSION_SOA) eng->stripe_is_soa = true;
+                        if (shdr->version == SC_SCPACK_VERSION_SOA)  eng->stripe_is_soa = true;
+                        if (shdr->version == SC_SCPACK_VERSION_EXL3) eng->has_exl3      = true;
                     } else {
                         ver_ok = (detected_ver == shdr->version);
                     }
@@ -7338,6 +7615,17 @@ static bool load_scpack_stripes(
                 ver_ok = false;
             }
         }
+        if (ver_ok && !is_shadow && detected_ver == SC_SCPACK_VERSION_EXL3) {
+            uint8_t b2_tmp[SC_N_LAYERS][SC_N_EXPERTS];
+            if (_fseeki64(sf, (int64_t)SC_SCPACK_EXL3_META_OFF, SEEK_SET) != 0 ||
+                fread(b2_tmp, 1U, sizeof(b2_tmp), sf) != sizeof(b2_tmp)) {
+                ver_ok = false;
+            } else if (p == 0U) {
+                memcpy(eng->exl3_bits2, b2_tmp, sizeof(b2_tmp));
+            } else if (memcmp(eng->exl3_bits2, b2_tmp, sizeof(b2_tmp)) != 0) {
+                ver_ok = false;
+            }
+        }
         if (ver_ok && is_shadow && detected_ver == SC_SCPACK_VERSION_KBVQ) {
             uint32_t cb_tmp[SC_KBVQ_CB_ENTRIES];
             if (_fseeki64(sf, (int64_t)SC_SCPACK_KBVQ_CB_OFF, SEEK_SET) != 0 ||
@@ -7362,15 +7650,59 @@ static bool load_scpack_stripes(
                 uint64_t off = shdr->offset_table[il][eid];
                 out_off[p][il][eid] = off;
                 if (off != UINT64_MAX) {
-                    uint32_t want = 0U;
-                    for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
-                        const sc_slice_loc_t *loc = &eng->gguf->expert_loc[il][eid][pr];
-                        want += is_shadow ? shadow_proj_len(eng, loc) : loc->logical_len;
-                    }
-                    if ((off & (SC_SECTOR_SIZE - 1ULL)) != 0ULL || shdr->total_len[il][eid] != want) {
-                        free(shdr);
-                        set_err(err_buf, err_cap, ".scpack entry length/alignment mismatch vs GGUF");
-                        return false;
+                    if (!is_shadow && detected_ver == SC_SCPACK_VERSION_EXL3) {
+                        uint8_t b = eng->exl3_bits2[il][eid];
+                        uint32_t b2_gu = (uint32_t)(b >> 4);
+                        uint32_t b2_dn = (uint32_t)(b & 0x0FU);
+                        if (exl3_b2_idx(b2_gu) < 0 || exl3_b2_idx(b2_dn) < 0) {
+                            free(shdr);
+                            set_err(err_buf, err_cap, "EXL3 invalid bits2 L%u E%u (gu=%u dn=%u)", il, eid, b2_gu, b2_dn);
+                            return false;
+                        }
+                        uint32_t sz_gu = b2_gu * 65536U;
+                        uint32_t sz_dn = b2_dn * 65536U;
+                        uint32_t tot   = SC_EXL3_EXP_HDR_BYTES + 2U * sz_gu + sz_dn;
+                        uint8_t pool_id = (il == 40U) ? (uint8_t)SC_POOL_C
+                                        : ((tot <= SC_EXP_EXL3_S_BYTES) ? (uint8_t)SC_POOL_A
+                                        : ((tot <= SC_EXP_EXL3_M_BYTES) ? (uint8_t)SC_POOL_B
+                                        : (uint8_t)SC_POOL_D));
+                        uint32_t cap = (pool_id == SC_POOL_C) ? SC_EXP_EXL3_MTP_BYTES
+                                     : ((pool_id == SC_POOL_A) ? SC_EXP_EXL3_S_BYTES
+                                     : ((pool_id == SC_POOL_B) ? SC_EXP_EXL3_M_BYTES : SC_EXP_EXL3_L_BYTES));
+                        if ((off & (SC_SECTOR_SIZE - 1ULL)) != 0ULL || shdr->total_len[il][eid] != tot || tot > cap) {
+                            free(shdr);
+                            set_err(err_buf, err_cap, "EXL3 .scpack entry mismatch L%u E%u (len=%u want=%u cap=%u)",
+                                    il, eid, shdr->total_len[il][eid], tot, cap);
+                            return false;
+                        }
+                        uint32_t cl = cache_layer_id(eng, il);
+                        eng->exl3_pool_map[cl][eid] = pool_id;
+                        eng->gguf->expert_loc[il][eid][SC_EXP_GATE] = (sc_slice_loc_t){
+                            .shard_id = (uint8_t)(2U + p), .file_off = off, .aligned_off = off,
+                            .logical_len = SC_EXL3_EXP_HDR_BYTES + sz_gu, .aligned_len = tot,
+                            .head_pad = 0U, .ggml_type = SC_TYPE_EXL3
+                        };
+                        eng->gguf->expert_loc[il][eid][SC_EXP_UP] = (sc_slice_loc_t){
+                            .shard_id = (uint8_t)(2U + p), .file_off = off + SC_EXL3_EXP_HDR_BYTES + sz_gu,
+                            .aligned_off = off, .logical_len = sz_gu, .aligned_len = tot,
+                            .head_pad = 0U, .ggml_type = SC_TYPE_EXL3
+                        };
+                        eng->gguf->expert_loc[il][eid][SC_EXP_DOWN] = (sc_slice_loc_t){
+                            .shard_id = (uint8_t)(2U + p), .file_off = off + SC_EXL3_EXP_HDR_BYTES + 2ULL * sz_gu,
+                            .aligned_off = off, .logical_len = sz_dn, .aligned_len = tot,
+                            .head_pad = 0U, .ggml_type = SC_TYPE_EXL3
+                        };
+                    } else {
+                        uint32_t want = 0U;
+                        for (uint32_t pr = 0U; pr < SC_EXP_N_PROJS; ++pr) {
+                            const sc_slice_loc_t *loc = &eng->gguf->expert_loc[il][eid][pr];
+                            want += is_shadow ? shadow_proj_len(eng, loc) : loc->logical_len;
+                        }
+                        if ((off & (SC_SECTOR_SIZE - 1ULL)) != 0ULL || shdr->total_len[il][eid] != want) {
+                            free(shdr);
+                            set_err(err_buf, err_cap, ".scpack entry length/alignment mismatch vs GGUF");
+                            return false;
+                        }
                     }
                 }
             }
@@ -7381,7 +7713,7 @@ static bool load_scpack_stripes(
 }
 
 static void init_gpu_sched_and_phase_a_cbs(sc_engine_t *eng) {
-    if (!eng || !eng->moe_sched_cfg_ptr || !eng->gpu_exp_bda_ptr || !eng->p_moe_sched.pipeline) return;
+    if (!eng || eng->has_exl3 || eng->has_writer_overlay || !eng->moe_sched_cfg_ptr || !eng->gpu_exp_bda_ptr || !eng->p_moe_sched.pipeline) return;
     const sc_hparams_t *hp = &eng->hp;
     const uint32_t D   = hp->hidden_size;
     const uint32_t F   = hp->moe_ff_dim;
@@ -7820,6 +8152,11 @@ int sc_engine_create(
         all_paths[n_io_shards++] = cfg->expert_stripe_odd_path;
         eng->has_expert_stripe   = true;
     }
+    if (eng->hp.is_exl3 && !eng->has_exl3) {
+        set_err(err_buf, err_cap, "EXL3 backbone requires --expert-stripe <even.scpack> <odd.scpack>");
+        sc_engine_destroy(eng);
+        return -12;
+    }
     if ((cfg->hobbit_even_path != NULL) != (cfg->hobbit_odd_path != NULL)) {
         set_err(err_buf, err_cap, "both even and odd --hobbit-q2k / --kbvq paths are required");
         sc_engine_destroy(eng);
@@ -7842,7 +8179,7 @@ int sc_engine_create(
     }
     if (eng->has_expert_stripe) {
         fprintf(stderr, "[scoria] dual-NVMe expert striping ON (1-SQE contiguous even/odd%s)\n",
-                eng->stripe_is_soa ? ", 16B-SoA v5" : "");
+                eng->has_exl3 ? ", EXL3-KFC v6" : (eng->stripe_is_soa ? ", 16B-SoA v5" : ""));
     }
     if (eng->has_hobbit) {
         const char *mode_s = eng->has_q3s ? "Q3_S" : (eng->has_kbvq ? "KBVQ-MoE" : "HOBBIT Q2_K");
@@ -7929,6 +8266,12 @@ void sc_engine_destroy(sc_engine_t *eng) {
     eng->attn_lora_loaded = false;
     if (eng->q4la_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->q4la_slab);
     eng->q4la_loaded = false;
+    if (eng->exl3_act_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->exl3_act_slab);
+    if (eng->exl3_desc_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->exl3_desc_slab);
+    if (eng->writer_ovl_slab.buffer != VK_NULL_HANDLE) sc_vk_slab_free(&eng->vk, &eng->writer_ovl_slab);
+    free(eng->writer_ovl_host);
+    eng->writer_ovl_host    = NULL;
+    eng->has_writer_overlay = false;
     free(eng->df2_vtrim_ids);
     eng->df2_vtrim_ids = NULL;
     eng->df2_vtrim_n   = 0U;
@@ -8058,6 +8401,20 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_argmax);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_topk_reduce);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_requant_q4k);
+    sc_vk_pipeline_destroy(&eng->vk, &eng->p_writer_overlay);
+    for (uint32_t i = 0; i < 2U; ++i) {
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_exl3_xf[i]);
+        sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_pf_exl3_q[i]);
+    }
+    for (uint32_t bi = 0; bi < 6U; ++bi) {
+        for (uint32_t ms = 0; ms < 3U; ++ms) {
+            sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_exl3_g[bi][ms]);
+            sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_exl3_d[bi][ms]);
+        }
+        for (uint32_t stg = 0; stg < 2U; ++stg) {
+            sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_pf_exl3_g[bi][stg]);
+        }
+    }
     for (uint32_t c = 0; c < 7U; ++c)
         for (uint32_t s = 0; s < 2U; ++s) {
             sc_vk_pipeline_destroy(&eng->vk, &eng->p_moe_gemm_pf[c][s]);
@@ -8146,8 +8503,193 @@ static bool cmd_requant_mtp_batch_gpu(
 /* ---- Batched Zero-Inter-Expert-Barrier MoE Dispatch + Fused GPU Promotion Helper ---- */
 
 /* stage_mask: 0 = full (Stage 0 + quant + Stage 1), 1 = Stage 0 + quant, 2 = Stage 1 only */
+static void cmd_dispatch_expert_batch_exl3(
+    sc_engine_t           *eng,
+    VkCommandBuffer        cmd,
+    uint32_t               cl,
+    const sc_active_exp_t *act,
+    const uint32_t        *u_list,
+    uint32_t               n_list,
+    uint32_t               M,
+    bool                   include_shexp,
+    bool                   skip_shexp_stage0,
+    const sc_gpu_layer_t  *L,
+    const float            shexp_g[SC_MAX_BATCH_GPU],
+    uint32_t               stage_mask
+) {
+    const bool do_s0 = (stage_mask != 2U);
+    const bool do_s1 = (stage_mask != 1U);
+    const uint32_t H = eng->hp.hidden_size;
+    const uint32_t F = eng->hp.moe_ff_dim;
+    const uint32_t Fsh = eng->hp.shared_ff_dim;
+    const uint64_t out_tok_stride    = (uint64_t)H * 4ULL;
+    const uint64_t inter_slot_stride = (uint64_t)SC_MAX_BATCH_GPU * (F > 512U ? F : 512U) * 4ULL;
+    const uint64_t inter_q8_stride   = (uint64_t)SC_MAX_BATCH_GPU * ((F > 512U ? F : 512U) / 32ULL) * 36ULL;
+    const uint64_t exp_slot_stride   = (uint64_t)M * out_tok_stride;
+    const VkDeviceAddress shexp_inter_bda    = eng->bda_moe_inter    + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_slot_stride;
+    const VkDeviceAddress shexp_inter_q8_bda = eng->bda_moe_inter_q8 + (uint64_t)SC_MAX_ACTIVE_EXPS * inter_q8_stride;
+    const bool do_shexp = include_shexp && (L->ffn_gate_shexp.bda != 0ULL);
+    const int  sh_ec    = shexp_fused_ec(L);
+    const uint32_t sh_ms = m_spec_idx(M);
+    if (!do_shexp && n_list == 0U) return;
+
+    const uint64_t work_stride = ((uint64_t)(2U * H + 3U * F) * SC_MAX_BATCH_GPU * 4ULL + 255ULL) & ~255ULL;
+    uint32_t gu_cnt[6] = { 0 }, gu_off[6] = { 0 }, gu_max_m[6] = { 0 };
+    uint32_t dn_cnt[6] = { 0 }, dn_off[6] = { 0 }, dn_max_m[6] = { 0 };
+    uint32_t max_m_all = 1U;
+    sc_exl3_moe_desc_t *d_gu = NULL, *d_dn = NULL;
+    VkDeviceAddress d_gu_bda = 0ULL, d_dn_bda = 0ULL;
+
+    if (n_list > 0U) {
+        for (uint32_t i = 0U; i < n_list; ++i) {
+            const sc_active_exp_t *a = &act[u_list[i]];
+            uint8_t b = eng->exl3_bits2[cl][a->eid];
+            int ig = exl3_b2_idx((uint32_t)(b >> 4));
+            int id = exl3_b2_idx((uint32_t)(b & 0x0FU));
+            uint32_t em = (a->n_toks == 1U) ? 1U : M;
+            if (em > max_m_all) max_m_all = em;
+            if (ig >= 0) { gu_cnt[ig]++; if (em > gu_max_m[ig]) gu_max_m[ig] = em; }
+            if (id >= 0) { dn_cnt[id]++; if (em > dn_max_m[id]) dn_max_m[id] = em; }
+        }
+        uint32_t gacc = 0U, dacc = 0U;
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            gu_off[bi] = gacc; gacc += gu_cnt[bi];
+            dn_off[bi] = dacc; dacc += dn_cnt[bi];
+        }
+        d_gu = (sc_exl3_moe_desc_t *)exl3_alloc_desc(eng, (uint64_t)n_list * sizeof(sc_exl3_moe_desc_t), &d_gu_bda);
+        d_dn = (sc_exl3_moe_desc_t *)exl3_alloc_desc(eng, (uint64_t)n_list * sizeof(sc_exl3_moe_desc_t), &d_dn_bda);
+        if (!d_gu || !d_dn) return;
+        uint32_t gu_cur[6], dn_cur[6];
+        memcpy(gu_cur, gu_off, sizeof(gu_cur));
+        memcpy(dn_cur, dn_off, sizeof(dn_cur));
+        for (uint32_t i = 0U; i < n_list; ++i) {
+            uint32_t u = u_list[i];
+            const sc_active_exp_t *a = &act[u];
+            uint8_t b = eng->exl3_bits2[cl][a->eid];
+            uint32_t b2_gu = (uint32_t)(b >> 4);
+            uint32_t b2_dn = (uint32_t)(b & 0x0FU);
+            int ig = exl3_b2_idx(b2_gu);
+            int id = exl3_b2_idx(b2_dn);
+            if (ig < 0 || id < 0) continue;
+            VkDeviceAddress exp_b = a->is_hit_gpu ? a->cslot.gpu_bda
+                                  : (a->is_hit_t2 ? staging_slot_bda(eng, a->st_slot)
+                                                  : (staging_slot_bda(eng, a->st_slot) + a->data_off[SC_EXP_GATE]));
+            VkDeviceAddress wb = eng->bda_exl3_work + (uint64_t)u * work_stride;
+            VkDeviceAddress xh_g = wb;
+            VkDeviceAddress xh_u = xh_g + (uint64_t)SC_MAX_BATCH_GPU * H * 4ULL;
+            VkDeviceAddress xh_d = xh_u + (uint64_t)SC_MAX_BATCH_GPU * H * 4ULL;
+            VkDeviceAddress gate = xh_d + (uint64_t)SC_MAX_BATCH_GPU * F * 4ULL;
+            VkDeviceAddress up   = gate + (uint64_t)SC_MAX_BATCH_GPU * F * 4ULL;
+            VkDeviceAddress eb   = eng->bda_moe_exp + (uint64_t)u * exp_slot_stride;
+            sc_exl3_moe_desc_t ed;
+            memset(&ed, 0, sizeof(ed));
+            ed.exp_bda  = exp_b;
+            ed.x_bda    = (a->n_toks == 1U) ? (eng->bda_cur + (uint64_t)a->only_m * H * 4ULL) : eng->bda_cur;
+            ed.xh_g_bda = xh_g;
+            ed.xh_u_bda = xh_u;
+            ed.xh_d_bda = xh_d;
+            ed.gate_bda = gate;
+            ed.up_bda   = up;
+            ed.out_bda  = (a->n_toks == 1U) ? (eb + (uint64_t)a->only_m * out_tok_stride) : eb;
+            ed.M        = (a->n_toks == 1U) ? 1U : M;
+            ed.b2_gu    = b2_gu;
+            ed.b2_dn    = b2_dn;
+            ed.pad0     = 0U;
+            if (a->n_toks == 1U) {
+                ed.rw[0] = a->rw[a->only_m];
+            } else {
+                for (uint32_t m = 0U; m < M; ++m) ed.rw[m] = a->rw[m];
+            }
+            d_gu[gu_cur[ig]++] = ed;
+            d_dn[dn_cur[id]++] = ed;
+        }
+    }
+
+    if (do_s0) {
+        if (do_shexp && !skip_shexp_stage0) {
+            if (sh_ec >= 0) {
+                const sc_vk_pipeline_t *ps0 = &eng->p_moe_swiglu[sh_ec][0][sh_ms];
+                uint32_t srpw0 = 64U / (ps0->subgroup_size ? ps0->subgroup_size : 32U);
+                pc_moe_swiglu_t pc = {
+                    .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
+                    .x_q8_bda = eng->bda_cur_q8, .out_bda = shexp_inter_bda,
+                    .hidden = H, .ff_dim = Fsh, .M = M, .accum = 0U,
+                    .rw = { shexp_g[0], shexp_g[1], shexp_g[2], shexp_g[3] }
+                };
+                sc_vk_cmd_dispatch(cmd, ps0, &pc, (Fsh + srpw0 - 1U) / srpw0, 1U, 1U);
+            } else {
+                cmd_matvec(eng, cmd, &L->ffn_gate_shexp, eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_g, M, 0U, 1.0f);
+                cmd_matvec(eng, cmd, &L->ffn_up_shexp,   eng->bda_cur, eng->bda_cur_q8, eng->bda_shexp_u, M, 0U, 1.0f);
+            }
+        }
+        if (n_list > 0U) {
+            pc_moe_exl3_t pxf = { .desc_bda = d_gu_bda, .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_xf[0], &pxf, max_m_all, n_list, 1U);
+            sc_vk_cmd_barrier_compute(cmd);
+            for (uint32_t bi = 0U; bi < 6U; ++bi) {
+                if (gu_cnt[bi] == 0U) continue;
+                uint32_t ms = m_spec_idx(gu_max_m[bi]);
+                pc_moe_exl3_t pg = {
+                    .desc_bda = d_gu_bda + (uint64_t)gu_off[bi] * sizeof(sc_exl3_moe_desc_t),
+                    .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U
+                };
+                sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_g[bi][ms], &pg, F / 128U, gu_cnt[bi], 2U);
+            }
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+
+        if (do_shexp) {
+            if (sh_ec >= 0) {
+                cmd_quant_q8_1(eng, cmd, shexp_inter_bda, shexp_inter_q8_bda, Fsh, M);
+            } else {
+                pc_moe_reduce_t pm1 = {
+                    .exp_bda = eng->bda_shexp_g, .shexp_bda = eng->bda_shexp_u,
+                    .map_bda = eng->rb_shexp_gate_bda, .res_hc_bda = shexp_inter_q8_bda,
+                    .inj_bda = 0ULL, .D = Fsh, .hc = eng->hp.hc_count, .M = M, .top_k = 0U, .mode = 1U
+                };
+                sc_vk_cmd_dispatch(cmd, &eng->p_moe_reduce, &pm1, ((Fsh >> 5U) + 3U) / 4U, M, 1U);
+            }
+        }
+        if (n_list > 0U) {
+            pc_moe_exl3_t pxf1 = { .desc_bda = d_dn_bda, .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_xf[1], &pxf1, max_m_all, n_list, 1U);
+        }
+        if (do_s1) sc_vk_cmd_barrier_compute(cmd);
+    }
+
+    if (do_s1) {
+        if (do_shexp) {
+            if (sh_ec >= 0) {
+                const sc_vk_pipeline_t *ps1 = &eng->p_moe_swiglu[sh_ec][1][sh_ms];
+                uint32_t ssg1  = ps1->subgroup_size ? ps1->subgroup_size : 32U;
+                uint32_t srpw1 = moe_s1_rpw((uint32_t)sh_ec, Fsh, ssg1);
+                pc_moe_swiglu_t pc = {
+                    .gate_bda = L->ffn_gate_shexp.bda, .up_bda = L->ffn_up_shexp.bda, .down_bda = L->ffn_down_shexp.bda,
+                    .x_q8_bda = shexp_inter_q8_bda, .out_bda = eng->bda_moe_shexp,
+                    .hidden = H, .ff_dim = Fsh, .M = M, .accum = 0U,
+                    .rw = { shexp_g[0], shexp_g[1], shexp_g[2], shexp_g[3] }
+                };
+                sc_vk_cmd_dispatch(cmd, ps1, &pc, (H + srpw1 - 1U) / srpw1, 1U, 1U);
+            } else {
+                cmd_matvec(eng, cmd, &L->ffn_down_shexp, 0ULL, shexp_inter_q8_bda, eng->bda_moe_shexp, M, 0U, 1.0f);
+            }
+        }
+        if (n_list > 0U) {
+            for (uint32_t bi = 0U; bi < 6U; ++bi) {
+                if (dn_cnt[bi] == 0U) continue;
+                uint32_t ms = m_spec_idx(dn_max_m[bi]);
+                pc_moe_exl3_t pd = {
+                    .desc_bda = d_dn_bda + (uint64_t)dn_off[bi] * sizeof(sc_exl3_moe_desc_t),
+                    .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U
+                };
+                sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_d[bi][ms], &pd, H / 128U, dn_cnt[bi], 1U);
+            }
+        }
+    }
+}
+
 static void cmd_dispatch_expert_batch_ex(
-    const sc_engine_t     *eng,
+    sc_engine_t           *eng,
     VkCommandBuffer        cmd,
     uint32_t               cl,
     uint32_t               exp_class,
@@ -8163,6 +8705,11 @@ static void cmd_dispatch_expert_batch_ex(
     uint32_t               desc_base,
     uint32_t               stage_mask
 ) {
+    if (eng->has_exl3) {
+        cmd_dispatch_expert_batch_exl3(eng, cmd, cl, act, u_list, n_list, M,
+                                       include_shexp, skip_shexp_stage0, L, shexp_g, stage_mask);
+        return;
+    }
     const bool do_s0 = (stage_mask != 2U);
     const bool do_s1 = (stage_mask != 1U);
     const uint32_t H = eng->hp.hidden_size;
@@ -8357,7 +8904,7 @@ static void cmd_dispatch_expert_batch_ex(
 }
 
 static void cmd_dispatch_expert_batch(
-    const sc_engine_t     *eng,
+    sc_engine_t           *eng,
     VkCommandBuffer        cmd,
     uint32_t               cl,
     uint32_t               exp_class,
@@ -9238,6 +9785,10 @@ static int run_gpu_layer(
         }
         cmd_matvec(eng, cmd, &L->ple_key,   eng->bda_ple_emb, ple_q8, eng->bda_b0, M, 0U, 1.0f);
         cmd_matvec(eng, cmd, &L->ple_value, eng->bda_ple_emb, ple_q8, eng->bda_b1, M, 0U, 1.0f);
+        if (eng->has_writer_overlay && L->ple_value.ne1 == eng->writer_ovl_dim) {
+            sc_vk_cmd_barrier_compute(cmd);
+            cmd_writer_overlay(eng, cmd, eng->bda_b1, M);
+        }
         sc_vk_cmd_barrier_compute(cmd);
 
         /* mode 1: GATE_NORM_VALUE -> gated=b2, norm_conv=b3 */
@@ -9402,6 +9953,10 @@ static int run_gpu_layer(
         /* ssm_out: tmp_q8 (or b4) -> out (deferred into cb_post_attn when use_post_cb) */
         if (!use_post_cb) {
             cmd_matvec(eng, cmd, &L->ssm_out, eng->bda_b4, ssm_q8 ? eng->bda_tmp_q8 : 0ULL, eng->bda_out, M, 0U, 1.0f);
+            if (eng->has_writer_overlay) {
+                sc_vk_cmd_barrier_compute(cmd);
+                cmd_writer_overlay(eng, cmd, eng->bda_out, M);
+            }
             sc_vk_cmd_barrier_compute(cmd);
             cmd_ts_mark(eng, cmd, 5U);
         }
@@ -9605,6 +10160,10 @@ static int run_gpu_layer(
         if (!use_post_cb) {
             cmd_matvec(eng, cmd, &L->attn_output, eng->bda_b2, 0, eng->bda_out, M, 0U, 1.0f);
             cmd_attn_lora_o(eng, cmd, il, eng->bda_b2, eng->bda_out, M);
+            if (eng->has_writer_overlay) {
+                sc_vk_cmd_barrier_compute(cmd);
+                cmd_writer_overlay(eng, cmd, eng->bda_out, M);
+            }
             sc_vk_cmd_barrier_compute(cmd);
             cmd_ts_mark(eng, cmd, 5U);
         }
@@ -10390,6 +10949,11 @@ static int run_gpu_layer(
         }
     }
     sc_vk_cmd_barrier_compute(cmd);
+    if (eng->has_writer_overlay && il < eng->n_trunk) {
+        if (n_act > 0U) cmd_writer_overlay(eng, cmd, eng->bda_moe_exp, n_act * M);
+        if (L->ffn_gate_shexp.bda != 0) cmd_writer_overlay(eng, cmd, eng->bda_moe_shexp, M);
+        sc_vk_cmd_barrier_compute(cmd);
+    }
     pc_moe_reduce_t pmr = {
         .exp_bda    = eng->bda_moe_exp,
         .shexp_bda  = (L->ffn_gate_shexp.bda != 0) ? eng->bda_moe_shexp : 0ULL,
@@ -10426,8 +10990,8 @@ static int run_gpu_layer(
     /* ---- Phase C: Plan S3-FIFO Promotions WHILE Hits Still Pinned (Zero Eviction of Active Slots!), Then Unpin ---- */
     uint32_t n_t1b_promos = 0U, n_t2_promos = 0U;
     if (!draft_co) {
-        const sc_pool_id_t cl_pool = sc_cache_pool_for_layer(cl);
-        const bool can_t1b_base = (cl_pool != SC_POOL_C) && (eng->step_t1a1b_swaps < SC_T1A1B_MAX_PER_STEP);
+        const sc_pool_id_t cl_pool = eng->has_exl3 ? SC_POOL_A : sc_cache_pool_for_layer(cl);
+        const bool can_t1b_base = (eng->has_exl3 ? (cl != 40U) : (cl_pool != SC_POOL_C)) && (eng->step_t1a1b_swaps < SC_T1A1B_MAX_PER_STEP);
         const bool can_t2_base  = (eng->step_t2b_promos < SC_T2B_MAX_PER_STEP);
         const uint32_t cur_ep   = eng->decode_step_epoch;
         for (uint32_t u = 0; u < n_act; ++u) {
@@ -11187,7 +11751,7 @@ static int cmp_ple_sort_asc(const void *pa, const void *pb) {
 }
 
 static void build_pf_exp_descs_split(
-    const sc_engine_t *eng,
+    sc_engine_t       *eng,
     const sc_pf_exp_t *e,
     VkDeviceAddress    g_b,
     VkDeviceAddress    u_b,
@@ -11208,13 +11772,16 @@ static void build_pf_exp_descs_split(
         uint32_t win16 = 1U;
         uint32_t lim16 = (rem > 16U) ? 16U : rem;
         while (win16 < lim16 && (uint32_t)e->tok_m[off + win16] - base_m <= 255U) win16++;
-        if (win16 > 4U) {
-            sc_pf_gemm_desc_t *gd = &dst_m16[(*io_n_m16)++];
+        if (win16 > 4U && !(eng->has_exl3 && eng->exl3_pf_exact_only)) {
+            uint32_t gi = (*io_n_m16)++;
+            if (eng->has_exl3 && gi < 4096U) eng->exl3_m16_eid[gi] = (uint16_t)e->eid;
+            sc_pf_gemm_desc_t *gd = &dst_m16[gi];
             memset(gd, 0, sizeof(*gd));
             gd->gate_bda = g_b;
             gd->up_bda   = u_b;
             gd->down_bda = d_b;
-            gd->x_q8_bda = eng->bda_pf_cur_q8 + (uint64_t)base_m * q8_tok_stride;
+            gd->x_q8_bda = eng->has_exl3 ? (eng->bda_exl3_pf_cur + (uint64_t)base_m * out_tok_stride)
+                                         : (eng->bda_pf_cur_q8 + (uint64_t)base_m * q8_tok_stride);
             gd->out_bda  = eng->bda_pf_moe_exp + (uint64_t)(e->out_slot_base + off) * out_tok_stride;
             gd->M        = win16;
             for (uint32_t k = 0U; k < win16; ++k) {
@@ -11228,11 +11795,14 @@ static void build_pf_exp_descs_split(
             uint32_t win4 = 1U;
             uint32_t lim4 = (rem > 4U) ? 4U : rem;
             while (win4 < lim4 && (uint32_t)e->tok_m[off + win4] - base_m <= 254U) win4++;
-            sc_moe_desc_t *ed = &dst_m4[(*io_n_m4)++];
+            uint32_t ei = (*io_n_m4)++;
+            if (eng->has_exl3 && ei < 4096U) eng->exl3_m4_eid[ei] = (uint16_t)e->eid;
+            sc_moe_desc_t *ed = &dst_m4[ei];
             ed->gate_bda     = g_b;
             ed->up_bda       = u_b;
             ed->down_bda     = d_b;
-            ed->x_q8_bda     = eng->bda_pf_cur_q8 + (uint64_t)base_m * q8_tok_stride;
+            ed->x_q8_bda     = eng->has_exl3 ? (eng->bda_exl3_pf_cur + (uint64_t)base_m * out_tok_stride)
+                                             : (eng->bda_pf_cur_q8 + (uint64_t)base_m * q8_tok_stride);
             ed->inter_bda    = 0ULL;
             ed->inter_q8_bda = 0ULL;
             ed->out_bda      = eng->bda_pf_moe_exp + (uint64_t)(e->out_slot_base + off) * out_tok_stride;
@@ -11363,8 +11933,221 @@ static void cmd_dispatch_pf_descs(
     }
 }
 
+static void cmd_dispatch_pf_exl3_m4(
+    sc_engine_t         *eng,
+    VkCommandBuffer      cmd,
+    const sc_moe_desc_t *descs,
+    uint32_t             m4_base,
+    uint32_t             n_descs
+) {
+    if (n_descs == 0U) return;
+    const uint32_t H = eng->hp.hidden_size;
+    const uint32_t F = eng->hp.moe_ff_dim;
+    const uint32_t il = eng->exl3_pf_cur_layer;
+    const uint64_t work_stride = ((uint64_t)(2U * H + 3U * F) * 4ULL * 4ULL + 255ULL) & ~255ULL;
+    const uint32_t chunk_cap = 64U;
+    for (uint32_t off = 0U; off < n_descs; off += chunk_cap) {
+        uint32_t cnt = n_descs - off;
+        if (cnt > chunk_cap) cnt = chunk_cap;
+        if (off > 0U) sc_vk_cmd_barrier_compute(cmd);
+        uint32_t gu_cnt[6] = { 0 }, gu_off[6] = { 0 }, gu_max_m[6] = { 0 };
+        uint32_t dn_cnt[6] = { 0 }, dn_off[6] = { 0 }, dn_max_m[6] = { 0 };
+        uint32_t max_m_all = 1U;
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            uint32_t eid = eng->exl3_m4_eid[m4_base + off + k];
+            uint8_t b = eng->exl3_bits2[il][eid];
+            int ig = exl3_b2_idx((uint32_t)(b >> 4));
+            int id = exl3_b2_idx((uint32_t)(b & 0x0FU));
+            uint32_t em = descs[off + k].M;
+            if (em > max_m_all) max_m_all = em;
+            if (ig >= 0) { gu_cnt[ig]++; if (em > gu_max_m[ig]) gu_max_m[ig] = em; }
+            if (id >= 0) { dn_cnt[id]++; if (em > dn_max_m[id]) dn_max_m[id] = em; }
+        }
+        uint32_t gacc = 0U, dacc = 0U;
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            gu_off[bi] = gacc; gacc += gu_cnt[bi];
+            dn_off[bi] = dacc; dacc += dn_cnt[bi];
+        }
+        VkDeviceAddress d_gu_bda = 0ULL, d_dn_bda = 0ULL;
+        sc_exl3_moe_desc_t *d_gu = (sc_exl3_moe_desc_t *)exl3_alloc_desc(eng, (uint64_t)cnt * sizeof(sc_exl3_moe_desc_t), &d_gu_bda);
+        sc_exl3_moe_desc_t *d_dn = (sc_exl3_moe_desc_t *)exl3_alloc_desc(eng, (uint64_t)cnt * sizeof(sc_exl3_moe_desc_t), &d_dn_bda);
+        if (!d_gu || !d_dn) return;
+        uint32_t gu_cur[6], dn_cur[6];
+        memcpy(gu_cur, gu_off, sizeof(gu_cur));
+        memcpy(dn_cur, dn_off, sizeof(dn_cur));
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            const sc_moe_desc_t *src = &descs[off + k];
+            uint32_t eid = eng->exl3_m4_eid[m4_base + off + k];
+            uint8_t b = eng->exl3_bits2[il][eid];
+            uint32_t b2_gu = (uint32_t)(b >> 4);
+            uint32_t b2_dn = (uint32_t)(b & 0x0FU);
+            int ig = exl3_b2_idx(b2_gu);
+            int id = exl3_b2_idx(b2_dn);
+            if (ig < 0 || id < 0) continue;
+            VkDeviceAddress wb = eng->bda_exl3_work + (uint64_t)k * work_stride;
+            VkDeviceAddress xh_g = wb;
+            VkDeviceAddress xh_u = xh_g + 4ULL * H * 4ULL;
+            VkDeviceAddress xh_d = xh_u + 4ULL * H * 4ULL;
+            VkDeviceAddress gate = xh_d + 4ULL * F * 4ULL;
+            VkDeviceAddress up   = gate + 4ULL * F * 4ULL;
+            sc_exl3_moe_desc_t ed;
+            ed.exp_bda  = src->gate_bda;
+            ed.x_bda    = src->x_q8_bda;
+            ed.xh_g_bda = xh_g;
+            ed.xh_u_bda = xh_u;
+            ed.xh_d_bda = xh_d;
+            ed.gate_bda = gate;
+            ed.up_bda   = up;
+            ed.out_bda  = src->out_bda;
+            ed.M        = src->M;
+            ed.b2_gu    = b2_gu;
+            ed.b2_dn    = b2_dn;
+            ed.pad0     = src->pad;
+            for (uint32_t m = 0U; m < 4U; ++m) ed.rw[m] = src->rw[m];
+            d_gu[gu_cur[ig]++] = ed;
+            d_dn[dn_cur[id]++] = ed;
+        }
+        cmd_barrier_host_to_gpu(cmd);
+        pc_moe_exl3_t pxf0 = { .desc_bda = d_gu_bda, .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_xf[0], &pxf0, max_m_all, cnt, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            if (gu_cnt[bi] == 0U) continue;
+            uint32_t ms = m_spec_idx(gu_max_m[bi]);
+            pc_moe_exl3_t pg = {
+                .desc_bda = d_gu_bda + (uint64_t)gu_off[bi] * sizeof(sc_exl3_moe_desc_t),
+                .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_g[bi][ms], &pg, F / 128U, gu_cnt[bi], 2U);
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+        pc_moe_exl3_t pxf1 = { .desc_bda = d_dn_bda, .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_xf[1], &pxf1, max_m_all, cnt, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            if (dn_cnt[bi] == 0U) continue;
+            uint32_t ms = m_spec_idx(dn_max_m[bi]);
+            pc_moe_exl3_t pd = {
+                .desc_bda = d_dn_bda + (uint64_t)dn_off[bi] * sizeof(sc_exl3_moe_desc_t),
+                .hidden = H, .ff_dim = F, .flags = 0U, .pad0 = 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_exl3_d[bi][ms], &pd, H / 128U, dn_cnt[bi], 1U);
+        }
+    }
+}
+
+static void cmd_dispatch_pf_exl3_m16(
+    sc_engine_t             *eng,
+    VkCommandBuffer          cmd,
+    const sc_pf_gemm_desc_t *gdescs,
+    uint32_t                 m16_base,
+    uint32_t                 n_descs
+) {
+    if (n_descs == 0U) return;
+    const uint32_t H = eng->hp.hidden_size;
+    const uint32_t F = eng->hp.moe_ff_dim;
+    const uint32_t il = eng->exl3_pf_cur_layer;
+    const uint32_t a_stride_gu = (16U + H + 15U) & ~15U;
+    const uint32_t a_stride_dn = (16U + F + 15U) & ~15U;
+    const uint64_t work_stride = ((uint64_t)(2U * a_stride_gu + a_stride_dn + 2U * F * 4U) * 16ULL + 255ULL) & ~255ULL;
+    const uint32_t chunk_cap = 32U;
+    for (uint32_t off = 0U; off < n_descs; off += chunk_cap) {
+        uint32_t cnt = n_descs - off;
+        if (cnt > chunk_cap) cnt = chunk_cap;
+        if (off > 0U) sc_vk_cmd_barrier_compute(cmd);
+        uint32_t gu_cnt[6] = { 0 }, gu_off[6] = { 0 };
+        uint32_t dn_cnt[6] = { 0 }, dn_off[6] = { 0 };
+        uint32_t max_m_all = 1U;
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            uint32_t eid = eng->exl3_m16_eid[m16_base + off + k];
+            uint8_t b = eng->exl3_bits2[il][eid];
+            int ig = exl3_b2_idx((uint32_t)(b >> 4));
+            int id = exl3_b2_idx((uint32_t)(b & 0x0FU));
+            if (gdescs[off + k].M > max_m_all) max_m_all = gdescs[off + k].M;
+            if (ig >= 0) gu_cnt[ig]++;
+            if (id >= 0) dn_cnt[id]++;
+        }
+        uint32_t gacc = 0U, dacc = 0U;
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            gu_off[bi] = gacc; gacc += gu_cnt[bi];
+            dn_off[bi] = dacc; dacc += dn_cnt[bi];
+        }
+        VkDeviceAddress d_gu_bda = 0ULL, d_dn_bda = 0ULL, rw_bda0 = 0ULL;
+        sc_exl3_pf_desc_t *d_gu = (sc_exl3_pf_desc_t *)exl3_alloc_desc(eng, (uint64_t)cnt * sizeof(sc_exl3_pf_desc_t), &d_gu_bda);
+        sc_exl3_pf_desc_t *d_dn = (sc_exl3_pf_desc_t *)exl3_alloc_desc(eng, (uint64_t)cnt * sizeof(sc_exl3_pf_desc_t), &d_dn_bda);
+        float *rw_ptr = (float *)exl3_alloc_desc(eng, (uint64_t)cnt * 16ULL * sizeof(float), &rw_bda0);
+        if (!d_gu || !d_dn || !rw_ptr) return;
+        uint32_t gu_cur[6], dn_cur[6];
+        memcpy(gu_cur, gu_off, sizeof(gu_cur));
+        memcpy(dn_cur, dn_off, sizeof(dn_cur));
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            const sc_pf_gemm_desc_t *src = &gdescs[off + k];
+            uint32_t eid = eng->exl3_m16_eid[m16_base + off + k];
+            uint8_t b = eng->exl3_bits2[il][eid];
+            uint32_t b2_gu = (uint32_t)(b >> 4);
+            uint32_t b2_dn = (uint32_t)(b & 0x0FU);
+            int ig = exl3_b2_idx(b2_gu);
+            int id = exl3_b2_idx(b2_dn);
+            if (ig < 0 || id < 0) continue;
+            memcpy(rw_ptr + (size_t)k * 16U, src->rw, 16U * sizeof(float));
+            VkDeviceAddress wb = eng->bda_exl3_work + (uint64_t)k * work_stride;
+            VkDeviceAddress a_g = wb;
+            VkDeviceAddress a_u = a_g + 16ULL * a_stride_gu;
+            VkDeviceAddress a_d = a_u + 16ULL * a_stride_gu;
+            VkDeviceAddress g_o = a_d + 16ULL * a_stride_dn;
+            VkDeviceAddress u_o = g_o + 16ULL * F * 4ULL;
+            sc_exl3_pf_desc_t pd;
+            memset(&pd, 0, sizeof(pd));
+            pd.exp_bda     = src->gate_bda;
+            pd.x_bda       = src->x_q8_bda;
+            pd.a_rec_g_bda = a_g;
+            pd.a_rec_u_bda = a_u;
+            pd.gate_bda    = g_o;
+            pd.up_bda      = u_o;
+            pd.out_bda     = src->out_bda;
+            pd.rw_bda      = rw_bda0 + (uint64_t)k * 16ULL * sizeof(float);
+            pd.M           = src->M;
+            pd.b2_gu       = b2_gu;
+            pd.b2_dn       = b2_dn;
+            pd.a_stride    = a_stride_gu;
+            pd.tok_off     = 1U;
+            memcpy(pd.tok_pack, src->tok_pack, sizeof(pd.tok_pack));
+            d_gu[gu_cur[ig]++] = pd;
+            pd.a_rec_g_bda = a_d;
+            pd.a_rec_u_bda = 0ULL;
+            pd.a_stride    = a_stride_dn;
+            pd.tok_off     = 0U;
+            d_dn[dn_cur[id]++] = pd;
+        }
+        cmd_barrier_host_to_gpu(cmd);
+        pc_moe_pf_exl3_t pq0 = { .desc_bda = d_gu_bda, .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_q[0], &pq0, max_m_all, cnt, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            if (gu_cnt[bi] == 0U) continue;
+            pc_moe_pf_exl3_t pg = {
+                .desc_bda = d_gu_bda + (uint64_t)gu_off[bi] * sizeof(sc_exl3_pf_desc_t),
+                .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_g[bi][0], &pg, F / 128U, gu_cnt[bi], 2U);
+        }
+        sc_vk_cmd_barrier_compute(cmd);
+        pc_moe_pf_exl3_t pq1 = { .desc_bda = d_dn_bda, .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U };
+        sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_q[1], &pq1, max_m_all, cnt, 1U);
+        sc_vk_cmd_barrier_compute(cmd);
+        for (uint32_t bi = 0U; bi < 6U; ++bi) {
+            if (dn_cnt[bi] == 0U) continue;
+            pc_moe_pf_exl3_t pd = {
+                .desc_bda = d_dn_bda + (uint64_t)dn_off[bi] * sizeof(sc_exl3_pf_desc_t),
+                .hidden = H, .ff_dim = F, .t0 = 0U, .pad0 = 0U
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_moe_pf_exl3_g[bi][1], &pd, H / 128U, dn_cnt[bi], 1U);
+        }
+    }
+}
+
 static void dispatch_pf_descs_classes(
-    const sc_engine_t *eng,
+    sc_engine_t       *eng,
     VkCommandBuffer    cmd,
     uint32_t           exp_class,
     sc_moe_desc_t     *descs_base,
@@ -11376,6 +12159,18 @@ static void dispatch_pf_descs_classes(
     const uint32_t     m16_off[2],
     const uint32_t     m16_cnt[2]
 ) {
+    if (eng->has_exl3) {
+        bool prev = false;
+        if (m4_cnt[0] > 0U) {
+            cmd_dispatch_pf_exl3_m4(eng, cmd, descs_base + m4_off[0], m4_off[0], m4_cnt[0]);
+            prev = true;
+        }
+        if (m16_cnt[0] > 0U) {
+            if (prev) sc_vk_cmd_barrier_compute(cmd);
+            cmd_dispatch_pf_exl3_m16(eng, cmd, gdescs_base + m16_off[0], m16_off[0], m16_cnt[0]);
+        }
+        return;
+    }
     const uint32_t shadow_ec = shadow_exp_class(eng);
     bool prev = false;
     for (int q2p = 0; q2p < 2; ++q2p) {
@@ -11664,6 +12459,10 @@ static int forward_prefill_chunk_gpu(
                         }
                         cmd_matvec(eng, cmd, &L->ple_key,   eng->bda_b4, ple_q8, eng->bda_b0, sm, 0U, 1.0f);
                         cmd_matvec(eng, cmd, &L->ple_value, eng->bda_b4, ple_q8, eng->bda_b1, sm, 0U, 1.0f);
+                        if (eng->has_writer_overlay && L->ple_value.ne1 == eng->writer_ovl_dim) {
+                            sc_vk_cmd_barrier_compute(cmd);
+                            cmd_writer_overlay(eng, cmd, eng->bda_b1, sm);
+                        }
                         sc_vk_cmd_barrier_compute(cmd);
                         pc_ple_t p1 = {
                             .a_bda = eng->bda_b0, .b_bda = eng->bda_b1, .c_bda = res_sub,
@@ -11825,6 +12624,10 @@ static int forward_prefill_chunk_gpu(
                     }
                     cmd_matvec(eng, cmd, &L->ple_key,   eng->bda_ple_emb, ple_q8, eng->bda_b0, sm, 0U, 1.0f);
                     cmd_matvec(eng, cmd, &L->ple_value, eng->bda_ple_emb, ple_q8, eng->bda_b1, sm, 0U, 1.0f);
+                    if (eng->has_writer_overlay && L->ple_value.ne1 == eng->writer_ovl_dim) {
+                        sc_vk_cmd_barrier_compute(cmd);
+                        cmd_writer_overlay(eng, cmd, eng->bda_b1, sm);
+                    }
                     sc_vk_cmd_barrier_compute(cmd);
                     pc_ple_t p1 = {
                         .a_bda = eng->bda_b0, .b_bda = eng->bda_b1, .c_bda = res_sub,
@@ -12182,6 +12985,10 @@ static int forward_prefill_chunk_gpu(
                 sc_vk_cmd_barrier_compute(cmd);
 
                 cmd_matvec(eng, cmd, &L->ssm_out, eng->bda_b4, ssm_q8 ? eng->bda_tmp_q8 : 0ULL, eng->bda_out, sm, 0U, 1.0f);
+                if (eng->has_writer_overlay) {
+                    sc_vk_cmd_barrier_compute(cmd);
+                    cmd_writer_overlay(eng, cmd, eng->bda_out, sm);
+                }
                 sc_vk_cmd_barrier_compute(cmd);
             } else {
                 const sc_gpu_qsa_t *qc = &eng->qsa[eng->qsa_slot[il]];
@@ -12385,6 +13192,10 @@ static int forward_prefill_chunk_gpu(
                 sc_vk_cmd_barrier_compute(cmd);
                 cmd_matvec(eng, cmd, &L->attn_output, eng->bda_b2, 0ULL, eng->bda_out, sm, 0U, 1.0f);
                 cmd_attn_lora_o(eng, cmd, il, eng->bda_b2, eng->bda_out, sm);
+                if (eng->has_writer_overlay) {
+                    sc_vk_cmd_barrier_compute(cmd);
+                    cmd_writer_overlay(eng, cmd, eng->bda_out, sm);
+                }
                 sc_vk_cmd_barrier_compute(cmd);
             }
 
@@ -12392,7 +13203,18 @@ static int forward_prefill_chunk_gpu(
             cmd_hc_mix_ex(eng, cmd, res_sub, eng->bda_out, eng->bda_inject,
                           L->hc_ffn_norm, &L->hc_ffn_down_inj, NULL, &L->hc_ffn_up,
                           eng->bda_cur, cur_q8_sub, inj_sub, sm);
-            sc_vk_cmd_barrier_compute(cmd);
+            if (eng->has_exl3) {
+                sc_vk_cmd_barrier_compute_to_transfer(cmd);
+                VkBufferCopy c_ex = {
+                    eng->off_cur,
+                    eng->off_exl3_pf_cur + (uint64_t)sub * D * 4ULL,
+                    (uint64_t)sm * D * 4ULL
+                };
+                vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->exl3_act_slab.buffer, 1U, &c_ex);
+                sc_vk_cmd_barrier_transfer_to_compute(cmd);
+            } else {
+                sc_vk_cmd_barrier_compute(cmd);
+            }
 
             /* Router -> writes directly into rb_router_* + sub offsets (M <= 64!) */
             cmd_matvec(eng, cmd, &L->ffn_gate_inp, eng->bda_cur, cur_q8_sub, eng->bda_b0, sm, 0U, 1.0f);
@@ -12616,6 +13438,8 @@ static int forward_prefill_chunk_gpu(
         }
         uint32_t cur_slot = 0U;
         uint32_t df2_refs_start = eng->df2_step_refs_n;
+        eng->exl3_pf_cur_layer = il;
+        eng->exl3_pf_exact_only = (P <= SC_SPEC_MAX_VERIFY_M);
         for (uint32_t u = 0U; u < n_exps; ++u) {
             exps[u].out_slot_base = cur_slot;
             cur_slot += exps[u].cnt;
@@ -13489,6 +14313,11 @@ static int forward_prefill_chunk_gpu(
         /* ---- Canonical Rank-Order Reduction (mode 3) + HC FFN Post-Combine chained into L+1 Phase A! ---- */
         double t_red_rec = eng->cfg.enable_profile ? now_ms(eng) : 0.0;
         cmd = comp_begin(eng);
+        if (eng->has_writer_overlay && il < eng->n_trunk) {
+            if (cur_slot > 0U) cmd_writer_overlay(eng, cmd, eng->bda_pf_moe_exp, cur_slot);
+            if (L->ffn_gate_shexp.bda != 0ULL) cmd_writer_overlay(eng, cmd, eng->bda_pf_shexp, P);
+            sc_vk_cmd_barrier_compute(cmd);
+        }
         pc_moe_reduce_t pmr = {
             .exp_bda    = eng->bda_pf_moe_exp,
             .shexp_bda  = (L->ffn_gate_shexp.bda != 0ULL) ? eng->bda_pf_shexp : 0ULL,

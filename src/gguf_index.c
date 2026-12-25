@@ -231,11 +231,23 @@ static bool rd_bool_array(sc_reader_t *r, uint32_t vt, uint8_t *dst, uint32_t ca
     uint32_t et = 0;
     uint64_t n = 0;
     if (!rd_u32(r, &et) || !rd_u64(r, &n)) return false;
-    if (et != GGUF_TYPE_BOOL) return false;
-    uint32_t keep = (n < cap) ? (uint32_t)n : cap;
-    if (keep > 0 && !rd_read(r, dst, keep)) return false;
-    if (n > keep && !rd_skip(r, n - keep)) return false;
-    return true;
+    if (et == GGUF_TYPE_BOOL) {
+        uint32_t keep = (n < cap) ? (uint32_t)n : cap;
+        if (keep > 0 && !rd_read(r, dst, keep)) return false;
+        if (n > keep && !rd_skip(r, n - keep)) return false;
+        return true;
+    }
+    if (et == GGUF_TYPE_INT32 || et == GGUF_TYPE_UINT32) {
+        uint32_t keep = (n < cap) ? (uint32_t)n : cap;
+        for (uint32_t i = 0; i < keep; ++i) {
+            int32_t v = 0;
+            if (!rd_i32(r, &v)) return false;
+            dst[i] = (v != 0) ? 1U : 0U;
+        }
+        if (n > keep && !rd_skip(r, (n - keep) * 4ULL)) return false;
+        return true;
+    }
+    return false;
 }
 
 static bool handle_kv(
@@ -292,6 +304,13 @@ static bool handle_kv(
     if (strcmp(key, "qwen4exp.attention.indexer.top_k") == 0)       return rd_uint_as_u32(r, vt, &hp->idx_top_k);
 
     if (strcmp(key, "qwen4exp.ssm.conv_kernel") == 0)               return rd_uint_as_u32(r, vt, &hp->ssm_conv_kernel);
+    if (strcmp(key, "qwen4exp.exl3") == 0) {
+        if (vt != GGUF_TYPE_BOOL) return false;
+        uint8_t b = 0;
+        if (!rd_read(r, &b, 1)) return false;
+        hp->is_exl3 = (b != 0);
+        return true;
+    }
     if (strcmp(key, "qwen4exp.ssm.state_size") == 0)                return rd_uint_as_u32(r, vt, &hp->ssm_state_size);
     if (strcmp(key, "qwen4exp.ssm.group_count") == 0)               return rd_uint_as_u32(r, vt, &hp->ssm_group_count);
     if (strcmp(key, "qwen4exp.ssm.time_step_rank") == 0)            return rd_uint_as_u32(r, vt, &hp->ssm_time_step_rank);
@@ -569,6 +588,12 @@ int sc_gguf_load(
     if (rc != 0) {
         free(idx);
         return rc;
+    }
+
+    if (idx->hp.is_exl3) {
+        for (uint32_t il = 0; il < idx->hp.n_layers && il < SC_N_LAYERS; ++il) {
+            if (idx->layer_n_experts[il] == 0U) idx->layer_n_experts[il] = idx->hp.n_experts;
+        }
     }
 
     for (uint32_t i = 0; i < idx->n_tensors; ++i) {

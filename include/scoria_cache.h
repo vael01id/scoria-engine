@@ -3,12 +3,13 @@
 
 #include "scoria_types.h"
 
-/* 3 exact expert size-class pools (0% slot fragmentation) */
+/* 4 exact expert size-class pools (0% slot fragmentation; SC_POOL_D unused in legacy GGUF) */
 typedef enum {
-    SC_POOL_A     = 0, /* 1,664 KiB: L3..32  (IQ4_XS*2 + Q4_K) */
-    SC_POOL_B     = 1, /* 2,112 KiB: L0..2, L33..39 (Q5_K*3)   */
-    SC_POOL_C     = 2, /* 3,264 KiB: L40 MTP (Q8_0*3)          */
-    SC_POOL_COUNT = 3
+    SC_POOL_A     = 0, /* 1,664 KiB: L3..32 (or EXL3-KFC small 1,040 KiB) */
+    SC_POOL_B     = 1, /* 2,112 KiB: L0..2, L33..39 (or EXL3-KFC med 1,296 KiB) */
+    SC_POOL_C     = 2, /* 3,264 KiB: L40 MTP (or EXL3-KFC MTP 784 KiB) */
+    SC_POOL_D     = 3, /* EXL3-KFC large 1,680 KiB (0 slots in legacy GGUF) */
+    SC_POOL_COUNT = 4
 } sc_pool_id_t;
 
 /* 3-tier placement hierarchy per pool */
@@ -43,6 +44,7 @@ static inline uint32_t sc_cache_pool_slot_bytes(sc_pool_id_t pool) {
         case SC_POOL_A: return SC_EXP_CLASS_A_BYTES;
         case SC_POOL_B: return SC_EXP_CLASS_B_BYTES;
         case SC_POOL_C: return SC_EXP_CLASS_C_BYTES;
+        case SC_POOL_D: return SC_EXP_EXL3_L_BYTES;
         default:        return 0U;
     }
 }
@@ -67,6 +69,8 @@ typedef struct {
     uint32_t          embd_cache_cap;          /* 0 -> SC_EMBD_CACHE_DEFAULT_CAP (16384) */
     sc_cache_policy_t eviction_policy;         /* 0 = S3-FIFO (default), 1 = Least-Stale + soft floor */
     bool              session_affinity;        /* P7-9 opt-in fast-decay session domain affinity EWMA */
+    bool              has_expert_pool;         /* CE-5: per-(layer, eid) pool routing */
+    uint8_t           expert_pool[SC_N_LAYERS][SC_N_EXPERTS];
 } sc_cache_config_t;
 
 typedef struct {

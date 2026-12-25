@@ -76,6 +76,8 @@ typedef struct {
     bool        attn_lora_scale_set;
     const char *q4la_path;               /* Track 3b opt-in Qwen4-Lookahead 4-stream HC router (.scq4la, NULL = OFF) */
     float       q4la_tau;                /* Track 3b Platt margin threshold (<= 0 -> default 0.70) */
+    const char *writer_overlay_path;     /* CE-8 opt-in rank-1 writer projection overlay (.scovl or LoRA .gguf) */
+    float       writer_overlay_scale;    /* CE-8 scale multiplier (<= 0 -> use header default, e.g. 1.8) */
 } sc_engine_config_t;
 
 typedef struct {

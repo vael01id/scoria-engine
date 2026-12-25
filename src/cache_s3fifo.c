@@ -200,12 +200,21 @@ struct sc_cache {
     uint32_t          res_len[SC_POOL_COUNT];
     uint32_t         *res_pos;
     victim_q_t        vq[SC_POOL_COUNT];
+    bool              has_expert_pool;
+    uint8_t           expert_pool[SC_N_LAYERS][SC_N_EXPERTS];
 };
+
+static inline uint32_t cache_pool_for(const sc_cache_t *c, uint32_t layer, uint32_t expert) {
+    if (c && c->has_expert_pool && layer < SC_N_LAYERS && expert < SC_N_EXPERTS) {
+        return (uint32_t)c->expert_pool[layer][expert];
+    }
+    return (uint32_t)sc_cache_pool_for_layer(layer);
+}
 
 /* Exact preset slot splits [tier][pool]: MiB totals match the plan to the KiB. */
 static const uint32_t PRESET_SLOTS[2][SC_TIER_COUNT][SC_POOL_COUNT] = {
-    { { 1040, 294, 0 }, { 1040, 256, 36 }, { 676, 110, 18 } }, /* exact:     1,334 + 1,332 + 804 = 3,470 */
-    { { 1420, 414, 0 }, { 1040, 256, 36 }, { 676, 110, 18 } }, /* hybrid-q4: 1,834 + 1,332 + 804 = 3,970 */
+    { { 1040, 294, 0, 0 }, { 1040, 256, 36, 0 }, { 676, 110, 18, 0 } }, /* exact:     1,334 + 1,332 + 804 = 3,470 */
+    { { 1420, 414, 0, 0 }, { 1040, 256, 36, 0 }, { 676, 110, 18, 0 } }, /* hybrid-q4: 1,834 + 1,332 + 804 = 3,970 */
 };
 static const double PRESET_NON_CACHE_MIB[2] = { 3155.47, 2289.86 };
 
@@ -274,7 +283,7 @@ static void compute_sizing(const sc_cache_config_t *cfg, sc_cache_sizing_t *z) {
     double avail   = ceil_mb * 1e6 / 1048576.0 - cfg->non_cache_mib;
     while (slots_mib_sz(z->slots, z->pool_slot_bytes, -1) > avail + 1e-9) { /* shed Tier-2 first, then 1B, then 1A */
         int t = SC_TIER_COUNT - 1;
-        while (t >= 0 && !(z->slots[t][0] | z->slots[t][1] | z->slots[t][2])) --t;
+        while (t >= 0 && !(z->slots[t][0] | z->slots[t][1] | z->slots[t][2] | z->slots[t][3])) --t;
         if (t < 0) break;
         uint32_t bp = 0;
         for (uint32_t p = 1; p < SC_POOL_COUNT; ++p) if (z->slots[t][p] > z->slots[t][bp]) bp = p;
@@ -319,6 +328,10 @@ int sc_cache_create(sc_cache_t **out, const sc_cache_config_t *cfg) {
     c->prefer_free_slot_on_evict = cfg->prefer_free_slot_on_evict;
     c->policy = cfg->eviction_policy;
     c->session_affinity = cfg->session_affinity;
+    c->has_expert_pool = cfg->has_expert_pool;
+    if (cfg->has_expert_pool) {
+        memcpy(c->expert_pool, cfg->expert_pool, sizeof(c->expert_pool));
+    }
     c->prot_step = 1U;
     c->token_step = 1U;
     compute_sizing(cfg, &c->sz);
@@ -703,7 +716,7 @@ static int32_t take_slot(sc_cache_t *c, uint32_t p, int t, sc_cache_plan_t *pl) 
 }
 
 static void rebalance_layer_floors(sc_cache_t *c, uint32_t p) {
-    if (!c || p >= SC_POOL_COUNT || c->sz.pool_slots[p] == 0U) return;
+    if (!c || p >= SC_POOL_COUNT || c->sz.pool_slots[p] == 0U || c->has_expert_pool) return;
     double scores[SC_N_LAYERS];
     double sum = 0.0;
     uint32_t n_in_pool = 0U;
@@ -1029,13 +1042,13 @@ bool sc_cache_lookup(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_sl
     if (!c->in_prefill) {
         c->layer_hits[layer]++;
         if (c->policy != SC_CACHE_POLICY_S3FIFO && ((++c->floor_rebalance_ops & 2047ULL) == 0ULL)) {
-            rebalance_layer_floors(c, sc_cache_pool_for_layer(layer));
+            rebalance_layer_floors(c, cache_pool_for(c, layer, expert));
         }
     }
     if (e->tier == SC_TIER_1A)      c->st.tier1a_hits++;
     else if (e->tier == SC_TIER_1B) c->st.tier1b_hits++;
     else                            c->st.tier2_hits++;
-    if (out) *out = slot_desc(c, e->tier, sc_cache_pool_for_layer(layer), e->slot, e);
+    if (out) *out = slot_desc(c, e->tier, cache_pool_for(c, layer, expert), e->slot, e);
     return true;
 }
 
@@ -1045,7 +1058,7 @@ bool sc_cache_is_gpu_hit(const sc_cache_t *c, uint32_t layer, uint32_t expert, s
     if (ei < 0) return false;
     const ent_t *e = &c->ents[ei];
     if (e->tier != SC_TIER_1A && e->tier != SC_TIER_1B) return false;
-    if (out) *out = slot_desc(c, e->tier, sc_cache_pool_for_layer(layer), e->slot, e);
+    if (out) *out = slot_desc(c, e->tier, cache_pool_for(c, layer, expert), e->slot, e);
     return true;
 }
 
@@ -1054,7 +1067,7 @@ int sc_cache_insert(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_cache_pla
     if (!pl) pl = &local;
     memset(pl, 0, sizeof(*pl));
     if (!c || !key_ok(layer, expert)) return -1;
-    uint32_t p = sc_cache_pool_for_layer(layer), key = (layer << 8) | expert;
+    uint32_t p = cache_pool_for(c, layer, expert), key = (layer << 8) | expert;
     int32_t ex = c->lookup[layer][expert];
     if (ex >= 0) { pl->target_slot = slot_desc(c, c->ents[ex].tier, p, c->ents[ex].slot, &c->ents[ex]); return 0; }
     if (!c->sz.pool_slots[p]) return -1;
@@ -1182,7 +1195,7 @@ int sc_cache_prewarm_slot(
     sc_cache_slot_t *out_slot
 ) {
     if (!c || !key_ok(layer, expert) || preferred_tier >= SC_TIER_COUNT) return -1;
-    uint32_t p = sc_cache_pool_for_layer(layer), key = (layer << 8) | expert;
+    uint32_t p = cache_pool_for(c, layer, expert), key = (layer << 8) | expert;
     if (c->lookup[layer][expert] >= 0) return 1; /* already present */
     if (!c->ent_free_n[p]) return -2;            /* pool full */
     int t = (int)preferred_tier;
@@ -1228,7 +1241,7 @@ int sc_cache_repromote(sc_cache_t *c, uint32_t layer, uint32_t expert, sc_tier_t
     int32_t ei = c->lookup[layer][expert];
     if (ei < 0) return -1;
     ent_t   *e = &c->ents[ei];
-    uint32_t p = sc_cache_pool_for_layer(layer), ot = e->tier, os = e->slot;
+    uint32_t p = cache_pool_for(c, layer, expert), ot = e->tier, os = e->slot;
     if ((uint32_t)target >= ot || !c->tp[target][p].n) { pl->target_slot = slot_desc(c, ot, p, os, e); return 0; }
     sc_cache_slot_t src = slot_desc(c, ot, p, os, e);
     tp_t *x = &c->tp[ot][p];
@@ -1265,7 +1278,7 @@ int sc_cache_repromote_if_hotter(
     int32_t ei = c->lookup[layer][expert];
     if (ei < 0) return -1;
     ent_t *e = &c->ents[ei];
-    uint32_t p = sc_cache_pool_for_layer(layer), ot = e->tier;
+    uint32_t p = cache_pool_for(c, layer, expert), ot = e->tier;
     if ((uint32_t)target >= ot || !c->tp[target][p].n) return 1;
     tp_t *tx = &c->tp[target][p];
     if (tx->free_n == 0U) {

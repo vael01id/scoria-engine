@@ -2690,6 +2690,8 @@ static void print_usage(void) {
         "  --lookahead-router       P7-4 opt-in async L+1 Residual-Lookahead GPU prefetch (default OFF)\n"
         "  --q4la <path.scq4la>     Track 3b opt-in lossless qwen4-lookahead 4-stream HC router (default OFF)\n"
         "  --q4la-tau <f>           Track 3b Platt margin threshold tau (default 0.70)\n"
+        "  --writer-overlay <p[:s]> CE-8 opt-in rank-1 writer overlay (.scovl, optional :scale override)\n"
+        "  --tokenizer <path>       Optional tokenizer path (tokenizer.json or GGUF; default shard1)\n"
         "  --prune-miss-thresh <f>  Phase 6 opt-in cache-aware tail pruning threshold\n"
         "  --toll-margin <f>        Opt-in TollRoute miss->resident logit margin (0.0 = OFF)\n"
         "  --toll-max-subs <n>      TollRoute max substituted ranks/token (default 2)\n"
@@ -3321,6 +3323,8 @@ int main(int argc, char **argv) {
     const char *save_hot_path = NULL;
     const char *pld_cache_path = NULL;
     const char *prefix_cache_path = NULL;
+    const char *tokenizer_path = NULL;
+    static char s_writer_ovl_path[512];
     const char *eval_ppl_path     = NULL;
     const char *eval_kl_save      = NULL;
     const char *eval_kl_ref       = NULL;
@@ -3453,6 +3457,21 @@ int main(int argc, char **argv) {
             ecfg.q4la_path = argv[++i];
         } else if (strcmp(argv[i], "--q4la-tau") == 0 && i + 1 < argc) {
             ecfg.q4la_tau = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) {
+            tokenizer_path = argv[++i];
+        } else if (strcmp(argv[i], "--writer-overlay") == 0 && i + 1 < argc) {
+            const char *arg = argv[++i];
+            snprintf(s_writer_ovl_path, sizeof(s_writer_ovl_path), "%s", arg);
+            char *colon = strrchr(s_writer_ovl_path, ':');
+            if (colon && colon > s_writer_ovl_path + 1) {
+                char *endp = NULL;
+                float sc = (float)strtod(colon + 1, &endp);
+                if (endp && *endp == '\0' && endp != colon + 1 && sc >= 0.0f) {
+                    *colon = '\0';
+                    ecfg.writer_overlay_scale = sc;
+                }
+            }
+            ecfg.writer_overlay_path = s_writer_ovl_path;
         } else if (strcmp(argv[i], "--prune-miss-thresh") == 0 && i + 1 < argc) {
             ecfg.prune_miss_thresh = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--toll-margin") == 0 && i + 1 < argc) {
@@ -3634,7 +3653,7 @@ int main(int argc, char **argv) {
     char err[256] = {0};
     fprintf(stderr, "[scoria] loading tokenizer & engine (%s)...\n",
             ecfg.backbone_hybrid_q4 ? "hybrid-q4" : "exact-q8");
-    if (sc_tok_load(&app.tok, ecfg.shard1_path) != 0) {
+    if (sc_tok_load(&app.tok, tokenizer_path ? tokenizer_path : ecfg.shard1_path) != 0) {
         fprintf(stderr, "[scoria] sc_tok_load failed\n");
         return 1;
     }

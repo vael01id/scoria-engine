@@ -38,6 +38,15 @@ for %%F in ("%MODEL_DIR%\*-00002-of-00002.gguf") do set "SHARD2=%%~fF"
 
 set "PREFIX=experts"
 set "HOT_CACHE=.\hot_experts.bin"
+set "EXL3_MODE=0"
+if not "%SCORIA_USE_LEGACY%"=="1" if not "%SCORIA_USE_REAP160%"=="1" (
+    if exist "%MODEL_DIR%\exl3_kfc_325_backbone.gguf" if exist "%MODEL_DIR%\experts_exl3_even.scpack" if exist "%CACHE_DIR%\experts_exl3_odd.scpack" (
+        for %%F in ("%MODEL_DIR%\exl3_kfc_325_backbone.gguf") do set "SHARD1=%%~fF"
+        set "PREFIX=exl3_kfc_325"
+        set "HOT_CACHE=.\hot_experts_exl3.bin"
+        set "EXL3_MODE=1"
+    )
+)
 if "%SCORIA_USE_REAP160%"=="1" (
     if exist "%MODEL_DIR%\reap160_shard1.gguf" (
         for %%F in ("%MODEL_DIR%\reap160_shard1.gguf") do set "SHARD1=%%~fF"
@@ -61,14 +70,21 @@ if defined SCORIA_PREFIX_CACHE (
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --prefix-cache "%SCORIA_PREFIX_CACHE%""
 )
 set "STRIPE_PACK=none"
-if exist "%MODEL_DIR%\%PREFIX%_soa_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_soa_odd.scpack" (
+if "%EXL3_MODE%"=="1" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\experts_exl3_even.scpack" "%CACHE_DIR%\experts_exl3_odd.scpack""
+    set "STRIPE_PACK=EXL3-v6"
+) else if exist "%MODEL_DIR%\%PREFIX%_soa_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_soa_odd.scpack" (
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\%PREFIX%_soa_even.scpack" "%CACHE_DIR%\%PREFIX%_soa_odd.scpack""
     set "STRIPE_PACK=SoA-v5"
 ) else if exist "%MODEL_DIR%\%PREFIX%_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_odd.scpack" (
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\%PREFIX%_even.scpack" "%CACHE_DIR%\%PREFIX%_odd.scpack""
     set "STRIPE_PACK=v1"
 )
+if defined SCORIA_WRITER_OVERLAY (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --writer-overlay "%SCORIA_WRITER_OVERLAY%""
+)
 set "SHADOW_PACK=none"
+if "%EXL3_MODE%"=="1" goto :shadow_done
 if not "%SCORIA_USE_KBVQ%"=="1" if not "%SCORIA_USE_Q2K%"=="1" (
     if exist "%MODEL_DIR%\%PREFIX%_q3s_even.scpack" if exist "%CACHE_DIR%\%PREFIX%_q3s_odd.scpack" (
         set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --q3s "%MODEL_DIR%\%PREFIX%_q3s_even.scpack" "%CACHE_DIR%\%PREFIX%_q3s_odd.scpack" --pool-b-q3s --hobbit-thresh 0.0 --prefill-shadow-max-cnt 512 --prefill-shadow-thresh 0.0"
@@ -87,6 +103,7 @@ if "%SHADOW_PACK%"=="none" (
         set "SHADOW_PACK=HOBBIT Q2_K"
     )
 )
+:shadow_done
 
 if not defined SCORIA_DF2_CONF set "SCORIA_DF2_CONF=0.35"
 set "DFLASH2_PACK=none"

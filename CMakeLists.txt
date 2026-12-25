@@ -562,3 +562,25 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sam_lookup.c"
     )
     target_include_directories(test_sam_lookup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 endif()
+
+# CE-5: Pure-Vulkan EXL3 trellis + writer overlay parity tests
+if(DEFINED SCORIA_VK_LIB
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_exl3_vk.c")
+    add_executable(test_exl3_vk
+        src/vk_core.c
+        tests/test_exl3_vk.c
+    )
+    target_include_directories(test_exl3_vk PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${SCORIA_VK_INCLUDE}"
+    )
+    target_link_libraries(test_exl3_vk PRIVATE "${SCORIA_VK_LIB}")
+    if(WIN32)
+        target_link_libraries(test_exl3_vk PRIVATE kernel32)
+    else()
+        target_link_libraries(test_exl3_vk PRIVATE m)
+    endif()
+    if(TARGET scoria_shaders)
+        add_dependencies(test_exl3_vk scoria_shaders)
+    endif()
+endif()

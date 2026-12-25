@@ -356,6 +356,416 @@ static int cmp_special(const void *a, const void *b) { /* length desc, then id a
     return lx != ly ? (lx < ly ? 1 : -1) : (x > y) - (x < y);
 }
 
+/* ---------------- HF tokenizer.json loader (zero mmap, buffered fread) ---------------- */
+
+typedef struct {
+    const char *s;
+    size_t      len;
+    size_t      pos;
+} jcur_t;
+
+static void j_ws(jcur_t *j) {
+    while (j->pos < j->len) {
+        char ch = j->s[j->pos];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') j->pos++;
+        else break;
+    }
+}
+
+static bool j_hex4(const char *p, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        char c = p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = 10u + (uint32_t)(c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10u + (uint32_t)(c - 'A');
+        else return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+}
+
+static bool j_parse_str(jcur_t *j, char **buf, size_t *cap, size_t *out_len) {
+    j_ws(j);
+    if (j->pos >= j->len || j->s[j->pos] != '"') return false;
+    j->pos++;
+    size_t n = 0;
+    while (j->pos < j->len) {
+        unsigned char c = (unsigned char)j->s[j->pos++];
+        if (c == '"') {
+            if (out_len) *out_len = n;
+            return true;
+        }
+        uint8_t tmp[4];
+        size_t tn = 0;
+        if (c == '\\') {
+            if (j->pos >= j->len) return false;
+            char e = j->s[j->pos++];
+            switch (e) {
+                case '"':  tmp[0] = '"';  tn = 1; break;
+                case '\\': tmp[0] = '\\'; tn = 1; break;
+                case '/':  tmp[0] = '/';  tn = 1; break;
+                case 'b':  tmp[0] = '\b'; tn = 1; break;
+                case 'f':  tmp[0] = '\f'; tn = 1; break;
+                case 'n':  tmp[0] = '\n'; tn = 1; break;
+                case 'r':  tmp[0] = '\r'; tn = 1; break;
+                case 't':  tmp[0] = '\t'; tn = 1; break;
+                case 'u': {
+                    if (j->pos + 4 > j->len) return false;
+                    uint32_t cp = 0;
+                    if (!j_hex4(j->s + j->pos, &cp)) return false;
+                    j->pos += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && j->pos + 6 <= j->len &&
+                        j->s[j->pos] == '\\' && j->s[j->pos + 1] == 'u') {
+                        uint32_t lo = 0;
+                        if (j_hex4(j->s + j->pos + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            j->pos += 6;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        }
+                    }
+                    tn = utf8_put(cp, tmp);
+                    break;
+                }
+                default: return false;
+            }
+        } else {
+            tmp[0] = c;
+            tn = 1;
+        }
+        if (n + tn + 1 > *cap) {
+            size_t nc = (*cap < 256) ? 256 : (*cap * 2);
+            while (nc < n + tn + 1) nc *= 2;
+            char *nb = realloc(*buf, nc);
+            if (!nb) return false;
+            *buf = nb;
+            *cap = nc;
+        }
+        memcpy(*buf + n, tmp, tn);
+        n += tn;
+    }
+    return false;
+}
+
+static bool j_parse_int(jcur_t *j, int64_t *out) {
+    j_ws(j);
+    bool neg = false;
+    if (j->pos < j->len && j->s[j->pos] == '-') { neg = true; j->pos++; }
+    if (j->pos >= j->len || j->s[j->pos] < '0' || j->s[j->pos] > '9') return false;
+    int64_t v = 0;
+    while (j->pos < j->len && j->s[j->pos] >= '0' && j->s[j->pos] <= '9') {
+        v = v * 10 + (j->s[j->pos++] - '0');
+    }
+    *out = neg ? -v : v;
+    return true;
+}
+
+static bool j_skip(jcur_t *j) {
+    j_ws(j);
+    if (j->pos >= j->len) return false;
+    char c = j->s[j->pos];
+    if (c == '"') {
+        j->pos++;
+        while (j->pos < j->len) {
+            char ch = j->s[j->pos++];
+            if (ch == '\\') { if (j->pos >= j->len) return false; j->pos++; }
+            else if (ch == '"') return true;
+        }
+        return false;
+    }
+    if (c == '{' || c == '[') {
+        char close = (c == '{') ? '}' : ']';
+        j->pos++;
+        j_ws(j);
+        if (j->pos < j->len && j->s[j->pos] == close) { j->pos++; return true; }
+        for (;;) {
+            if (c == '{') {
+                if (!j_skip(j)) return false;
+                j_ws(j);
+                if (j->pos >= j->len || j->s[j->pos++] != ':') return false;
+            }
+            if (!j_skip(j)) return false;
+            j_ws(j);
+            if (j->pos >= j->len) return false;
+            char sep = j->s[j->pos++];
+            if (sep == close) return true;
+            if (sep != ',') return false;
+        }
+    }
+    while (j->pos < j->len) {
+        char ch = j->s[j->pos];
+        if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') break;
+        j->pos++;
+    }
+    return true;
+}
+
+typedef struct { char *s; uint32_t len; int32_t id; int32_t ty; } j_tok_item_t;
+
+static int tok_load_json(sc_tok_t *t, FILE *f) {
+    fseek64(f, 0, SEEK_END);
+    long long fsz = _ftelli64(f);
+    fseek64(f, 0, SEEK_SET);
+    if (fsz <= 0 || fsz > 128LL * 1024LL * 1024LL) { fclose(f); return -10; }
+    char *json = malloc((size_t)fsz + 1);
+    if (!json) { fclose(f); return -11; }
+    if (fread(json, 1, (size_t)fsz, f) != (size_t)fsz) { free(json); fclose(f); return -12; }
+    fclose(f);
+    json[fsz] = 0;
+
+    jcur_t j = { json, (size_t)fsz, 0 };
+    char *tmp = malloc(1024), *tmp2 = malloc(1024);
+    size_t tcap = 1024, tcap2 = 1024;
+    j_tok_item_t *items = NULL;
+    size_t items_n = 0, items_cap = 0;
+    char *mb = malloc(4 * 1024 * 1024);
+    uint32_t *mo = malloc(262144 * sizeof(uint32_t));
+    size_t mb_cap = 4 * 1024 * 1024, mb_used = 0, mo_cap = 262144;
+    int32_t n_merges = 0, max_id = -1;
+    int rc = -13;
+    if (!tmp || !tmp2 || !mb || !mo) goto fail;
+
+    j_ws(&j);
+    if (j.pos >= j.len || j.s[j.pos++] != '{') goto fail;
+    for (;;) {
+        j_ws(&j);
+        if (j.pos < j.len && j.s[j.pos] == '}') { j.pos++; break; }
+        size_t kl = 0;
+        if (!j_parse_str(&j, &tmp, &tcap, &kl)) goto fail;
+        j_ws(&j);
+        if (j.pos >= j.len || j.s[j.pos++] != ':') goto fail;
+        if (kl == 12 && memcmp(tmp, "added_tokens", 12) == 0) {
+            j_ws(&j);
+            if (j.pos >= j.len || j.s[j.pos++] != '[') goto fail;
+            j_ws(&j);
+            if (j.pos < j.len && j.s[j.pos] == ']') { j.pos++; }
+            else for (;;) {
+                j_ws(&j);
+                if (j.pos >= j.len || j.s[j.pos++] != '{') goto fail;
+                int32_t aid = -1; bool special = true; char *astr = NULL; size_t alen = 0;
+                for (;;) {
+                    j_ws(&j);
+                    if (j.pos < j.len && j.s[j.pos] == '}') { j.pos++; break; }
+                    size_t akl = 0;
+                    if (!j_parse_str(&j, &tmp, &tcap, &akl)) goto fail;
+                    j_ws(&j);
+                    if (j.pos >= j.len || j.s[j.pos++] != ':') goto fail;
+                    if (akl == 2 && memcmp(tmp, "id", 2) == 0) {
+                        int64_t iv = -1;
+                        if (!j_parse_int(&j, &iv)) goto fail;
+                        aid = (int32_t)iv;
+                    } else if (akl == 7 && memcmp(tmp, "content", 7) == 0) {
+                        if (!j_parse_str(&j, &tmp2, &tcap2, &alen)) goto fail;
+                        free(astr);
+                        astr = malloc(alen + 1);
+                        if (!astr) goto fail;
+                        memcpy(astr, tmp2, alen); astr[alen] = 0;
+                    } else if (akl == 7 && memcmp(tmp, "special", 7) == 0) {
+                        j_ws(&j);
+                        special = (j.pos < j.len && j.s[j.pos] == 't');
+                        if (!j_skip(&j)) goto fail;
+                    } else {
+                        if (!j_skip(&j)) goto fail;
+                    }
+                    j_ws(&j);
+                    if (j.pos >= j.len) { free(astr); goto fail; }
+                    if (j.s[j.pos] == ',') { j.pos++; continue; }
+                    if (j.s[j.pos] == '}') { j.pos++; break; }
+                    free(astr); goto fail;
+                }
+                if (aid >= 0 && astr) {
+                    if (items_n == items_cap) {
+                        size_t nc = items_cap ? items_cap * 2 : 300000;
+                        j_tok_item_t *ni = realloc(items, nc * sizeof *ni);
+                        if (!ni) { free(astr); goto fail; }
+                        items = ni; items_cap = nc;
+                    }
+                    items[items_n++] = (j_tok_item_t){ astr, (uint32_t)alen, aid, special ? 3 : 4 };
+                    if (aid > max_id) max_id = aid;
+                } else {
+                    free(astr);
+                }
+                j_ws(&j);
+                if (j.pos >= j.len) goto fail;
+                if (j.s[j.pos] == ',') { j.pos++; continue; }
+                if (j.s[j.pos] == ']') { j.pos++; break; }
+                goto fail;
+            }
+        } else if (kl == 5 && memcmp(tmp, "model", 5) == 0) {
+            j_ws(&j);
+            if (j.pos >= j.len || j.s[j.pos++] != '{') goto fail;
+            for (;;) {
+                j_ws(&j);
+                if (j.pos < j.len && j.s[j.pos] == '}') { j.pos++; break; }
+                size_t mkl = 0;
+                if (!j_parse_str(&j, &tmp, &tcap, &mkl)) goto fail;
+                j_ws(&j);
+                if (j.pos >= j.len || j.s[j.pos++] != ':') goto fail;
+                if (mkl == 5 && memcmp(tmp, "vocab", 5) == 0) {
+                    j_ws(&j);
+                    if (j.pos >= j.len || j.s[j.pos++] != '{') goto fail;
+                    j_ws(&j);
+                    if (j.pos < j.len && j.s[j.pos] == '}') { j.pos++; }
+                    else for (;;) {
+                        size_t vl = 0; int64_t vid = -1;
+                        if (!j_parse_str(&j, &tmp2, &tcap2, &vl)) goto fail;
+                        j_ws(&j);
+                        if (j.pos >= j.len || j.s[j.pos++] != ':') goto fail;
+                        if (!j_parse_int(&j, &vid) || vid < 0 || vid >= INT32_MAX) goto fail;
+                        char *vs = malloc(vl + 1);
+                        if (!vs) goto fail;
+                        memcpy(vs, tmp2, vl); vs[vl] = 0;
+                        if (items_n == items_cap) {
+                            size_t nc = items_cap ? items_cap * 2 : 300000;
+                            j_tok_item_t *ni = realloc(items, nc * sizeof *ni);
+                            if (!ni) { free(vs); goto fail; }
+                            items = ni; items_cap = nc;
+                        }
+                        items[items_n++] = (j_tok_item_t){ vs, (uint32_t)vl, (int32_t)vid, 1 };
+                        if ((int32_t)vid > max_id) max_id = (int32_t)vid;
+                        j_ws(&j);
+                        if (j.pos >= j.len) goto fail;
+                        if (j.s[j.pos] == ',') { j.pos++; continue; }
+                        if (j.s[j.pos] == '}') { j.pos++; break; }
+                        goto fail;
+                    }
+                } else if (mkl == 6 && memcmp(tmp, "merges", 6) == 0) {
+                    j_ws(&j);
+                    if (j.pos >= j.len || j.s[j.pos++] != '[') goto fail;
+                    j_ws(&j);
+                    if (j.pos < j.len && j.s[j.pos] == ']') { j.pos++; }
+                    else for (;;) {
+                        j_ws(&j);
+                        size_t ml = 0;
+                        if (j.pos < j.len && j.s[j.pos] == '[') {
+                            j.pos++;
+                            size_t l1 = 0, l2 = 0;
+                            if (!j_parse_str(&j, &tmp, &tcap, &l1)) goto fail;
+                            j_ws(&j);
+                            if (j.pos >= j.len || j.s[j.pos++] != ',') goto fail;
+                            if (!j_parse_str(&j, &tmp2, &tcap2, &l2)) goto fail;
+                            j_ws(&j);
+                            if (j.pos >= j.len || j.s[j.pos++] != ']') goto fail;
+                            ml = l1 + 1 + l2;
+                            if (mb_used + ml > mb_cap) {
+                                while (mb_used + ml > mb_cap) mb_cap *= 2;
+                                char *nb = realloc(mb, mb_cap);
+                                if (!nb) goto fail;
+                                mb = nb;
+                            }
+                            if ((size_t)n_merges + 2 > mo_cap) {
+                                mo_cap *= 2;
+                                uint32_t *no = realloc(mo, mo_cap * sizeof(uint32_t));
+                                if (!no) goto fail;
+                                mo = no;
+                            }
+                            mo[n_merges++] = (uint32_t)mb_used;
+                            memcpy(mb + mb_used, tmp, l1); mb[mb_used + l1] = ' ';
+                            memcpy(mb + mb_used + l1 + 1, tmp2, l2);
+                            mb_used += ml;
+                        } else {
+                            if (!j_parse_str(&j, &tmp2, &tcap2, &ml)) goto fail;
+                            if (mb_used + ml > mb_cap) {
+                                while (mb_used + ml > mb_cap) mb_cap *= 2;
+                                char *nb = realloc(mb, mb_cap);
+                                if (!nb) goto fail;
+                                mb = nb;
+                            }
+                            if ((size_t)n_merges + 2 > mo_cap) {
+                                mo_cap *= 2;
+                                uint32_t *no = realloc(mo, mo_cap * sizeof(uint32_t));
+                                if (!no) goto fail;
+                                mo = no;
+                            }
+                            mo[n_merges++] = (uint32_t)mb_used;
+                            memcpy(mb + mb_used, tmp2, ml);
+                            mb_used += ml;
+                        }
+                        j_ws(&j);
+                        if (j.pos >= j.len) goto fail;
+                        if (j.s[j.pos] == ',') { j.pos++; continue; }
+                        if (j.s[j.pos] == ']') { j.pos++; break; }
+                        goto fail;
+                    }
+                } else {
+                    if (!j_skip(&j)) goto fail;
+                }
+                j_ws(&j);
+                if (j.pos >= j.len) goto fail;
+                if (j.s[j.pos] == ',') { j.pos++; continue; }
+                if (j.s[j.pos] == '}') { j.pos++; break; }
+                goto fail;
+            }
+        } else {
+            if (!j_skip(&j)) goto fail;
+        }
+        j_ws(&j);
+        if (j.pos >= j.len) goto fail;
+        if (j.s[j.pos] == ',') { j.pos++; continue; }
+        if (j.s[j.pos] == '}') { j.pos++; break; }
+        goto fail;
+    }
+
+    if (max_id < 0 || n_merges <= 0) goto fail;
+    t->n_vocab = max_id + 1;
+    t->n_merges = n_merges;
+    t->bos_id = 248044;
+    t->eos_id = 248046;
+    t->pad_id = 248044;
+    strcpy(t->pre, "qwen4");
+    t->ignore_merges = true;
+
+    size_t blob_cap = 0;
+    for (size_t i = 0; i < items_n; ++i) blob_cap += items[i].len;
+    t->tok_off = malloc((size_t)(t->n_vocab + 1) * sizeof(uint32_t));
+    t->tok_type = malloc((size_t)t->n_vocab * sizeof(int32_t));
+    t->tok_blob = malloc(blob_cap + 64);
+    if (!t->tok_off || !t->tok_type || !t->tok_blob) goto fail;
+    /* Slot pointers by id so added_tokens override vocab entries cleanly */
+    const char **slot_s = calloc((size_t)t->n_vocab, sizeof(char *));
+    uint32_t *slot_l = calloc((size_t)t->n_vocab, sizeof(uint32_t));
+    if (!slot_s || !slot_l) { free(slot_s); free(slot_l); goto fail; }
+    for (int32_t i = 0; i < t->n_vocab; ++i) t->tok_type[i] = 5;
+    for (size_t i = 0; i < items_n; ++i) {
+        int32_t id = items[i].id;
+        slot_s[id] = items[i].s;
+        slot_l[id] = items[i].len;
+        t->tok_type[id] = items[i].ty;
+    }
+    size_t used = 0;
+    for (int32_t i = 0; i < t->n_vocab; ++i) {
+        t->tok_off[i] = (uint32_t)used;
+        if (slot_s[i] && slot_l[i]) {
+            memcpy(t->tok_blob + used, slot_s[i], slot_l[i]);
+            used += slot_l[i];
+        }
+    }
+    t->tok_off[t->n_vocab] = (uint32_t)used;
+    free(slot_s);
+    free(slot_l);
+    mo[n_merges] = (uint32_t)mb_used;
+    t->mrg_blob = mb; mb = NULL;
+    t->mrg_off  = mo; mo = NULL;
+
+    t->tok_ht = ht_build(t->n_vocab, &t->tok_mask, t->tok_blob, t->tok_off, true);
+    t->mrg_ht = ht_build(t->n_merges, &t->mrg_mask, t->mrg_blob, t->mrg_off, false);
+    t->special = malloc(sizeof(int32_t) * 1024);
+    if (!t->tok_ht || !t->mrg_ht || !t->special) goto fail;
+    for (int32_t i = 0; i < t->n_vocab; i++) {
+        int32_t ty = t->tok_type[i];
+        if ((ty == 2 || ty == 3 || ty == 4) && t->n_special < 1024) t->special[t->n_special++] = i;
+    }
+    g_sort_tok = t;
+    qsort(t->special, (size_t)t->n_special, sizeof(int32_t), cmp_special);
+    rc = 0;
+fail:
+    for (size_t i = 0; i < items_n; ++i) free(items[i].s);
+    free(items); free(tmp); free(tmp2); free(mb); free(mo); free(json);
+    if (rc) sc_tok_free(t);
+    return rc;
+}
+
 int sc_tok_load(sc_tok_t *t, const char *path) {
     memset(t, 0, sizeof *t);
     t->bos_id = t->eos_id = t->pad_id = -1;
@@ -363,6 +773,11 @@ int sc_tok_load(sc_tok_t *t, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     setvbuf(f, NULL, _IOFBF, 1 << 20);
+    int ch;
+    do { ch = fgetc(f); } while (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
+    if (ch == EOF) { fclose(f); return -2; }
+    ungetc(ch, f);
+    if (ch == '{') return tok_load_json(t, f);
     char key[256], model[32] = "";
     uint32_t magic, ver, type;
     uint64_t n_tensors, n_kv, klen;
