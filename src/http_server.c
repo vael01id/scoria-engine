@@ -1286,9 +1286,12 @@ typedef struct {
 
     bool                    stream_hdr_sent;
     bool                    client_err;
+    bool                    stalled;
     bool                    hit_eos;
     bool                    hit_stop;
     bool                    hit_length;
+    ULONGLONG               last_progress_ms;
+    ULONGLONG               stall_timeout_ms;
 
     sb_t                    stop_buf;
     size_t                  max_stop_len;
@@ -1793,6 +1796,17 @@ static bool server_token_emit(void *vctx, int32_t token_id,
         gc->client_err = true;
         return false;
     }
+    ULONGLONG now_ms = GetTickCount64();
+    if (gc->stall_timeout_ms > 0ULL && now_ms - gc->last_progress_ms > gc->stall_timeout_ms) {
+        fprintf(stderr, "[scoria http] req#%llu stall watchdog tripped (%llums > %llums)\n",
+                (unsigned long long)gc->req_num,
+                (unsigned long long)(now_ms - gc->last_progress_ms),
+                (unsigned long long)gc->stall_timeout_ms);
+        gc->stalled    = true;
+        gc->client_err = true;
+        return false;
+    }
+    gc->last_progress_ms = now_ms;
     if (token_id < 0) return true; /* cancel-poll sentinel during chunked prefill */
 
     if (gc->srv->eos_token_id > 0 && token_id == gc->srv->eos_token_id) {
@@ -1918,6 +1932,11 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
         return;
     }
 
+    if (socket_is_disconnected(sock)) {
+        chat_req_free(&req);
+        return;
+    }
+
     sb_t prompt;
     sb_init(&prompt);
     if (!render_qwen4_chatml(&req, srv->no_think, &prompt)) {
@@ -1953,6 +1972,11 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
     gc.req_num         = ++srv->req_seq;
     gc.created         = (int64_t)time(NULL);
     gc.n_prompt_tokens = n_prompt;
+    gc.last_progress_ms = GetTickCount64();
+    {
+        const char *st_env = getenv("SCORIA_STALL_TIMEOUT_MS");
+        gc.stall_timeout_ms = (st_env && st_env[0]) ? (ULONGLONG)_strtoui64(st_env, NULL, 10) : 120000ULL;
+    }
     snprintf(gc.resp_id, sizeof(gc.resp_id), "chatcmpl-%llu", (unsigned long long)gc.req_num);
 
     for (uint32_t i = 0; i < req.params.n_stop; ++i) {
@@ -1978,7 +2002,7 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
         server_token_emit, &gc,
         &new_snap, &new_prefix_len);
 
-    if (gen_rc == 0 && new_snap != NULL) {
+    if (new_snap != NULL && (gen_rc == 0 || gc.client_err)) {
         size_t store_len = new_prefix_len > 0 ? new_prefix_len : n_prompt;
         if (store_len <= n_prompt) {
             EnterCriticalSection(&srv->cache_lock);
@@ -2008,7 +2032,7 @@ static void handle_chat_completions(sc_http_server_t *srv, SOCKET sock,
     if (gen_rc != 0) {
         if (!req.params.stream) {
             send_error_json(sock, 500, "Internal Server Error", "Generation failed");
-        } else if (gc.stream_hdr_sent && !gc.client_err) {
+        } else if (gc.stream_hdr_sent && (!gc.client_err || (gc.stalled && !socket_is_disconnected(sock)))) {
             (void)send_http_chunk(sock, "data: [DONE]\n\n", 14U);
             (void)send_all(sock, "0\r\n\r\n", 5U);
         }

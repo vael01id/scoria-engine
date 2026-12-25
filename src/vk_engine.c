@@ -776,6 +776,7 @@ typedef struct {
 struct sc_engine_state_snap {
     uint32_t pos;
     uint32_t mtp_pos;
+    uint32_t kv_f16;
     int32_t  ple_prev_tok[2];
     size_t   state_bytes;
     void    *state_host;   /* VirtualAlloc exact copy of eng->state_slab */
@@ -15453,6 +15454,7 @@ int sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap)
     }
     snap->pos             = eng->pos;
     snap->mtp_pos         = eng->mtp_pos;
+    snap->kv_f16          = eng->cfg.kv_f16 ? 1U : 0U;
     snap->ple_prev_tok[0] = eng->ple_prev_tok[0];
     snap->ple_prev_tok[1] = eng->ple_prev_tok[1];
     if (eng->pos > 0U && eng->kv_tokens && eng->kv_len >= eng->pos) {
@@ -15469,6 +15471,7 @@ int sc_engine_state_snap_capture(sc_engine_t *eng, sc_engine_state_snap_t *snap)
 
 int sc_engine_state_snap_restore(sc_engine_t *eng, const sc_engine_state_snap_t *snap) {
     if (!eng || !snap || snap->state_bytes != (size_t)eng->state_slab.size) return -1;
+    if (snap->kv_f16 != (eng->cfg.kv_f16 ? 1U : 0U)) return -4;
     if (snap->pos > 0U &&
         (eng->kv_len < snap->pos || !eng->kv_tokens || !snap->snap_tokens ||
          memcmp(eng->kv_tokens, snap->snap_tokens, (size_t)snap->pos * sizeof(int32_t)) != 0)) {

@@ -38,6 +38,8 @@ typedef struct {
     bool               emit_eos_at_end;
     bool               create_snap;
     bool               decode_via_cb; /* test piece==NULL path through on_decode */
+    DWORD              sleep_before_poll_ms;
+    int                force_gen_rc;
 
     /* Recorded observations from last on_generate call */
     size_t             last_n_prompt;
@@ -124,6 +126,11 @@ static int mock_generate(void *vctx,
         m->last_prefix_snap_id = ps->id;
     }
 
+    if (m->sleep_before_poll_ms > 0) {
+        Sleep(m->sleep_before_poll_ms);
+        (void)emit(emit_ctx, -1, NULL, 0U); /* trigger stall watchdog */
+    }
+
     for (size_t i = 0; i < m->n_pieces; ++i) {
         const char *p = m->pieces[i];
         int32_t tok_id = 2000 + (int32_t)i;
@@ -147,7 +154,7 @@ static int mock_generate(void *vctx,
         *out_new_snap       = ns;
         *out_new_prefix_len = n_prompt;
     }
-    return 0;
+    return m->force_gen_rc;
 }
 
 /* ========================= Minimal Raw TCP HTTP Client ========================= */
@@ -854,6 +861,37 @@ int main(void) {
         http_resp_free(&r);
     }
 
+    /* ---- Test 5: Stall watchdog + abort-safe parked prefix cache ---- */
+    {
+        printf("[TEST 5] Stall watchdog + abort-safe parked prefix cache...\n");
+        _putenv_s("SCORIA_STALL_TIMEOUT_MS", "40");
+        static const char *pieces[] = { "ok" };
+        mock.pieces               = pieces;
+        mock.n_pieces             = 1;
+        mock.emit_eos_at_end      = true;
+        mock.create_snap          = true;
+        mock.sleep_before_poll_ms = 80;
+        mock.force_gen_rc         = -1;
+
+        const char *req_stall =
+            "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"CE10 stall retry prefix test payload.\"}]}";
+        http_resp_t r;
+        CHECK(http_post_json(port, "/v1/chat/completions", req_stall, &r), "CE10 stall req failed");
+        http_resp_free(&r);
+        CHECK(mock.last_emitted_count == 1, "stall watchdog should stop emit early");
+
+        _putenv_s("SCORIA_STALL_TIMEOUT_MS", "");
+        mock.sleep_before_poll_ms = 0;
+        mock.force_gen_rc         = 0;
+        mock.create_snap          = false;
+        const char *req_retry =
+            "{\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"CE10 stall retry prefix test payload.\"},{\"role\":\"assistant\",\"content\":\"x\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", req_retry, &r), "CE10 retry req failed");
+        CHECK(r.status_code == 200, "CE10 retry status %d", r.status_code);
+        CHECK(mock.last_prefix_hit_len > 0, "abort-safe parked prefix cache missed on retry (hit=%zu)", mock.last_prefix_hit_len);
+        http_resp_free(&r);
+    }
+
     /* Clean shutdown & verify 0 leaked snapshots */
     sc_http_server_stop(srv);
     DWORD wr = WaitForSingleObject(th, 5000);
@@ -861,7 +899,7 @@ int main(void) {
     CloseHandle(th);
 
     sc_http_server_destroy(srv);
-    CHECK(mock.snaps_alloc == mock.snaps_free && mock.snaps_alloc == 4,
+    CHECK(mock.snaps_alloc == mock.snaps_free && mock.snaps_alloc == 5,
           "snapshot leak check failed: alloc=%d free=%d", mock.snaps_alloc, mock.snaps_free);
 
     if (g_fails == 0) {
