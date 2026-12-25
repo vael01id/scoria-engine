@@ -136,6 +136,43 @@ void main() {
         return;
     }
 
+    if (pc.mode == 7u) {
+        /* Layer-Major CSR scatter-add: ACC[tok_id, i] += sum_{k=beg..end-1} EXP[slot_k, i] */
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.D || m >= pc.M) return;
+        U32Buf TOKS = U32Buf(pc.map_bda);
+        U32Buf OFF  = U32Buf(pc.res_hc_bda);
+        U32Buf SLTS = U32Buf(pc.inj_bda);
+        F32Buf EXP  = F32Buf(pc.exp_bda);
+        F32Buf ACC  = F32Buf(pc.shexp_bda);
+        uint tid = TOKS.d[m];
+        uint beg = OFF.d[m];
+        uint end = OFF.d[m + 1u];
+        float acc = ACC.d[tid * pc.D + i];
+        for (uint k = beg; k < end; ++k) {
+            acc += EXP.d[SLTS.d[k] * pc.D + i];
+        }
+        ACC.d[tid * pc.D + i] = acc;
+        return;
+    }
+
+    if (pc.mode == 8u) {
+        /* Layer-Major HC FFN Post-Combine: res_hc += 2*sigmoid(inj) * (moe_acc + shexp) */
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.D || m >= pc.M) return;
+        float acc = F32Buf(pc.exp_bda).d[m * pc.D + i]
+                  + ((pc.shexp_bda != 0ul) ? F32Buf(pc.shexp_bda).d[m * pc.D + i] : 0.0);
+        F32Buf RES_HC = F32Buf(pc.res_hc_bda);
+        F32Buf INJ    = F32Buf(pc.inj_bda);
+        uint hc_base  = m * pc.hc * pc.D;
+        uint inj_base = m * pc.hc;
+        for (uint s = 0u; s < pc.hc; ++s) {
+            float w = 2.0 * sc_sigmoid(INJ.d[inj_base + s]);
+            RES_HC.d[hc_base + s * pc.D + i] += w * acc;
+        }
+        return;
+    }
+
     uint sg   = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
     uint nb   = pc.D >> 5u;

@@ -511,9 +511,16 @@ static int run_generation(
             LARGE_INTEGER pf_freq, pf_t0, pf_now;
             QueryPerformanceFrequency(&pf_freq);
             QueryPerformanceCounter(&pf_t0);
+            size_t pf_step = (size_t)SC_PREFILL_MAX_P * 4U;
+            {
+                const char *evp = getenv("SC_LM_MAX_P");
+                if (evp && atoi(evp) >= (int)SC_PREFILL_MAX_P && atoi(evp) <= 16384) {
+                    pf_step = (size_t)atoi(evp);
+                }
+            }
             if (todo >= 256U) {
-                fprintf(stderr, "[scoria prefill] start: prompt=%zu cached=%zu to_prefill=%zu (P=%u chunks)\n",
-                        n_prompt, prefix_hit_len, todo, (unsigned)SC_PREFILL_MAX_P);
+                fprintf(stderr, "[scoria prefill] start: prompt=%zu cached=%zu to_prefill=%zu (P=%zu chunks)\n",
+                        n_prompt, prefix_hit_len, todo, pf_step);
             }
             while (done < todo) {
                 if (g_stop_flag || (emit && !emit(emit_ctx, -1, NULL, 0))) {
@@ -521,7 +528,7 @@ static int run_generation(
                     break;
                 }
                 size_t chunk = todo - done;
-                if (chunk > (size_t)SC_PREFILL_MAX_P) chunk = (size_t)SC_PREFILL_MAX_P;
+                if (chunk > pf_step) chunk = pf_step;
                 size_t cur_pos = prefix_hit_len + done;
                 while (next_bnd < n_bnd && bnd_pos[next_bnd] <= cur_pos) next_bnd++;
                 bool save_bnd = false;
