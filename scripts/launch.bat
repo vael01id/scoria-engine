@@ -80,8 +80,15 @@ if "%EXL3_MODE%"=="1" (
     set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --expert-stripe "%MODEL_DIR%\%PREFIX%_even.scpack" "%CACHE_DIR%\%PREFIX%_odd.scpack""
     set "STRIPE_PACK=v1"
 )
+set "OVERLAY_MODE=none"
 if defined SCORIA_WRITER_OVERLAY (
-    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --writer-overlay "%SCORIA_WRITER_OVERLAY%""
+    if not "%SCORIA_WRITER_OVERLAY%"=="0" (
+        set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --writer-overlay "%SCORIA_WRITER_OVERLAY%""
+        set "OVERLAY_MODE=custom"
+    )
+) else if exist "%MODEL_DIR%\uncensored_overlay.scovl" (
+    set "EXTRA_PACK_ARGS=%EXTRA_PACK_ARGS% --writer-overlay "%MODEL_DIR%\uncensored_overlay.scovl:1.0""
+    set "OVERLAY_MODE=uncensored"
 )
 set "SHADOW_PACK=none"
 if "%EXL3_MODE%"=="1" goto :shadow_done
@@ -135,7 +142,7 @@ if exist "%MODEL_DIR%\dflash2_q8.scdf2" (
 :df2_done
 
 echo [Scoria] %SCORIA_BANNER%
-echo [Scoria] Model: "%SHARD1%" (%PREFIX%, stripe=%STRIPE_PACK%, shadow=%SHADOW_PACK%, dflash2=%DFLASH2_PACK%, cache="%CACHE_DIR%")
+echo [Scoria] Model: "%SHARD1%" (%PREFIX%, stripe=%STRIPE_PACK%, shadow=%SHADOW_PACK%, dflash2=%DFLASH2_PACK%, overlay=%OVERLAY_MODE%, cache="%CACHE_DIR%")
 .\build\scoria.exe -m "%SHARD1%" "%SHARD2%" %SCORIA_ARGS% %EXTRA_PACK_ARGS% %*
 exit /b %ERRORLEVEL%
 
