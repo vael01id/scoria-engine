@@ -712,6 +712,47 @@ int main(void) {
         CHECK(t_json_find_str(r.body, "finish_reason", af, sizeof(af)) &&
               strcmp(af, "tool_calls") == 0, "adv finish='%s'", af);
         http_resp_free(&r);
+
+        /* Regression: unclosed <tool_call> with complete JSON (omitted </tool_call> before EOS) */
+        static const char *unclosed_tc_pieces[] = {
+            "Let me check.</think>\n<tool_call>\n",
+            "{\"name\": \"read\", \"arguments\": {\"path\": \"README.md\", \"limit\": 60}}"
+        };
+        mock.pieces          = unclosed_tc_pieces;
+        mock.n_pieces        = sizeof(unclosed_tc_pieces) / sizeof(unclosed_tc_pieces[0]);
+        mock.emit_eos_at_end = true;
+        const char *utc_req = "{\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"utc\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", utc_req, &r), "POST unclosed_tc failed");
+        CHECK(r.status_code == 200 && t_json_valid(r.body), "unclosed_tc invalid JSON: %s", r.body);
+        char uf[64] = {0};
+        CHECK(strstr(r.body, "\"name\":\"read\"") != NULL &&
+              strstr(r.body, "\\\"limit\\\": 60") != NULL,
+              "unclosed_tc missing read tool_call: %s", r.body);
+        CHECK(t_json_find_str(r.body, "finish_reason", uf, sizeof(uf)) &&
+              strcmp(uf, "tool_calls") == 0, "unclosed_tc finish='%s'", uf);
+        http_resp_free(&r);
+
+        /* Streaming variant: unclosed complete JSON tool call emits delta.tool_calls + tool_calls finish */
+        const char *utc_sse = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"utcs\"}]}";
+        CHECK(http_post_json(port, "/v1/chat/completions", utc_sse, &r), "POST unclosed_tc SSE failed");
+        CHECK(r.status_code == 200 &&
+              strstr(r.body, "\"tool_calls\":[") != NULL &&
+              strstr(r.body, "\"name\":\"read\"") != NULL &&
+              strstr(r.body, "\"finish_reason\":\"tool_calls\"") != NULL,
+              "unclosed_tc SSE wrong: %s", r.body);
+        http_resp_free(&r);
+
+        /* Truly invalid/truncated JSON inside unclosed <tool_call> still salvages as text */
+        static const char *bad_tc_pieces[] = { "</think><tool_call>{\"name\":\"x\"" };
+        mock.pieces          = bad_tc_pieces;
+        mock.n_pieces        = 1;
+        mock.emit_eos_at_end = true;
+        CHECK(http_post_json(port, "/v1/chat/completions", utc_req, &r), "POST bad_tc failed");
+        CHECK(r.status_code == 200 &&
+              strstr(r.body, "\"finish_reason\":\"stop\"") != NULL &&
+              strstr(r.body, "<tool_call>{\\\"name\\\":\\\"x\\\"") != NULL,
+              "bad_tc wrong: %s", r.body);
+        http_resp_free(&r);
     }
 
     /* ---- Test 4: Multi-turn Agentic Prefix Cache + LRU Eviction + 0 Leaks ---- */

@@ -1601,16 +1601,11 @@ static bool parse_qwen4_xml_tool_call(const char *raw, size_t raw_len,
     return true;
 }
 
-static void emit_parsed_tool_call(gen_ctx_t *gc, const char *raw, size_t raw_len) {
+static bool try_emit_parsed_tool_call(gen_ctx_t *gc, const char *raw, size_t raw_len) {
     char *name = NULL, *args = NULL;
     if (!parse_tool_call_payload(raw, raw_len, &name, &args) &&
         !parse_qwen4_xml_tool_call(raw, raw_len, &name, &args)) {
-        /* Fallback: preserve unparseable payload as content instead of dropping it */
-        sb_append_str(&gc->delta_text, "<tool_call>");
-        sb_append(&gc->delta_text, raw, raw_len);
-        sb_append_str(&gc->delta_text, "</tool_call>");
-        flush_delta_channel(gc, false, false);
-        return;
+        return false;
     }
 
     char id_buf[48];
@@ -1622,13 +1617,13 @@ static void emit_parsed_tool_call(gen_ctx_t *gc, const char *raw, size_t raw_len
         size_t ncap = gc->cap_tool_calls ? gc->cap_tool_calls * 2U : 4U;
         parsed_tool_call_t *nt = (parsed_tool_call_t *)realloc(
             gc->tool_calls, ncap * sizeof(parsed_tool_call_t));
-        if (!nt) { free(name); free(args); return; }
+        if (!nt) { free(name); free(args); return false; }
         gc->tool_calls = nt;
         gc->cap_tool_calls = ncap;
     }
 
     char *id_copy = dup_slice(id_buf, strlen(id_buf));
-    if (!id_copy) { free(name); free(args); return; }
+    if (!id_copy) { free(name); free(args); return false; }
     gc->tool_calls[idx].id        = id_copy;
     gc->tool_calls[idx].name      = name;
     gc->tool_calls[idx].arguments = args;
@@ -1655,6 +1650,17 @@ static void emit_parsed_tool_call(gen_ctx_t *gc, const char *raw, size_t raw_len
         sb_append_str(&j, "}}]},\"finish_reason\":null}]}");
         if (!j.oom) (void)sse_send_chunk(gc, j.data, j.len);
         sb_free(&j);
+    }
+    return true;
+}
+
+static void emit_parsed_tool_call(gen_ctx_t *gc, const char *raw, size_t raw_len) {
+    if (!try_emit_parsed_tool_call(gc, raw, raw_len)) {
+        /* Fallback: preserve unparseable payload as content instead of dropping it */
+        sb_append_str(&gc->delta_text, "<tool_call>");
+        sb_append(&gc->delta_text, raw, raw_len);
+        sb_append_str(&gc->delta_text, "</tool_call>");
+        flush_delta_channel(gc, false, false);
     }
 }
 
@@ -1747,9 +1753,11 @@ static void parser_finish(gen_ctx_t *gc) {
     }
 
     if (gc->state == PARSE_TOOL_CALL && gc->tool_buf.len > 0) {
-        /* Truncated <tool_call> without closing tag: salvage as content */
-        sb_append_str(&gc->delta_text, "<tool_call>");
-        sb_append(&gc->delta_text, gc->tool_buf.data, gc->tool_buf.len);
+        /* Salvage complete JSON/XML tool call when closing tag was omitted or stripped by stop */
+        if (gc->hit_length || !try_emit_parsed_tool_call(gc, gc->tool_buf.data, gc->tool_buf.len)) {
+            sb_append_str(&gc->delta_text, "<tool_call>");
+            sb_append(&gc->delta_text, gc->tool_buf.data, gc->tool_buf.len);
+        }
         sb_clear(&gc->tool_buf);
         gc->state = PARSE_TEXT;
     }
