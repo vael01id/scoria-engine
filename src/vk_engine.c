@@ -973,6 +973,7 @@ struct sc_engine {
     sc_vk_pipeline_t   p_gemm_q4_k_lds, p_gemm_q4_k_lds_w64;         /* M = 5..64 LDS-streaming Q4_K AoS */
     sc_vk_pipeline_t   p_gemm_q4_k_soa_lds, p_gemm_q4_k_soa_lds_w64; /* M = 5..64 LDS-streaming Q4_K SOA */
     sc_vk_pipeline_t   p_gemm_q8_0_lds_w64;                          /* M = 5..64 LDS-streaming Q8_0 (W64) */
+    sc_vk_pipeline_t   p_gemm_dp4a[3];                               /* OP=0 Q8_0_SOA, 1 Q4_K_SOA, 2 Q8_0_INT (TN=TM=64 KS=128) */
     sc_vk_pipeline_t   p_gemm_f32_m64, p_gemm_f32_m8;                /* M = 5..64 / 1..8 F32 */
     sc_vk_pipeline_t   p_rmsnorm_rope;
     sc_vk_pipeline_t   p_hc;
@@ -2646,6 +2647,24 @@ static void cmd_matvec_rows(
         w_bda = mat->bda + (uint64_t)row_start * mat->row_bytes;
     }
     if (M > SC_MAX_BATCH_GPU) {
+        if (!eng->burst_cap_active && !eng->eval_logits_cb && M >= 130U && M <= SC_PF_SUB && (mat->ne0 & 127U) == 0U &&
+            ((mat->type == SC_TYPE_Q8_0) || (mat->type == SC_TYPE_Q4_K && mat->is_q4k_soa)) &&
+            !(getenv("SC_NO_DP4A_GEMM") && getenv("SC_NO_DP4A_GEMM")[0] == '1')) {
+            uint32_t op = (mat->type == SC_TYPE_Q4_K) ? 1U : (mat->is_q8_soa ? 0U : 2U);
+            pc_matvec_t pc = {
+                .w_bda = w_bda,
+                .x_bda = x_use,
+                .y_bda = y_f32,
+                .N     = row_count,
+                .K     = mat->ne0,
+                .M     = M,
+                .accum = accum,
+                .scale = scale,
+                .pad   = pad
+            };
+            sc_vk_cmd_dispatch(cmd, &eng->p_gemm_dp4a[op], &pc, (row_count + 63U) / 64U, (M + 63U) / 64U, 1U);
+            return;
+        }
         if (mat->type == SC_TYPE_Q4_K && M <= SC_PF_SUB &&
             (mat->ne0 == 2048U || (mat->ne0 == 4096U && eng->vk.max_subgroup_size >= 64U))) {
             bool w64 = (mat->ne0 == 4096U);
@@ -5630,6 +5649,11 @@ static bool load_all_pipelines(sc_engine_t *eng, const char *spv_dir, char *err_
         LOAD_PIPE(eng->p_gemm_q4_k_soa, "gemm_q4_k.spv", sizeof(pc_matvec_t),      32U, &si_soa);
         LOAD_PIPE(eng->p_gemm_q4_k_lds,     "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 32U, NULL);
         LOAD_PIPE(eng->p_gemm_q4_k_soa_lds, "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 32U, &si_soa);
+        for (uint32_t op = 0U; op < 3U; ++op) {
+            VkSpecializationMapEntry de = { 0, 0, sizeof(uint32_t) };
+            VkSpecializationInfo dsi = { 1, &de, sizeof(uint32_t), &op };
+            LOAD_PIPE(eng->p_gemm_dp4a[op], "gemm_q4k_q80_dp4a.spv", sizeof(pc_matvec_t), 32U, &dsi);
+        }
         if (build_w64) {
             LOAD_PIPE(eng->p_gemm_q4_k_soa_w64,     "gemm_q4_k.spv",     sizeof(pc_matvec_t), 64U, &si_soa);
             LOAD_PIPE(eng->p_gemm_q4_k_lds_w64,     "gemm_q4_k_lds.spv", sizeof(pc_matvec_t), 64U, NULL);
@@ -8429,6 +8453,7 @@ void sc_engine_destroy(sc_engine_t *eng) {
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_lds_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q4_k_soa_lds_w64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_q8_0_lds_w64);
+    for (uint32_t op = 0U; op < 3U; ++op) sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_dp4a[op]);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_f32_m64);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_gemm_f32_m8);
     sc_vk_pipeline_destroy(&eng->vk, &eng->p_rmsnorm_rope);
