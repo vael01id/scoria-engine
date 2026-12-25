@@ -3226,24 +3226,65 @@ static int run_dump_df2_topk(
     if (fread(&shdr, sizeof(shdr), 1U, cf) != 1U || shdr.magic != 0x54444353U || shdr.version != 1U) {
         fclose(cf); fprintf(stderr, "[dump-topk] bad scdt header\n"); return 2;
     }
-    FILE *of = fopen(out_path, "wb");
-    if (!of) { fclose(cf); fprintf(stderr, "[dump-topk] cannot open out %s\n", out_path); return 2; }
     typedef struct {
         uint32_t magic, version, top_k, vocab_size;
         uint64_t total_tokens, total_docs;
     } sctk_hdr_t;
     const sc_hparams_t *hp = sc_engine_hparams(app->eng);
     sctk_hdr_t ohdr = { 0x4B544353U, 1U, top_k, hp->vocab_size, 0ULL, 0ULL };
-    if (fwrite(&ohdr, sizeof(ohdr), 1U, of) != 1U) {
-        fclose(of); fclose(cf); return 2;
+    const char *cd_env = getenv("SC_DUMP_COOLDOWN_MS");
+    const DWORD cd_ms = (cd_env && cd_env[0]) ? (DWORD)strtoul(cd_env, NULL, 10) : 0U;
+    const char *res_env = getenv("SC_DUMP_RESUME");
+    const bool do_resume = (res_env && strcmp(res_env, "1") == 0);
+    uint64_t written = 0ULL, nonfinite = 0ULL;
+    uint32_t docs_done = 0U, skip_docs = 0U;
+    FILE *of = NULL;
+    if (do_resume) {
+        of = fopen(out_path, "r+b");
+        if (of) {
+            sctk_hdr_t ehdr;
+            if (fread(&ehdr, sizeof(ehdr), 1U, of) == 1U &&
+                ehdr.magic == 0x4B544353U && ehdr.version == 1U &&
+                ehdr.top_k == top_k && ehdr.vocab_size == hp->vocab_size) {
+                (void)_fseeki64(of, 0, SEEK_END);
+                const int64_t fsize = _ftelli64(of);
+                int64_t valid_end = (int64_t)sizeof(ehdr);
+                (void)_fseeki64(of, valid_end, SEEK_SET);
+                uint32_t rh[2];
+                while (fread(rh, sizeof(rh), 1U, of) == 1U) {
+                    int64_t cur = _ftelli64(of);
+                    int64_t pay = (int64_t)rh[1] * (int64_t)(4U + top_k * 6U);
+                    if (rh[1] == 0U || rh[1] > 65536U || cur < 0 || cur + pay > fsize ||
+                        _fseeki64(of, pay, SEEK_CUR) != 0) break;
+                    valid_end = cur + pay;
+                    written += (uint64_t)rh[1];
+                    skip_docs++;
+                }
+                docs_done = skip_docs;
+                (void)_fseeki64(of, valid_end, SEEK_SET);
+                fprintf(stderr, "[dump-topk] RESUME skip_docs=%u written=%llu offset=%lld\n",
+                        skip_docs, (unsigned long long)written, (long long)valid_end);
+                fflush(stderr);
+            } else {
+                fclose(of);
+                of = NULL;
+            }
+        }
+    }
+    if (!of) {
+        of = fopen(out_path, "wb");
+        if (!of) { fclose(cf); fprintf(stderr, "[dump-topk] cannot open out %s\n", out_path); return 2; }
+        if (fwrite(&ohdr, sizeof(ohdr), 1U, of) != 1U) {
+            fclose(of); fclose(cf); return 2;
+        }
     }
 
     const int64_t tap_stride = (int64_t)shdr.n_taps * (int64_t)shdr.hidden * 2LL;
-    uint32_t cap = 1024U, cur_n = 0U, cur_did = UINT32_MAX, docs_done = 0U;
+    uint32_t cap = 1024U, cur_n = 0U, cur_did = UINT32_MAX, seen_docs = 0U;
     int32_t  *ids     = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
     int32_t  *tk_ids  = (int32_t *)malloc((size_t)cap * top_k * sizeof(int32_t));
     uint16_t *tk_f16  = (uint16_t *)malloc((size_t)cap * top_k * sizeof(uint16_t));
-    uint64_t written = 0ULL, nonfinite = 0ULL;
+    uint64_t start_tok = written;
     ULONGLONG t0 = GetTickCount64();
     int rc = (!ids || !tk_ids || !tk_f16) ? -2 : 0;
 
@@ -3254,6 +3295,13 @@ static int run_dump_df2_topk(
         if (!has_ch) eof = true;
         if ((eof || (cur_did != UINT32_MAX && ch[0] != cur_did)) && cur_n > 0U) {
             if (max_tok > 0U && written >= (uint64_t)max_tok) break;
+            if (seen_docs < skip_docs) {
+                seen_docs++;
+                cur_n = 0U;
+                if (eof) break;
+                goto next_chunk;
+            }
+            seen_docs++;
             sctk_cb_ctx_t ctx = { hp->vocab_size, top_k, cur_n, tk_ids, tk_f16, 0ULL };
             rc = sc_engine_eval_logits(app->eng, ids, cur_n, sctk_logits_cb, &ctx);
             nonfinite += ctx.nonfinite;
@@ -3269,8 +3317,15 @@ static int run_dump_df2_topk(
             docs_done++;
             cur_n = 0U;
             if ((docs_done % 10U) == 0U || (max_tok > 0U && written >= (uint64_t)max_tok)) {
+                ohdr.total_tokens = written;
+                ohdr.total_docs   = (uint64_t)docs_done;
+                int64_t cur_end = _ftelli64(of);
+                if (cur_end >= (int64_t)sizeof(ohdr) && _fseeki64(of, 0, SEEK_SET) == 0) {
+                    (void)fwrite(&ohdr, sizeof(ohdr), 1U, of);
+                    (void)_fseeki64(of, cur_end, SEEK_SET);
+                }
                 double sec = (double)(GetTickCount64() - t0) / 1000.0;
-                double tps = (sec > 0.1) ? ((double)written / sec) : 0.0;
+                double tps = (sec > 0.1) ? ((double)(written - start_tok) / sec) : 0.0;
                 double target_t = (max_tok > 0U) ? (double)max_tok : (double)shdr.total_tokens;
                 double eta = (tps > 1.0 && target_t > (double)written) ? ((target_t - (double)written) / tps / 60.0) : 0.0;
                 fprintf(stderr, "[dump-topk] docs=%u tok=%llu/%.0f (%.1f tok/s, %.1f min elapsed, ETA %.1f min, nonfin=%llu)\n",
@@ -3279,8 +3334,10 @@ static int run_dump_df2_topk(
                 fflush(of);
             }
             if (max_tok > 0U && written >= (uint64_t)max_tok) break;
+            if (cd_ms > 0U) Sleep((docs_done % 25U == 0U) ? (cd_ms * 5U) : cd_ms);
         }
         if (eof) break;
+    next_chunk:
         cur_did = ch[0];
         uint32_t cnt = ch[1];
         if (cur_n + cnt > cap) {
