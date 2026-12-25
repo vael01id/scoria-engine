@@ -37,6 +37,10 @@ shared float s_sg[8];
 shared float s_vec[128];
 shared uint  s_cnt;
 shared uint  s_scan[128];
+shared uint  s_hist[2048];
+shared uint  s_sg_tot[8];
+shared uint  s_prefix;
+shared uint  s_rem;
 
 float wg_sum_128(float v) {
     float sg = subgroupAdd(v);
@@ -142,15 +146,28 @@ void main() {
 
         float kv = float(KP.d[p * 128u + tid]);
         uint  qb = m * 512u;
-        float d0 = wg_sum_128(Q.d[qb + 0u   + tid] * kv);
-        float d1 = wg_sum_128(Q.d[qb + 128u + tid] * kv);
-        float d2 = wg_sum_128(Q.d[qb + 256u + tid] * kv);
-        float d3 = wg_sum_128(Q.d[qb + 384u + tid] * kv);
-
+        float s0 = subgroupAdd(Q.d[qb + 0u   + tid] * kv);
+        float s1 = subgroupAdd(Q.d[qb + 128u + tid] * kv);
+        float s2 = subgroupAdd(Q.d[qb + 256u + tid] * kv);
+        float s3 = subgroupAdd(Q.d[qb + 384u + tid] * kv);
+        if (subgroupElect()) {
+            uint sg = gl_SubgroupID;
+            s_vec[sg]       = s0;
+            s_vec[sg + 8u]  = s1;
+            s_vec[sg + 16u] = s2;
+            s_vec[sg + 24u] = s3;
+        }
+        barrier();
         if (tid == 0u) {
+            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+            for (uint k = 0u; k < gl_NumSubgroups; ++k) {
+                d0 += s_vec[k];
+                d1 += s_vec[k + 8u];
+                d2 += s_vec[k + 16u];
+                d3 += s_vec[k + 24u];
+            }
             const float inv_sqrt128 = 0.08838834764831844;
-            float s = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * inv_sqrt128;
-            SCORES.d[m * pc.n_pool + p] = s;
+            SCORES.d[m * pc.n_pool + p] = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * inv_sqrt128;
         }
         return;
     }
@@ -181,94 +198,128 @@ void main() {
         return;
     }
 
-    /* Binary search on sortable key = (s >= 0) ? (floatBitsToUint(s) + 1u) : 0u
-     * Find largest T in [0, 0x7F800001u] such that count(key >= T) >= top_k_pools */
-    uint lo = 1u;
-    uint hi = 0x7F800001u;
-    for (int bit = 0; bit < 32 && lo < hi; ++bit) {
-        uint mid = lo + ((hi - lo + 1u) >> 1u);
-        uint local_ge = 0u;
+    /* Exact 3-pass Wave32 11/10/11-bit LDS radix select (replaces 32-pass binary search) */
+    if (tid == 0u) { s_prefix = 0u; s_rem = pc.top_k_pools; }
+    barrier();
+
+    const uint shifts[3] = uint[3](21u, 11u, 0u);
+    const uint nbucks[3] = uint[3](2048u, 1024u, 2048u);
+    const uint bmasks[3] = uint[3](0x7FFu, 0x3FFu, 0x7FFu);
+    const uint pmasks[3] = uint[3](0u, 0xFFE00000u, 0xFFFFF800u);
+
+    for (uint pass = 0u; pass < 3u; ++pass) {
+        uint sh   = shifts[pass];
+        uint nb   = nbucks[pass];
+        uint bm   = bmasks[pass];
+        uint pm   = pmasks[pass];
+        uint pref = s_prefix;
+        uint rem  = s_rem;
+        for (uint b = tid; b < nb; b += 128u) s_hist[b] = 0u;
+        barrier();
         for (uint p = tid; p < n_valid; p += 128u) {
             float sc = SCORES.d[score_base + p];
             uint  k  = (sc >= 0.0) ? (floatBitsToUint(sc) + 1u) : 0u;
-            if (k >= mid) local_ge++;
+            if ((k & pm) == pref) {
+                atomicAdd(s_hist[(k >> sh) & bm], 1u);
+            }
         }
-        uint tot_ge = wg_sum_u32_128(local_ge);
-        if (tot_ge >= pc.top_k_pools) {
-            lo = mid;
-        } else {
-            hi = mid - 1u;
+        barrier();
+        uint chunk  = nb >> 7u; /* 16 or 8 */
+        uint hi_b   = nb - 1u - tid * chunk;
+        uint my_sum = 0u;
+        for (uint c = 0u; c < chunk; ++c) my_sum += s_hist[hi_b - c];
+        uint sg_inc = subgroupInclusiveAdd(my_sum);
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) s_sg_tot[gl_SubgroupID] = sg_inc;
+        barrier();
+        uint sg_prev = 0u;
+        for (uint s = 0u; s < gl_SubgroupID; ++s) sg_prev += s_sg_tot[s];
+        uint my_end  = sg_prev + sg_inc;
+        uint my_prev = my_end - my_sum;
+        if (my_prev < rem && my_end >= rem) {
+            uint run = my_prev;
+            for (uint c = 0u; c < chunk; ++c) {
+                uint b   = hi_b - c;
+                uint cnt = s_hist[b];
+                if (run + cnt >= rem) {
+                    s_prefix = pref | (b << sh);
+                    s_rem    = rem - run;
+                    break;
+                }
+                run += cnt;
+            }
         }
+        barrier();
     }
-    uint thresh = lo;
+    uint thresh = s_prefix;
 
-    /* Pass A: collect all pools with key > thresh (guaranteed < top_k_pools) */
+    /* Pass A: collect pools with key > thresh using Wave32 subgroupBallot */
     if (tid == 0u) s_cnt = 0u;
     barrier();
-
+    uint sg_id = gl_SubgroupID;
+    uint n_sg  = gl_NumSubgroups;
     for (uint base_p = 0u; base_p < n_valid; base_p += 128u) {
         uint p = base_p + tid;
-        uint take = 0u;
+        bool take = false;
         if (p < n_valid) {
             float sc = SCORES.d[score_base + p];
             uint  k  = (sc >= 0.0) ? (floatBitsToUint(sc) + 1u) : 0u;
-            if (k > thresh) take = 1u;
+            take = (k > thresh);
         }
-        s_scan[tid] = take;
+        uvec4 bal   = subgroupBallot(take);
+        uint sg_cnt = subgroupBallotBitCount(bal);
+        uint sg_off = subgroupBallotExclusiveBitCount(bal);
+        if (subgroupElect()) s_sg_tot[sg_id] = sg_cnt;
         barrier();
-        if (tid == 0u) {
-            uint running = s_cnt;
-            for (uint t = 0u; t < 128u; ++t) {
-                uint v = s_scan[t];
-                s_scan[t] = running;
-                running += v;
-            }
-            s_cnt = running;
+        uint cur_cnt = s_cnt;
+        uint sg_base = 0u;
+        uint tot_blk = 0u;
+        for (uint s = 0u; s < n_sg; ++s) {
+            if (s < sg_id) sg_base += s_sg_tot[s];
+            tot_blk += s_sg_tot[s];
         }
-        barrier();
-        if (take != 0u) {
-            uint dst = sel_base + s_scan[tid] * 4u;
+        if (take) {
+            uint dst = sel_base + (cur_cnt + sg_base + sg_off) * 4u;
             SEL.d[dst + 0u] = p * 4u + 0u;
             SEL.d[dst + 1u] = p * 4u + 1u;
             SEL.d[dst + 2u] = p * 4u + 2u;
             SEL.d[dst + 3u] = p * 4u + 3u;
         }
+        if (tid == 0u) s_cnt = cur_cnt + tot_blk;
         barrier();
     }
 
-    /* Pass B: collect pools with key == thresh in ascending pool order until s_cnt == top_k_pools */
+    /* Pass B: collect pools with key == thresh in ascending order until s_cnt == top_k_pools */
     for (uint base_p = 0u; base_p < n_valid && s_cnt < pc.top_k_pools; base_p += 128u) {
         uint p = base_p + tid;
-        uint take = 0u;
+        bool take = false;
         if (p < n_valid) {
             float sc = SCORES.d[score_base + p];
             uint  k  = (sc >= 0.0) ? (floatBitsToUint(sc) + 1u) : 0u;
-            if (k == thresh) take = 1u;
+            take = (k == thresh);
         }
-        s_scan[tid] = take;
+        uvec4 bal   = subgroupBallot(take);
+        uint sg_cnt = subgroupBallotBitCount(bal);
+        uint sg_off = subgroupBallotExclusiveBitCount(bal);
+        if (subgroupElect()) s_sg_tot[sg_id] = sg_cnt;
         barrier();
-        if (tid == 0u) {
-            uint running = s_cnt;
-            for (uint t = 0u; t < 128u; ++t) {
-                uint v = s_scan[t];
-                if (v != 0u && running < pc.top_k_pools) {
-                    s_scan[t] = running;
-                    running++;
-                } else {
-                    s_scan[t] = 0xFFFFFFFFu;
-                }
+        uint cur_cnt = s_cnt;
+        uint sg_base = 0u;
+        uint tot_blk = 0u;
+        for (uint s = 0u; s < n_sg; ++s) {
+            if (s < sg_id) sg_base += s_sg_tot[s];
+            tot_blk += s_sg_tot[s];
+        }
+        if (take) {
+            uint out_idx = cur_cnt + sg_base + sg_off;
+            if (out_idx < pc.top_k_pools) {
+                uint dst = sel_base + out_idx * 4u;
+                SEL.d[dst + 0u] = p * 4u + 0u;
+                SEL.d[dst + 1u] = p * 4u + 1u;
+                SEL.d[dst + 2u] = p * 4u + 2u;
+                SEL.d[dst + 3u] = p * 4u + 3u;
             }
-            s_cnt = running;
         }
-        barrier();
-        uint out_idx = s_scan[tid];
-        if (out_idx != 0xFFFFFFFFu) {
-            uint dst = sel_base + out_idx * 4u;
-            SEL.d[dst + 0u] = p * 4u + 0u;
-            SEL.d[dst + 1u] = p * 4u + 1u;
-            SEL.d[dst + 2u] = p * 4u + 2u;
-            SEL.d[dst + 3u] = p * 4u + 3u;
-        }
+        if (tid == 0u) s_cnt = min(pc.top_k_pools, cur_cnt + tot_blk);
         barrier();
     }
 
