@@ -4767,17 +4767,20 @@ static int load_resident_weights(sc_engine_t *eng, char *err_buf, size_t err_cap
         }
     }
 
-    /* Optional DF2/DS2 VocabTrim ID table (draft-only compact LM head, 100% lossless) */
+    /* Optional DF2/DS2/MTP VocabTrim ID table (draft-only compact LM head, 100% lossless) */
     if (((eng->cfg.dflash2_path && eng->cfg.dflash2_path[0] != '\0') ||
-         (eng->cfg.dspine2_path && eng->cfg.dspine2_path[0] != '\0')) &&
+         (eng->cfg.dspine2_path && eng->cfg.dspine2_path[0] != '\0') ||
+         !eng->cfg.no_mtp_load) &&
         !(eng->cfg.dflash2_vtrim_path && strcmp(eng->cfg.dflash2_vtrim_path, "0") == 0)) {
         char vt_path[512] = {0};
         if (eng->cfg.dflash2_vtrim_path && eng->cfg.dflash2_vtrim_path[0] != '\0') {
             snprintf(vt_path, sizeof(vt_path), "%s", eng->cfg.dflash2_vtrim_path);
         } else {
             const char *dp = (eng->cfg.dflash2_path && eng->cfg.dflash2_path[0] != '\0')
-                           ? eng->cfg.dflash2_path : eng->cfg.dspine2_path;
-            snprintf(vt_path, sizeof(vt_path), "%s", dp);
+                           ? eng->cfg.dflash2_path
+                           : ((eng->cfg.dspine2_path && eng->cfg.dspine2_path[0] != '\0')
+                              ? eng->cfg.dspine2_path : eng->cfg.shard1_path);
+            snprintf(vt_path, sizeof(vt_path), "%s", dp ? dp : "");
             char *sl = strrchr(vt_path, '\\');
             char *fs = strrchr(vt_path, '/');
             char *sep = (fs && (!sl || fs > sl)) ? fs : sl;
@@ -6608,7 +6611,14 @@ static int alloc_runtime_and_cache(sc_engine_t *eng, char *err_buf, size_t err_c
             const double sb_d = (double)SC_EXP_EXL3_L_BYTES / MiB;
             uint32_t c1b = 0U;
             if (eng->has_mtp && t1b_mib >= 220.0) {
-                c1b = (c_nexp < 256U) ? c_nexp : 256U;
+                const char *pc_env = getenv("SC_MTP_POOL_C_CAP");
+                const bool both_dr = (eng->cfg.dflash2_path && eng->cfg.dflash2_path[0] != '\0') ||
+                                     (eng->cfg.dspine2_path && eng->cfg.dspine2_path[0] != '\0');
+                uint32_t c_cap = (pc_env && pc_env[0] != '\0')
+                               ? (uint32_t)strtoul(pc_env, NULL, 10)
+                               : (both_dr ? 96U : 256U);
+                if (c_cap > 256U) c_cap = 256U;
+                c1b = (c_nexp < c_cap) ? c_nexp : c_cap;
                 if ((double)c1b * sb_c > t1b_mib * 0.72) c1b = (uint32_t)((t1b_mib * 0.72) / sb_c);
             }
             double r1b = t1b_mib - (double)c1b * sb_c;
@@ -15044,6 +15054,50 @@ int sc_engine_mtp_step(
     return 0;
 }
 
+static int32_t vtrim_find_id(const uint32_t *ids, uint32_t n, uint32_t tok) {
+    uint32_t lo = 0U, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1U);
+        uint32_t v = ids[mid];
+        if (v == tok) return (int32_t)mid;
+        if (v < tok) lo = mid + 1U;
+        else hi = mid;
+    }
+    return -1;
+}
+
+static uint64_t prep_vtrim_pen_bits(
+    sc_engine_t                   *eng,
+    const sc_spec_sample_params_t *sp,
+    const uint32_t                *pen_bits,
+    const int32_t                 *pen_extra,
+    uint32_t                       n_extra,
+    bool                          *out_has_pen
+) {
+    const bool has_pen = sp && ((sp->repeat_penalty > 1.0f) || (sp->presence_penalty > 0.0f));
+    if (out_has_pen) *out_has_pen = has_pen;
+    if (!has_pen || !eng->bar_pen_bits_ptr || (!pen_bits && n_extra == 0U)) return 0ULL;
+    const uint32_t vn = eng->df2_vtrim_n;
+    const uint32_t vt_words = (vn + 31U) >> 5U;
+    memset(eng->bar_pen_bits_ptr, 0, (size_t)vt_words * sizeof(uint32_t));
+    if (pen_bits) {
+        for (uint32_t i = 0U; i < vn; ++i) {
+            uint32_t orig = eng->df2_vtrim_ids[i];
+            if ((pen_bits[orig >> 5U] >> (orig & 31U)) & 1U) {
+                eng->bar_pen_bits_ptr[i >> 5U] |= (1U << (i & 31U));
+            }
+        }
+    }
+    if (n_extra > 0U && pen_extra) {
+        for (uint32_t k = 0U; k < n_extra; ++k) {
+            if (pen_extra[k] < 0) continue;
+            int32_t ci = vtrim_find_id(eng->df2_vtrim_ids, vn, (uint32_t)pen_extra[k]);
+            if (ci >= 0) eng->bar_pen_bits_ptr[(uint32_t)ci >> 5U] |= (1U << ((uint32_t)ci & 31U));
+        }
+    }
+    return eng->bar_pen_bits_bda;
+}
+
 int sc_engine_mtp_step_greedy_top3_margin(
     sc_engine_t *eng,
     int32_t      token,
@@ -15110,7 +15164,13 @@ int sc_engine_mtp_step_greedy_top3_margin(
     };
     vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &ch);
 
-    const bool use_pruned_draft = (hp->vocab_size >= 248080U) && !(token >= 96000 && token < 248040);
+    const bool force_full_v = (getenv("SC_MTP_FULL_VOCAB") && getenv("SC_MTP_FULL_VOCAB")[0] == '1');
+    const bool use_vtrim = !force_full_v && !(getenv("SC_MTP_NO_VTRIM") && getenv("SC_MTP_NO_VTRIM")[0] == '1') &&
+                           (eng->df2_vtrim_mat.bda != 0ULL && eng->df2_vtrim_mat.type == SC_TYPE_Q4_K &&
+                            eng->df2_vtrim_ids != NULL && eng->df2_vtrim_n >= 256U &&
+                            lm_head_supports_fused_argmax(eng->output_weight.type) &&
+                            token >= 0 && vtrim_find_id(eng->df2_vtrim_ids, eng->df2_vtrim_n, (uint32_t)token) >= 0);
+    const bool use_pruned_draft = !force_full_v && !use_vtrim && (hp->vocab_size >= 248080U) && !(token >= 96000 && token < 248040);
     const bool lm_q8 = mat_needs_q8_1(eng->output_weight.type);
     cmd_hc_mix(eng, cmd, eng->bda_res_hc, eng->mtp_hc_head_norm, NULL,
                &eng->mtp_hc_head_down, &eng->mtp_hc_head_up, eng->bda_cur,
@@ -15120,7 +15180,15 @@ int sc_engine_mtp_step_greedy_top3_margin(
         eng->rb_argmax_vals[0]                    = 0.0f;
         eng->rb_argmax_vals[SC_SPEC_MAX_VERIFY_M] = 0.0f;
     }
-    if (lm_head_supports_fused_argmax(eng->output_weight.type)) {
+    if (use_vtrim) {
+        if (out_margin) {
+            cmd_lm_head_argmax_q4k_margin(eng, cmd, &eng->df2_vtrim_mat, eng->bda_cur_q8, 1U,
+                                          eng->df2_vtrim_n, 0U, 0U, false);
+        } else {
+            cmd_lm_head_argmax_q4k(eng, cmd, &eng->df2_vtrim_mat, eng->bda_cur_q8, 1U,
+                                   eng->df2_vtrim_n, 0U, 0U);
+        }
+    } else if (lm_head_supports_fused_argmax(eng->output_weight.type)) {
         if (out_margin) {
             cmd_lm_head_argmax_q4k_margin(eng, cmd, &eng->output_weight, eng->bda_cur_q8, 1U,
                                           use_pruned_draft ? 96000U : hp->vocab_size,
@@ -15162,6 +15230,12 @@ int sc_engine_mtp_step_greedy_top3_margin(
     collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs, has_prev_ind_ts, prev_ind_ts_q0);
 
     memcpy(out_top3_ids, eng->rb_argmax, 3U * sizeof(int32_t));
+    if (use_vtrim) {
+        for (uint32_t j = 0U; j < 3U; ++j) {
+            int32_t ci = out_top3_ids[j];
+            if (ci >= 0 && (uint32_t)ci < eng->df2_vtrim_n) out_top3_ids[j] = (int32_t)eng->df2_vtrim_ids[ci];
+        }
+    }
     if (out_margin) {
         float m = eng->rb_argmax_vals[0] - eng->rb_argmax_vals[SC_SPEC_MAX_VERIFY_M];
         *out_margin = (m > 0.0f) ? m : 0.0f;
@@ -15250,8 +15324,14 @@ int sc_engine_mtp_step_topk(
     };
     vkCmdCopyBuffer(cmd, eng->scratch_slab.buffer, eng->scratch_slab.buffer, 1U, &ch);
 
-    const bool use_pruned_draft = (hp->vocab_size >= 248080U) && !(token >= 96000 && token < 248040);
-    const uint32_t r0_len   = use_pruned_draft ? 96000U  : hp->vocab_size;
+    const bool force_full_v = (getenv("SC_MTP_FULL_VOCAB") && getenv("SC_MTP_FULL_VOCAB")[0] == '1');
+    const bool use_vtrim = !force_full_v && !(getenv("SC_MTP_NO_VTRIM") && getenv("SC_MTP_NO_VTRIM")[0] == '1') &&
+                           (eng->df2_vtrim_mat.bda != 0ULL && eng->df2_vtrim_mat.type == SC_TYPE_Q4_K &&
+                            eng->df2_vtrim_ids != NULL && eng->df2_vtrim_n >= 256U &&
+                            lm_head_supports_fused_argmax(eng->output_weight.type) &&
+                            token >= 0 && vtrim_find_id(eng->df2_vtrim_ids, eng->df2_vtrim_n, (uint32_t)token) >= 0);
+    const bool use_pruned_draft = !force_full_v && !use_vtrim && (hp->vocab_size >= 248080U) && !(token >= 96000 && token < 248040);
+    const uint32_t r0_len   = use_vtrim ? eng->df2_vtrim_n : (use_pruned_draft ? 96000U : hp->vocab_size);
     const uint32_t r1_start = use_pruned_draft ? 248040U : 0U;
     const uint32_t r1_len   = use_pruned_draft ? 40U     : 0U;
     const bool lm_q8 = mat_needs_q8_1(eng->output_weight.type);
@@ -15261,29 +15341,36 @@ int sc_engine_mtp_step_topk(
                lm_q8 ? eng->bda_cur_q8 : 0ULL, 0ULL, 1U);
     sc_vk_cmd_barrier_compute(cmd);
 
-    sc_topk_req_t req = { .sp = sp, .pen_bits = pen_bits, .pen_extra = pen_extra, .out_rows = out_row };
-    int32_t pe[3], d_ids[4];
     bool has_pen = false, has_draft = false;
-    uint64_t pen_bda = prep_topk_inputs(eng, NULL, 1U, &req, n_extra, pe, d_ids, &has_pen, &has_draft);
-    if (pen_bda != 0ULL) cmd_barrier_host_to_gpu(cmd);
-
-    if (lm_head_supports_fused_argmax(eng->output_weight.type)) {
-        cmd_lm_head_topk_q4k(eng, cmd, &eng->output_weight, eng->bda_cur_q8, 1U,
-                             r0_len, r1_start, r1_len, sp, pen_bda, pe, d_ids, false, false);
+    int32_t pe[3] = { -1, -1, -1 }, d_ids[4] = { -1, -1, -1, -1 };
+    uint64_t pen_bda = 0ULL;
+    if (use_vtrim) {
+        pen_bda = prep_vtrim_pen_bits(eng, sp, pen_bits, pen_extra, n_extra, &has_pen);
+        if (pen_bda != 0ULL) cmd_barrier_host_to_gpu(cmd);
+        cmd_lm_head_topk_q4k(eng, cmd, &eng->df2_vtrim_mat, eng->bda_cur_q8, 1U,
+                             r0_len, 0U, 0U, sp, pen_bda, pe, d_ids, false, false);
     } else {
-        if (use_pruned_draft) {
-            cmd_matvec_rows(eng, cmd, &eng->output_weight, 0U, 96000U,
-                            eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
-                            eng->bda_pf_moe_exp, 1U, 0U, 1.0f);
-            cmd_matvec_rows(eng, cmd, &eng->output_weight, 248040U, 40U,
-                            eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
-                            eng->bda_pf_moe_exp + 248040ULL * 4ULL, 1U, 0U, 1.0f);
+        sc_topk_req_t req = { .sp = sp, .pen_bits = pen_bits, .pen_extra = pen_extra, .out_rows = out_row };
+        pen_bda = prep_topk_inputs(eng, NULL, 1U, &req, n_extra, pe, d_ids, &has_pen, &has_draft);
+        if (pen_bda != 0ULL) cmd_barrier_host_to_gpu(cmd);
+        if (lm_head_supports_fused_argmax(eng->output_weight.type)) {
+            cmd_lm_head_topk_q4k(eng, cmd, &eng->output_weight, eng->bda_cur_q8, 1U,
+                                 r0_len, r1_start, r1_len, sp, pen_bda, pe, d_ids, false, false);
         } else {
-            cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
-                       eng->bda_pf_moe_exp, 1U, 0U, 1.0f);
+            if (use_pruned_draft) {
+                cmd_matvec_rows(eng, cmd, &eng->output_weight, 0U, 96000U,
+                                eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
+                                eng->bda_pf_moe_exp, 1U, 0U, 1.0f);
+                cmd_matvec_rows(eng, cmd, &eng->output_weight, 248040U, 40U,
+                                eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
+                                eng->bda_pf_moe_exp + 248040ULL * 4ULL, 1U, 0U, 1.0f);
+            } else {
+                cmd_matvec(eng, cmd, &eng->output_weight, eng->bda_cur, lm_q8 ? eng->bda_cur_q8 : 0ULL,
+                           eng->bda_pf_moe_exp, 1U, 0U, 1.0f);
+            }
+            cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, 1U, hp->vocab_size,
+                                r0_len, r1_start, r1_len, sp, pen_bda, false, false);
         }
-        cmd_topk_logits_bda(eng, cmd, eng->bda_pf_moe_exp, 1U, hp->vocab_size,
-                            r0_len, r1_start, r1_len, sp, pen_bda, false, false);
     }
 
     uint64_t vh = comp_submit(eng, cmd, VK_NULL_HANDLE, 0);
@@ -15292,6 +15379,12 @@ int sc_engine_mtp_step_topk(
     collect_prev_moe_ts(eng, has_prev_moe_ts, prev_moe_ts_pairs, has_prev_ind_ts, prev_ind_ts_q0);
 
     memcpy(out_row, eng->rb_topk, sizeof(sc_gpu_topk_row_t));
+    if (use_vtrim) {
+        for (uint32_t c = 0U; c < out_row->k && c < SC_GPU_TOPK_MAX; ++c) {
+            int32_t ci = out_row->ids[c];
+            if (ci >= 0 && (uint32_t)ci < eng->df2_vtrim_n) out_row->ids[c] = (int32_t)eng->df2_vtrim_ids[ci];
+        }
+    }
     eng->mtp_pos++;
     double elapsed = now_ms(eng) - t0;
     eng->prof_mtp_ms += elapsed;

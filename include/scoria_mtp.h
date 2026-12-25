@@ -203,6 +203,8 @@ typedef struct {
     float    dflash2_conf_thresh;  /* DF-3/4 cumulative CandidateSelector confidence cutoff (<=0 = OFF) */
     bool     dflash2_tree;         /* DDTree branching draft verify (default OFF) */
     uint32_t dflash2_fb_max_k;     /* DF-4 adaptive blk.40 fallback max depth (0 -> 1, 1..SC_MTP_MAX_K) */
+    bool     hybrid_drafter;       /* Track B2: regime-aware DF2 <-> EXL3 blk.40 MTP1 dual-drafter (lossless) */
+    uint32_t df2_mtp_handoff_ctx;  /* Track B2: switch DF2 -> MTP1 at pos >= handoff_ctx (0 -> 8192) */
     bool     burst_edit;           /* Track 6 opt-in lossless SamLookup burst editing (default OFF) */
     uint32_t burst_max_k;          /* Track 6 max burst draft tokens 32..128 (default 64 when enabled) */
 } sc_spec_config_t;

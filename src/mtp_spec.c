@@ -149,6 +149,11 @@ struct sc_spec_ctx {
     float     ema_accept;
     float     mtp_fb_acc_ema;
     uint32_t  mtp_fb_steps;
+    float     hybrid_al_ema;
+    float     hybrid_bail_ema;
+    uint32_t  hybrid_df2_steps;
+    uint32_t  hybrid_mtp_left;
+    bool      hybrid_in_mtp;
     float     pld_ema;
     uint64_t  rng;
 
@@ -1492,6 +1497,11 @@ int sc_spec_create(
     ctx->ema_accept = 0.6f;
     ctx->mtp_fb_acc_ema = 0.60f;
     ctx->mtp_fb_steps = 0U;
+    ctx->hybrid_al_ema = 2.5f;
+    ctx->hybrid_bail_ema = 0.0f;
+    ctx->hybrid_df2_steps = 0U;
+    ctx->hybrid_mtp_left = 0U;
+    ctx->hybrid_in_mtp = false;
 
     const size_t max_batch = (size_t)(1U + SC_SPEC_MAX_K);
     ctx->logits_all   = (float *)malloc(max_batch * (size_t)ctx->be.vocab_size * sizeof(float));
@@ -1596,6 +1606,11 @@ void sc_spec_reset_stats(sc_spec_ctx_t *ctx) {
     ctx->ema_accept      = 0.6f;
     ctx->mtp_fb_acc_ema  = 0.60f;
     ctx->mtp_fb_steps    = 0U;
+    ctx->hybrid_al_ema   = 2.5f;
+    ctx->hybrid_bail_ema = 0.0f;
+    ctx->hybrid_df2_steps = 0U;
+    ctx->hybrid_mtp_left = 0U;
+    ctx->hybrid_in_mtp   = false;
     ctx->pld_ema        = 0.7f;
     ctx->pld_cooldown   = 0U;
     ctx->cur_pld_k      = ctx->cfg.pld_max_k ? ctx->cfg.pld_max_k : ctx->cfg.max_draft_k;
@@ -2216,6 +2231,26 @@ int sc_spec_step(
             return frc;
         }
     }
+    const bool has_mtp_avail =
+        (use_gpu_greedy
+             ? (ctx->be.mtp_step_greedy != NULL || ctx->be.mtp_step_greedy_top3 != NULL || ctx->be.mtp_step_greedy_top3_margin != NULL)
+             : (use_gpu_topk ? (ctx->be.mtp_step_topk != NULL) : (ctx->be.mtp_step != NULL))) &&
+        (ctx->be.h_dim == 0U || ctx->has_last_h);
+    const uint32_t handoff_ctx = ctx->cfg.df2_mtp_handoff_ctx ? ctx->cfg.df2_mtp_handoff_ctx : 8192U;
+    bool hybrid_rescued_bail = false;
+    if (ctx->cfg.hybrid_drafter && has_df2 && has_mtp_avail && k_pld < 6U) {
+        if (ctx->pos >= handoff_ctx) {
+            df2_fallback_blk40 = true;
+        } else if (ctx->hybrid_in_mtp) {
+            if (ctx->hybrid_mtp_left > 0U) {
+                df2_fallback_blk40 = true;
+                ctx->hybrid_mtp_left--;
+            } else {
+                ctx->hybrid_in_mtp    = false;
+                ctx->hybrid_df2_steps = 0U;
+            }
+        }
+    }
     if (has_df2 && !df2_fallback_blk40 && k_pld < 6U) {
         uint32_t df2_k_cap = ctx->cfg.dflash2_max_k;
         if (df2_k_cap > 7U) df2_k_cap = 7U;
@@ -2265,24 +2300,30 @@ int sc_spec_step(
                     keep++;
                 }
             }
-            for (uint32_t j = 0U; j < keep; ++j) {
-                batch[1U + j] = df2_ids[j];
-                draft_kind[j] = 4U;
-                draft_conf[j] = df2_confs[j];
-                if (df2_stoch && df2_q_n[j] > 0U && df2_q_n[j] <= 32U) {
-                    ctx->draft_sp[j].n = df2_q_n[j];
-                    for (uint32_t q = 0U; q < df2_q_n[j]; ++q) {
-                        ctx->draft_sp[j].id[q] = df2_q_ids[(size_t)j * 32U + q];
-                        ctx->draft_sp[j].p[q]  = df2_q_probs[(size_t)j * 32U + q];
+            if (keep == 0U && ctx->cfg.hybrid_drafter && has_mtp_avail) {
+                df2_fallback_blk40  = true;
+                used_df2            = false;
+                hybrid_rescued_bail = true;
+            } else {
+                for (uint32_t j = 0U; j < keep; ++j) {
+                    batch[1U + j] = df2_ids[j];
+                    draft_kind[j] = 4U;
+                    draft_conf[j] = df2_confs[j];
+                    if (df2_stoch && df2_q_n[j] > 0U && df2_q_n[j] <= 32U) {
+                        ctx->draft_sp[j].n = df2_q_n[j];
+                        for (uint32_t q = 0U; q < df2_q_n[j]; ++q) {
+                            ctx->draft_sp[j].id[q] = df2_q_ids[(size_t)j * 32U + q];
+                            ctx->draft_sp[j].p[q]  = df2_q_probs[(size_t)j * 32U + q];
+                        }
+                    } else {
+                        ctx->draft_sp[j].n = 0U;
                     }
-                } else {
-                    ctx->draft_sp[j].n = 0U;
                 }
+                k_pld        = 0U;
+                k_drafted    = keep;
+                draft_source = SC_DRAFT_DFLASH2;
+                used_df2     = true;
             }
-            k_pld        = 0U;
-            k_drafted    = keep;
-            draft_source = SC_DRAFT_DFLASH2;
-            used_df2     = true;
         }
     }
 
@@ -2843,6 +2884,22 @@ verify_done:
     ctx->df2_accepted  += (uint64_t)acc_df2;
     if (used_df2 && ctx->be.dflash2_outcome) {
         ctx->be.dflash2_outcome(ctx->be.ctx, k_df2, acc_df2);
+    }
+    if (ctx->cfg.hybrid_drafter && has_df2 && has_mtp_avail && (used_df2 || hybrid_rescued_bail)) {
+        if (hybrid_rescued_bail) {
+            ctx->hybrid_bail_ema  = 0.75f * ctx->hybrid_bail_ema + 0.25f;
+            ctx->hybrid_al_ema    = 0.75f * ctx->hybrid_al_ema + 0.25f * (float)(1U + acc_mtp);
+            ctx->hybrid_df2_steps++;
+        } else {
+            ctx->hybrid_bail_ema *= 0.75f;
+            ctx->hybrid_al_ema    = 0.75f * ctx->hybrid_al_ema + 0.25f * (float)(1U + acc_df2);
+            ctx->hybrid_df2_steps++;
+        }
+        if (ctx->pos < handoff_ctx && !ctx->hybrid_in_mtp && ctx->hybrid_df2_steps >= 8U &&
+            (ctx->hybrid_al_ema < 1.50f || ctx->hybrid_bail_ema > 0.45f)) {
+            ctx->hybrid_in_mtp   = true;
+            ctx->hybrid_mtp_left = 24U;
+        }
     }
 
     if ((has_mtp || has_df2) && k_pld > 0U) {

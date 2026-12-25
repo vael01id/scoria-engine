@@ -3519,6 +3519,10 @@ int main(int argc, char **argv) {
             scfg.dflash2_fb_max_k = (uint32_t)strtoul(argv[++i], NULL, 10);
             if (scfg.dflash2_fb_max_k < 1U) scfg.dflash2_fb_max_k = 1U;
             if (scfg.dflash2_fb_max_k > SC_MTP_MAX_K) scfg.dflash2_fb_max_k = SC_MTP_MAX_K;
+        } else if (strcmp(argv[i], "--hybrid-drafter") == 0 && i + 1 < argc) {
+            scfg.hybrid_drafter = (strtoul(argv[++i], NULL, 10) != 0UL);
+        } else if (strcmp(argv[i], "--df2-mtp-handoff-ctx") == 0 && i + 1 < argc) {
+            scfg.df2_mtp_handoff_ctx = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--dflash2-turbo") == 0) {
             ecfg.dflash2_turbo = true;
         } else if (strcmp(argv[i], "--dflash2-tree") == 0 && i + 1 < argc) {
